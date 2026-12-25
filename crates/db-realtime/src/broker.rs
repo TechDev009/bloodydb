@@ -70,11 +70,16 @@ struct SubscriptionState {
     cursor_lsn: u64,
 }
 
+/// Compiled `(tenant_id, agent_id)` index key for O(matching) CDC fan-out.
+type IndexKey = (Option<u32>, Option<u32>);
+
 /// Shard-local pub/sub broker coupling durable WAL commits to resumable filtered subscribers.
 #[derive(Debug)]
 pub struct SubscriptionBroker {
     ring: CdcRingBuffer,
     subs: HashMap<SubscriptionId, SubscriptionState>,
+    /// Inverted index mapping `(tenant_id, agent_id)` predicate buckets to subscriber IDs.
+    by_tenant_agent: HashMap<IndexKey, Vec<SubscriptionId>>,
     next_sub_id: u64,
 }
 
@@ -83,6 +88,7 @@ impl SubscriptionBroker {
         Self {
             ring: CdcRingBuffer::with_capacity(ring_capacity),
             subs: HashMap::new(),
+            by_tenant_agent: HashMap::new(),
             next_sub_id: 1,
         }
     }
@@ -91,10 +97,16 @@ impl SubscriptionBroker {
         self.ring.latest_lsn()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.subs.len()
+    }
+
     /// Registers a resumable subscription starting strictly after `from_lsn`.
     pub fn subscribe(&mut self, filter: SubscriptionFilter, from_lsn: u64) -> SubscriptionId {
         let id = SubscriptionId(self.next_sub_id);
         self.next_sub_id += 1;
+        let key = (filter.tenant_id, filter.agent_id);
+        self.by_tenant_agent.entry(key).or_default().push(id);
         self.subs.insert(
             id,
             SubscriptionState {
@@ -106,7 +118,50 @@ impl SubscriptionBroker {
     }
 
     pub fn unsubscribe(&mut self, id: SubscriptionId) -> bool {
-        self.subs.remove(&id).is_some()
+        if let Some(state) = self.subs.remove(&id) {
+            let key = (state.filter.tenant_id, state.filter.agent_id);
+            if let Some(bucket) = self.by_tenant_agent.get_mut(&key) {
+                bucket.retain(|&sub_id| sub_id != id);
+                if bucket.is_empty() {
+                    self.by_tenant_agent.remove(&key);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates the compiled `(tenant_id, agent_id)` inverted index and returns all
+    /// `SubscriptionId`s matching `event` in O(matching) time.
+    pub fn fanout_event(&self, event: &CdcEvent) -> Vec<SubscriptionId> {
+        let keys = [
+            (Some(event.tenant_id), Some(event.agent_id)),
+            (Some(event.tenant_id), None),
+            (None, Some(event.agent_id)),
+            (None, None),
+        ];
+        let mut matched = Vec::new();
+        for key in keys {
+            if let Some(bucket) = self.by_tenant_agent.get(&key) {
+                for &sub_id in bucket {
+                    if let Some(state) = self.subs.get(&sub_id) {
+                        if state.filter.matches(event) {
+                            matched.push(sub_id);
+                        }
+                    }
+                }
+            }
+        }
+        matched
+    }
+
+    /// Appends `event` to the CDC ring and returns all matching subscriber IDs via the
+    /// compiled inverted index.
+    pub fn publish_and_fanout(&mut self, event: CdcEvent) -> Vec<SubscriptionId> {
+        let matched = self.fanout_event(&event);
+        self.ring.publish(event);
+        matched
     }
 
     pub fn publish_event(&mut self, event: CdcEvent) {

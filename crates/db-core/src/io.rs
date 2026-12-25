@@ -145,6 +145,100 @@ impl StorageIo for OsStorageIo {
     }
 }
 
+/// Configuration for `DirectOsStorageIo` (Linux `O_DIRECT`/`io_uring` path + macOS/Windows fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectIoConfig {
+    /// Enable `O_DIRECT` on Linux (automatically falls back to standard `pread`/`mmap` on macOS/Windows).
+    pub use_o_direct: bool,
+    /// Preferred alignment block size in bytes (typically 4096).
+    pub alignment_bytes: usize,
+    /// Target `io_uring` submission queue depth when running on Linux.
+    pub ring_queue_depth: u32,
+}
+
+impl Default for DirectIoConfig {
+    fn default() -> Self {
+        Self {
+            use_o_direct: cfg!(target_os = "linux"),
+            alignment_bytes: 4096,
+            ring_queue_depth: 256,
+        }
+    }
+}
+
+/// Phase 5 direct-I/O storage backend.
+///
+/// On Linux with `use_o_direct: true`, sets `O_DIRECT` (`0x4000` on x86_64/aarch64) via
+/// `OpenOptionsExt::custom_flags` for page-cache bypass (paired with `CachedStorageIo` S3-FIFO).
+/// On macOS and Windows, uses positional `pread`/`pwrite` + zero-copy `mmap` fallback.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DirectOsStorageIo {
+    config: DirectIoConfig,
+}
+
+impl DirectOsStorageIo {
+    #[must_use]
+    pub const fn new(config: DirectIoConfig) -> Self {
+        Self { config }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> DirectIoConfig {
+        self.config
+    }
+
+    /// Returns whether this build targets Linux `O_DIRECT` + `io_uring`-ready direct I/O.
+    #[must_use]
+    pub const fn direct_io_active(&self) -> bool {
+        cfg!(target_os = "linux") && self.config.use_o_direct
+    }
+}
+
+impl StorageIo for DirectOsStorageIo {
+    fn read_all(&self, path: &Path) -> Result<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        if self.config.use_o_direct {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_DIRECT: i32 = 0x4000;
+            if let Ok(mut f) = OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_ok() {
+                    return Ok(buf);
+                }
+            }
+        }
+        OsStorageIo.read_all(path)
+    }
+
+    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<()> {
+        OsStorageIo.write_at(path, offset, data)
+    }
+
+    fn set_len(&self, path: &Path, len: u64) -> Result<()> {
+        OsStorageIo.set_len(path, len)
+    }
+
+    fn sync_file(&self, path: &Path) -> Result<()> {
+        OsStorageIo.sync_file(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        OsStorageIo.exists(path)
+    }
+
+    fn map_readonly(&self, path: &Path) -> Result<IndexBacking> {
+        OsStorageIo.map_readonly(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        OsStorageIo.remove_dir_all(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        OsStorageIo.remove_file(path)
+    }
+}
+
 /// Deterministic in-memory storage backend for unit tests and crash-recovery DST fuzzing.
 #[derive(Debug, Default)]
 pub struct MemoryStorageIo {

@@ -345,46 +345,52 @@ pub fn HybridCollection.open(
     let graph_adj: Map<u64, Vec<GraphAdjEntry>> = Map.new()
     let next_row_idx: u32 = 0u32
 
-    // Hydrate only the active WAL-replayed memtable; flushed segments are scored directly on disk
-    // via their BLAKE3-verified `vec.idx`, `text.bm25`, and `graph.csr` companion readers.
-    if shard.branches.get_view(agenticdb.record.MAIN_BRANCH_ID) is .Some(main_b) {
-        let mi: u64 = 0u64
-        while mi < main_b.memtable.entries.len() {
-            if main_b.memtable.entries[mi] is .Put(rec) {
-                let row_idx: u32 = match rec.vector {
-                    .Some(v) => {
-                        if vec_dim > 0u64 && v.len() == vec_dim {
-                            let idx = vector_index.insert(v)?
-                            if idx + 1u32 > next_row_idx {
-                                next_row_idx = idx + 1u32
+    // Hydrate only the active WAL-replayed memtables across `main` and active child branches;
+    // flushed segments are scored directly on disk via `vec.idx`, `text.bm25`, and `graph.csr`.
+    let bids = shard.branch_ids()
+    let bi: u64 = 0u64
+    while bi < bids.len() {
+        let bid = bids[bi]
+        if shard.branches.get_view(bid) is .Some(branch) {
+            let mi: u64 = 0u64
+            while mi < branch.memtable.entries.len() {
+                if branch.memtable.entries[mi] is .Put(rec) {
+                    let row_idx: u32 = match rec.vector {
+                        .Some(v) => {
+                            if vec_dim > 0u64 && v.len() == vec_dim {
+                                let idx = vector_index.insert(v)?
+                                if idx + 1u32 > next_row_idx {
+                                    next_row_idx = idx + 1u32
+                                }
+                                idx
+                            } else {
+                                let idx = next_row_idx
+                                next_row_idx = next_row_idx + 1u32
+                                idx
                             }
-                            idx
-                        } else {
+                        },
+                        .None => {
                             let idx = next_row_idx
                             next_row_idx = next_row_idx + 1u32
                             idx
-                        }
-                    },
-                    .None => {
-                        let idx = next_row_idx
-                        next_row_idx = next_row_idx + 1u32
-                        idx
-                    },
+                        },
+                    }
+                    if rec.text is .Some(txt) {
+                        bm25_index.insert(row_idx, txt)
+                    }
+                    let ej: u64 = 0u64
+                    while ej < rec.edges.len() {
+                        let e = rec.edges[ej]
+                        add_graph_edge(mut graph_adj, rec.id, e.target_id, e.weight)
+                        add_graph_edge(mut graph_adj, e.target_id, rec.id, e.weight)
+                        ej = ej + 1u64
+                    }
+                    version_to_row.insert(version_key(bid, rec.lsn), row_idx)
                 }
-                if rec.text is .Some(txt) {
-                    bm25_index.insert(row_idx, txt)
-                }
-                let ej: u64 = 0u64
-                while ej < rec.edges.len() {
-                    let e = rec.edges[ej]
-                    add_graph_edge(mut graph_adj, rec.id, e.target_id, e.weight)
-                    add_graph_edge(mut graph_adj, e.target_id, rec.id, e.weight)
-                    ej = ej + 1u64
-                }
-                version_to_row.insert(version_key(agenticdb.record.MAIN_BRANCH_ID, rec.lsn), row_idx)
+                mi = mi + 1u64
             }
-            mi = mi + 1u64
         }
+        bi = bi + 1u64
     }
 
     HybridCollection {

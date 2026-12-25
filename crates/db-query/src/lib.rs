@@ -3,11 +3,13 @@
 
 pub mod bm25;
 pub mod planner;
+pub mod router;
 
 pub use bm25::{tokenize_hashes, Bm25Index};
 pub use planner::{
     recency_decay, HybridCollection, HybridHit, HybridQuery, HybridQueryResponse,
 };
+pub use router::{route_shard_id, MultiShardRouter, SpscRing};
 
 /// Standard Reciprocal Rank Fusion constant (`1 / (RRF_K + rank)`).
 pub const RRF_K: f32 = 60.0;

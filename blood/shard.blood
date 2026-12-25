@@ -215,6 +215,91 @@ pub fn ShardEngine.wal_file_path(e: ShardEngine, branch_id: u64) -> str fails { 
     }
 }
 
+/// Returns all active branch IDs on this shard (including `MAIN_BRANCH_ID`), sorted ascending.
+pub fn ShardEngine.branch_ids(e: ShardEngine) -> Vec<u64> {
+    let keys = e.branches.keys_view()
+    let ids: Vec<u64> = Vec.with_capacity(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        ids.push(keys[i])
+        i = i + 1u64
+    }
+    ids.sort()
+    ids
+}
+
+/// Returns the persisted `BranchPolicy` for `branch_id`.
+pub fn ShardEngine.branch_policy(
+    e: ShardEngine,
+    branch_id: u64,
+) -> agenticdb.record.BranchPolicy fails { agenticdb.error.DbError } {
+    match e.branches.get_view(branch_id) {
+        .Some(b) => b.manifest.state.policy,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+}
+
+/// Returns the latest live records written directly on `branch_id` itself (its own active
+/// memtable and flushed segments, excluding parent branches), ordered by ascending LSN.
+pub fn ShardEngine.branch_own_records(
+    e: ShardEngine,
+    branch_id: u64,
+) -> Vec<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let branch_opt = e.branches.get_view(branch_id)
+    let .Some(branch) = branch_opt else {
+        fail agenticdb.error.DbError.BranchNotFound { branch_id }
+    }
+    let now_ns = std.sys.Clock.now()
+    let snap = branch.wal.last_lsn
+    let seen_ids: Set<u64> = Set.new()
+    let out: Vec<agenticdb.record.Record> = Vec.new()
+
+    // 1. Active memtable latest entries on this branch
+    let vkeys = branch.memtable.versions.keys_view()
+    let vk: u64 = 0u64
+    while vk < vkeys.len() {
+        let rid = vkeys[vk]
+        let _ = seen_ids.insert(rid)
+        if branch.memtable.get(rid, snap, now_ns) is .Found(rec) {
+            out.push(move rec)
+        }
+        vk = vk + 1u64
+    }
+
+    // 2. Own flushed immutable segments (newest first)
+    let si: u64 = 0u64
+    while si < branch.segments.len() {
+        let seg = branch.segments[si]
+        let rc = seg.meta.record_count.to_u64()
+        let r: u64 = 0u64
+        while r < rc {
+            if seg.row_meta(r.to_u32()) is .Some(rm) {
+                if rm.lsn <= snap && !seen_ids.contains(rm.record_id) {
+                    let _ = seen_ids.insert(rm.record_id)
+                    if rm.payload_len > 0u32 && (rm.expires_at_ns == 0u64 || now_ns < rm.expires_at_ns) {
+                        if seg.read_record_row(r.to_u32())? is .Some(rec) {
+                            out.push(move rec)
+                        }
+                    }
+                }
+            }
+            r = r + 1u64
+        }
+        si = si + 1u64
+    }
+
+    out.sort_by { (a: agenticdb.record.Record, b: agenticdb.record.Record) -> Ordering =>
+        if a.lsn < b.lsn {
+            Ordering.Less
+        } else if a.lsn > b.lsn {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
 /// Rotates `branch_id` to a new 4KB-header WAL file (`file_seq + 1`, `base_lsn = last_lsn + 1`),
 /// returning the new `file_seq`.
 pub fn ShardEngine.rotate_wal(

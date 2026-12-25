@@ -586,6 +586,34 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
     /// (requires at least 2 L0 segments) and runs branch-aware union GC so any old L0 segments
     /// still pinned by child branches are preserved on disk.
     pub fn compact_l0_to_l1(&mut self, branch_id: BranchId) -> Result<Option<CompactionReport>> {
+        self.compact_level_to_target(branch_id, 0, 1, 2)
+    }
+
+    /// Compacts L1 (and existing L2) segments on `branch_id` into a single cold-tier-ready L2
+    /// Segment Bundle (requires at least 1 L1 segment) with branch-aware union GC.
+    pub fn compact_l1_to_l2(&mut self, branch_id: BranchId) -> Result<Option<CompactionReport>> {
+        self.compact_level_to_target(branch_id, 1, 2, 1)
+    }
+
+    /// Returns the number of active segments on `branch_id` at `level`.
+    pub fn segment_count_at_level(&self, branch_id: BranchId, level: u8) -> Result<usize> {
+        Ok(self
+            .branches
+            .get(&branch_id)
+            .ok_or(DbError::BranchNotFound(branch_id))?
+            .segments
+            .iter()
+            .filter(|s| s.meta.level == level)
+            .count())
+    }
+
+    fn compact_level_to_target(
+        &mut self,
+        branch_id: BranchId,
+        trigger_level: u8,
+        target_level: u8,
+        min_trigger_segments: usize,
+    ) -> Result<Option<CompactionReport>> {
         let now_ns = self.clock.now_ns();
         let (compacted_ids, merged_entries, dropped_tombstones, dropped_expired, deduplicated_versions) = {
             let branch = self
@@ -593,8 +621,12 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 .get(&branch_id)
                 .ok_or(DbError::BranchNotFound(branch_id))?;
             Self::ensure_writable(branch)?;
-            let l0_count = branch.segments.iter().filter(|s| s.meta.level == 0).count();
-            if l0_count < 2 {
+            let trigger_count = branch
+                .segments
+                .iter()
+                .filter(|s| s.meta.level == trigger_level)
+                .count();
+            if trigger_count < min_trigger_segments {
                 return Ok(None);
             }
 
@@ -671,18 +703,18 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             (compacted_ids, entries, dropped_tombs, dropped_exp, deduped)
         };
 
-        // Materialize and sync the new L1 segment BEFORE mutating MANIFEST.
+        // Materialize and sync the new target-level segment BEFORE mutating MANIFEST.
         let (output_segment, new_reader) = if merged_entries.is_empty() {
             (None, None)
         } else {
             let new_seg_id = self.next_segment_id;
             self.next_segment_id += 1;
-            let bundle = encode_segment_bundle(new_seg_id, 1, merged_entries)?;
+            let bundle = encode_segment_bundle(new_seg_id, target_level, merged_entries)?;
             let seg_dir = Self::segment_dir(&self.root, self.shard_id, new_seg_id);
             write_segment_bundle(&self.io, &seg_dir, &bundle)?;
             let seg_ref = SegmentRef {
                 segment_id: new_seg_id,
-                level: 1,
+                level: target_level,
                 min_lsn: bundle.meta.min_lsn,
                 max_lsn: bundle.meta.max_lsn,
                 record_count: bundle.meta.record_count,

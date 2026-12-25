@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod companions;
 pub mod error;
 pub mod io;
@@ -6,14 +7,19 @@ pub mod memtable;
 pub mod record;
 pub mod segment;
 pub mod shard;
+pub mod tiering;
 pub mod wal;
 
+pub use cache::{CacheStats, CachedStorageIo, S3FifoCache};
 pub use companions::{
     encode_bm25_file, encode_csr_file, encode_vec_file, Bm25SegmentReader, CsrEdge,
     CsrSegmentReader, VecRowInput, VecSegmentReader, BM25_MAGIC, CSR_MAGIC, VEC_MAGIC,
 };
 pub use error::{DbError, Result};
-pub use io::{Clock, MemoryStorageIo, MockClock, OsStorageIo, StorageIo, SystemClock};
+pub use io::{
+    Clock, DirectIoConfig, DirectOsStorageIo, MemoryStorageIo, MockClock, OsStorageIo, StorageIo,
+    SystemClock,
+};
 pub use manifest::{
     decode_branch_header, encode_branch_header, ManifestLog, ManifestOp, ManifestState, SegmentRef,
     BRANCH_MANIFEST_MAGIC,
@@ -26,6 +32,11 @@ pub use segment::{
     RECORDS_MAGIC, ROARING_MAGIC, SEG_META_MAGIC,
 };
 pub use shard::{CompactionReport, RowSource, ShardEngine, VisibleMeta, VisibleRecord};
+pub use tiering::{
+    decode_columnar_ipc, encode_columnar_ipc, segment_exists_locally, ColumnarBatch,
+    InMemoryObjectStore, LocalObjectStore, ObjectStore, OffloadReport, TierManager,
+    COLUMNAR_IPC_MAGIC,
+};
 pub use wal::{
     recover_wal_file, WalFileHeader, WalFrame, WalOp, WalRecoveryReport, WalWriter, WAL_MAGIC,
 };

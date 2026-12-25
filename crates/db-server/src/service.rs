@@ -129,6 +129,38 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
         Ok(lsn)
     }
 
+    /// Durably inserts a Flight-style batch of `records` on `branch_id` under RLS.
+    pub fn put_batch(
+        &mut self,
+        ctx: &RequestContext,
+        branch_id: BranchId,
+        records: Vec<Record>,
+    ) -> Result<Vec<u64>> {
+        self.contract
+            .validate_tenant(ctx)
+            .map_err(DbError::Codec)?;
+        if !ctx.admin_override {
+            for rec in &records {
+                if rec.tenant_id != ctx.tenant_id {
+                    return Err(DbError::Codec(format!(
+                        "RLS violation: tenant {} cannot write record {} for tenant {}",
+                        ctx.tenant_id, rec.id, rec.tenant_id
+                    )));
+                }
+            }
+        }
+        let mut lsns = Vec::with_capacity(records.len());
+        let ts_ns = self.clock.now_ns();
+        for mut rec in records {
+            let lsn = self.collection.put(branch_id, rec.clone())?;
+            rec.lsn = lsn;
+            self.broker.publish_put(branch_id, ts_ns, &rec);
+            lsns.push(lsn);
+        }
+        self.maybe_run_maintenance(branch_id)?;
+        Ok(lsns)
+    }
+
     fn maybe_run_maintenance(&mut self, branch_id: BranchId) -> Result<()> {
         let cfg = self.auto_maintenance;
         if cfg.memtable_flush_bytes > 0

@@ -1,9 +1,10 @@
-//! Zero-dependency local HTTP/1.1 + Server-Sent Events (SSE) transport for `AgenticDbService`.
+//! Zero-dependency local HTTP/1.1 + SSE + RFC 6455 WebSocket + Flight batch + gRPC transport.
 //!
 //! Endpoints:
 //! - `GET  /health`
 //! - `GET  /v1/contract`
 //! - `POST /v1/records`
+//! - `POST /v1/flight/ingest`
 //! - `DELETE /v1/records/<id>?branch_id=0&session_id=0`
 //! - `POST /v1/query`
 //! - `POST /v1/branches`
@@ -11,6 +12,9 @@
 //! - `POST /v1/flush`
 //! - `POST /v1/compact`
 //! - `GET  /v1/cdc/stream?branch_id=0&from_lsn=0&limit=<optional>`
+//! - `GET  /v1/ws?branch_id=0&from_lsn=0&limit=<optional>` (RFC 6455 WebSocket CDC)
+//! - `POST /agenticdb.v1.AgenticDb/Put` (gRPC 5-byte length-prefixed framing)
+//! - `POST /agenticdb.v1.AgenticDb/Query` (gRPC 5-byte length-prefixed framing)
 //!
 //! Every request carries tenant/agent RLS identity via headers:
 //! - `X-Tenant-Id` (default `1`)
@@ -32,6 +36,7 @@ use serde_json::json;
 
 use crate::contract::RequestContext;
 use crate::service::AgenticDbService;
+use crate::ws::{decode_grpc_frame, encode_grpc_frame, encode_ws_close, encode_ws_text, websocket_accept_key};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -102,6 +107,13 @@ struct CreateBranchRequest {
 struct FlushRequest {
     #[serde(default)]
     branch_id: BranchId,
+}
+
+#[derive(Debug, Deserialize)]
+struct FlightIngestRequest {
+    #[serde(default)]
+    branch_id: BranchId,
+    records: Vec<PutRecordRequest>,
 }
 
 #[derive(Debug, Serialize)]
@@ -575,9 +587,293 @@ pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Cl
                 ),
             }
         }
+        ("POST", "/v1/flight/ingest") => handle_flight_ingest(&mut stream, &req, &ctx, service),
+        ("POST", "/agenticdb.v1.AgenticDb/Put") => handle_grpc_put(&mut stream, &req, &ctx, service),
+        ("POST", "/agenticdb.v1.AgenticDb/Query") => handle_grpc_query(&mut stream, &req, &ctx, service),
         ("GET", "/v1/cdc/stream") => handle_cdc_sse(&mut stream, &req, &ctx, service),
+        ("GET", "/v1/ws") => handle_cdc_ws(&mut stream, &req, &ctx, service),
         _ => write_json(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#),
     }
+}
+
+fn write_grpc<W: Write>(writer: &mut W, grpc_status: u8, payload: &[u8]) -> std::io::Result<()> {
+    let framed = encode_grpc_frame(false, payload);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/grpc+json\r\nGrpc-Status: {grpc_status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        framed.len()
+    );
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(&framed)?;
+    writer.flush()
+}
+
+fn handle_flight_ingest<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
+    stream: &mut W,
+    req: &HttpRequest,
+    ctx: &RequestContext,
+    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+) -> std::io::Result<()> {
+    let payload: FlightIngestRequest = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": format!("invalid flight batch json: {e}") }).to_string(),
+            );
+        }
+    };
+    let records: Vec<Record> = payload
+        .records
+        .into_iter()
+        .map(|p| Record {
+            id: p.id,
+            lsn: 0,
+            tenant_id: p.tenant_id.unwrap_or(ctx.tenant_id),
+            agent_id: p.agent_id.unwrap_or(ctx.agent_id),
+            session_id: p.session_id,
+            created_at_ns: p.created_at_ns,
+            expires_at_ns: p.expires_at_ns,
+            importance: p.importance,
+            attrs: p.attrs.into(),
+            text: p.text,
+            vector: p.vector,
+            edges: p.edges.into(),
+            blob_ref: None,
+        })
+        .collect();
+    let res = {
+        let mut guard = service.lock().expect("service lock poisoned");
+        guard.put_batch(ctx, payload.branch_id, records)
+    };
+    match res {
+        Ok(lsns) => write_json(
+            stream,
+            200,
+            "OK",
+            &json!({
+                "ingested": lsns.len(),
+                "first_lsn": lsns.first().copied().unwrap_or(0),
+                "last_lsn": lsns.last().copied().unwrap_or(0),
+            })
+            .to_string(),
+        ),
+        Err(e) => write_json(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+fn handle_grpc_put<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
+    stream: &mut W,
+    req: &HttpRequest,
+    ctx: &RequestContext,
+    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+) -> std::io::Result<()> {
+    let (_compressed, raw_payload) = match decode_grpc_frame(&req.body) {
+        Ok(frame) => frame,
+        Err(e) => {
+            let err = json!({ "error": e }).to_string();
+            return write_grpc(stream, 3, err.as_bytes());
+        }
+    };
+    let payload: PutRecordRequest = match serde_json::from_slice(raw_payload) {
+        Ok(p) => p,
+        Err(e) => {
+            let err = json!({ "error": format!("invalid grpc json: {e}") }).to_string();
+            return write_grpc(stream, 3, err.as_bytes());
+        }
+    };
+    let rec = Record {
+        id: payload.id,
+        lsn: 0,
+        tenant_id: payload.tenant_id.unwrap_or(ctx.tenant_id),
+        agent_id: payload.agent_id.unwrap_or(ctx.agent_id),
+        session_id: payload.session_id,
+        created_at_ns: payload.created_at_ns,
+        expires_at_ns: payload.expires_at_ns,
+        importance: payload.importance,
+        attrs: payload.attrs.into(),
+        text: payload.text,
+        vector: payload.vector,
+        edges: payload.edges.into(),
+        blob_ref: None,
+    };
+    let res = {
+        let mut guard = service.lock().expect("service lock poisoned");
+        guard.put(ctx, payload.branch_id, rec)
+    };
+    match res {
+        Ok(lsn) => {
+            let body = json!({ "lsn": lsn }).to_string();
+            write_grpc(stream, 0, body.as_bytes())
+        }
+        Err(e) => {
+            let err = json!({ "error": e.to_string() }).to_string();
+            write_grpc(stream, 7, err.as_bytes())
+        }
+    }
+}
+
+fn handle_grpc_query<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
+    stream: &mut W,
+    req: &HttpRequest,
+    ctx: &RequestContext,
+    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+) -> std::io::Result<()> {
+    let (_compressed, raw_payload) = match decode_grpc_frame(&req.body) {
+        Ok(frame) => frame,
+        Err(e) => {
+            let err = json!({ "error": e }).to_string();
+            return write_grpc(stream, 3, err.as_bytes());
+        }
+    };
+    let payload: QueryRequest = match serde_json::from_slice(raw_payload) {
+        Ok(p) => p,
+        Err(e) => {
+            let err = json!({ "error": format!("invalid grpc json: {e}") }).to_string();
+            return write_grpc(stream, 3, err.as_bytes());
+        }
+    };
+    let mut q = HybridQuery::new(payload.branch_id, payload.top_k);
+    q.text_query = payload.text_query;
+    q.vector_query = payload.vector_query;
+    q.max_tokens = payload.max_tokens;
+    q.recency_half_life_ns = payload.recency_half_life_ns;
+    q.snapshot_lsn = payload.snapshot_lsn;
+    let res = {
+        let guard = service.lock().expect("service lock poisoned");
+        guard.query(ctx, q)
+    };
+    match res {
+        Ok(resp) => {
+            let hits: Vec<QueryHitDto> = resp
+                .hits
+                .into_iter()
+                .map(|h| QueryHitDto {
+                    id: h.record.id,
+                    lsn: h.record.lsn,
+                    tenant_id: h.record.tenant_id,
+                    agent_id: h.record.agent_id,
+                    score: h.score,
+                    text: h.record.text,
+                })
+                .collect();
+            let body = json!({
+                "hits": hits,
+                "compact_context": resp.compact_context,
+            })
+            .to_string();
+            write_grpc(stream, 0, body.as_bytes())
+        }
+        Err(e) => {
+            let err = json!({ "error": e.to_string() }).to_string();
+            write_grpc(stream, 7, err.as_bytes())
+        }
+    }
+}
+
+fn handle_cdc_ws<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
+    stream: &mut W,
+    req: &HttpRequest,
+    ctx: &RequestContext,
+    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+) -> std::io::Result<()> {
+    let Some(client_key) = req.headers.get("sec-websocket-key") else {
+        return write_json(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"missing Sec-WebSocket-Key header"}"#,
+        );
+    };
+    let from_lsn = req
+        .query
+        .get("from_lsn")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let limit: Option<usize> = req.query.get("limit").and_then(|v| v.parse().ok());
+    let mut filter = SubscriptionFilter::default();
+    if let Some(b) = req.query.get("branch_id").and_then(|v| v.parse().ok()) {
+        filter.branch_id = Some(b);
+    }
+    let sub_id = {
+        let mut guard = service.lock().expect("service lock poisoned");
+        match guard.subscribe(ctx, filter, from_lsn) {
+            Ok(id) => id,
+            Err(e) => {
+                return write_json(
+                    stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": e.to_string() }).to_string(),
+                );
+            }
+        }
+    };
+
+    let accept = websocket_accept_key(client_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes())?;
+    stream.flush()?;
+
+    let mut sent = 0usize;
+    loop {
+        let batch = {
+            let mut guard = service.lock().expect("service lock poisoned");
+            guard.poll_subscription(sub_id, 64)
+        };
+        let Some(batch) = batch else {
+            break;
+        };
+        if batch.events.is_empty() {
+            if let Some(max_ev) = limit {
+                if sent >= max_ev {
+                    let _ = stream.write_all(&encode_ws_close(1000, "limit reached"));
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        for ev in batch.events {
+            let op_name = match ev.op {
+                CdcOp::Put => "put",
+                CdcOp::Delete => "delete",
+                CdcOp::BranchFork { .. } => "branch_fork",
+            };
+            let data = json!({
+                "lsn": ev.lsn,
+                "branch_id": ev.branch_id,
+                "op": op_name,
+                "record_id": ev.record_id,
+                "tenant_id": ev.tenant_id,
+                "agent_id": ev.agent_id,
+                "session_id": ev.session_id,
+                "ts_ns": ev.ts_ns,
+            })
+            .to_string();
+            if stream.write_all(&encode_ws_text(&data)).is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+            sent += 1;
+            if let Some(max_ev) = limit {
+                if sent >= max_ev {
+                    let _ = stream.write_all(&encode_ws_close(1000, "limit reached"));
+                    let _ = stream.flush();
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn handle_cdc_sse<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
@@ -799,5 +1095,89 @@ mod tests {
         );
         assert!(drop_child.starts_with("HTTP/1.1 200 OK"));
         assert!(drop_child.contains(r#""unlinked_segment_ids":[1]"#));
+    }
+
+    #[test]
+    fn http_server_handles_flight_ingest_grpc_and_websocket_cdc() {
+        use crate::ws::{decode_ws_frame, WsOpcode};
+        use std::io::Cursor;
+
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(20_000));
+        let contract = AgentContract::new(4);
+        let svc = Arc::new(Mutex::new(
+            AgenticDbService::open(io, clock, PathBuf::from("/proto_test"), 0, contract, 128)
+                .expect("open service"),
+        ));
+
+        // 1. Flight bulk ingest
+        let batch_body = r#"{"branch_id":0,"records":[{"id":1,"text":"flight batch alpha","vector":[1.0,0.0,0.0,0.0]},{"id":2,"text":"flight batch beta","vector":[0.0,1.0,0.0,0.0]}]}"#;
+        let batch_req = format!(
+            "POST /v1/flight/ingest HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Length: {}\r\n\r\n{batch_body}",
+            batch_body.len()
+        );
+        let batch_resp = send_http(&svc, &batch_req);
+        assert!(batch_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(batch_resp.contains(r#""ingested":2"#));
+
+        // 2. gRPC length-prefixed Put & Query
+        let grpc_put_payload = encode_grpc_frame(
+            false,
+            br#"{"id":3,"text":"grpc framed record gamma","vector":[0.5,0.5,0.0,0.0]}"#,
+        );
+        let mut grpc_put_req = format!(
+            "POST /agenticdb.v1.AgenticDb/Put HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Type: application/grpc+json\r\nContent-Length: {}\r\n\r\n",
+            grpc_put_payload.len()
+        )
+        .into_bytes();
+        grpc_put_req.extend_from_slice(&grpc_put_payload);
+        let mut grpc_put_out = Vec::new();
+        handle_http_stream(grpc_put_req.as_slice(), &mut grpc_put_out, &svc).unwrap();
+        let hdr_end = grpc_put_out
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let hdr = std::str::from_utf8(&grpc_put_out[..hdr_end]).unwrap();
+        assert!(hdr.contains("Grpc-Status: 0"));
+        let (_, put_json) = decode_grpc_frame(&grpc_put_out[hdr_end + 4..]).unwrap();
+        assert!(std::str::from_utf8(put_json).unwrap().contains(r#""lsn":3"#));
+
+        let grpc_q_payload = encode_grpc_frame(false, br#"{"text_query":"gamma","top_k":3}"#);
+        let mut grpc_q_req = format!(
+            "POST /agenticdb.v1.AgenticDb/Query HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Length: {}\r\n\r\n",
+            grpc_q_payload.len()
+        )
+        .into_bytes();
+        grpc_q_req.extend_from_slice(&grpc_q_payload);
+        let mut grpc_q_out = Vec::new();
+        handle_http_stream(grpc_q_req.as_slice(), &mut grpc_q_out, &svc).unwrap();
+        let q_hdr_end = grpc_q_out
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let (_, q_json) = decode_grpc_frame(&grpc_q_out[q_hdr_end + 4..]).unwrap();
+        assert!(std::str::from_utf8(q_json).unwrap().contains(r#""id":3"#));
+
+        // 3. RFC 6455 WebSocket CDC stream
+        let ws_req = "GET /v1/ws?from_lsn=0&limit=2 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Tenant-Id: 1\r\n\r\n";
+        let mut ws_out = Vec::new();
+        handle_http_stream(ws_req.as_bytes(), &mut ws_out, &svc).unwrap();
+        let ws_hdr_end = ws_out
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let ws_hdr = std::str::from_utf8(&ws_out[..ws_hdr_end]).unwrap();
+        assert!(ws_hdr.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(ws_hdr.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        let mut cursor = Cursor::new(&ws_out[ws_hdr_end + 4..]);
+        let f1 = decode_ws_frame(&mut cursor).unwrap();
+        assert_eq!(f1.opcode, WsOpcode::Text);
+        assert!(std::str::from_utf8(&f1.payload).unwrap().contains(r#""record_id":1"#));
+        let f2 = decode_ws_frame(&mut cursor).unwrap();
+        assert_eq!(f2.opcode, WsOpcode::Text);
+        assert!(std::str::from_utf8(&f2.payload).unwrap().contains(r#""record_id":2"#));
+        let close = decode_ws_frame(&mut cursor).unwrap();
+        assert_eq!(close.opcode, WsOpcode::Close);
     }
 }
