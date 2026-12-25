@@ -1,41 +1,138 @@
 # AgenticDB
 
-**An ultra-fast, real-time, multi-modal database in Rust built for AI agents.**
+An embeddable database for AI agent memory, written twice - in Rust and in
+[Blood](https://github.com/anomalyco/blood) - with byte-compatible on-disk formats.
 
-AgenticDB unifies what AI agent systems normally stitch across four separate databases—structured state, filtered vector memory, lexical search, episodic knowledge graphs, and real-time pub/sub—into one thread-per-core Rust storage engine with native token-budgeted query outputs.
+> **Status: 0.1, experimental.** APIs and formats may change. Read [Security](#security)
+> before exposing the server to anything.
 
-## Design Pillars
+## What works today
 
-1. **Thread-per-Core, Shared-Nothing Execution:** One pinned OS thread per physical CPU core, partitioned by `(tenant_id, agent_id)`, with lock-free SPSC queues and `io_uring` + `O_DIRECT` on Linux (clean `pread` / `mmap` fallback on macOS and Windows).
-2. **Append-Only WAL + Immutable Zero-Copy Segments:** Group-committed CRC32C WAL + MVCC in-memory memtables in front of immutable `mmap` segment bundles (`records.dat`, `meta.roar`, `text.bm25`, `vec.idx`, `graph.csr`), compacted to NVMe and cold-tiered to object storage.
-3. **Filtered Hybrid Search First:** Roaring Bitmap pre-filtering executes *before* vector scoring, switching automatically between SIMD brute-force (small candidate masks, 100% recall) and filtered HNSW/DiskANN with two-stage `int8`/`1-bit` + `f16` reranking, fused with BM25, 1–2 hop CSR graph expansion, and exponential recency decay.
-4. **Native Real-Time CDC Streams:** WAL-coupled in-memory ring buffers push sub-millisecond deltas to subscribed agents and UIs over WebSockets and gRPC streams with `resume_after_lsn` replay.
-5. **Engine-Native Token Budgeting:** Queries support a hard `MAX_TOKENS` ceiling with UTF-8-safe truncation and exact `# omitted: N` metadata so results never overflow an LLM context window.
+- Append-only WAL with CRC32 framing and crash recovery, MVCC memtable, TTL.
+- Immutable `mmap` segment bundles, L0 -> L1 -> L2 compaction, zero-copy branches.
+- Hybrid search: Roaring pre-filter, filtered vector search (exact SIMD / HNSW / ACORN),
+  BM25, 1-hop graph boost, reciprocal rank fusion, recency decay.
+- `max_tokens` budgets on query output, so results fit an LLM context window.
+- Change streams over SSE and WebSocket.
+- Tenant-scoped reads, writes and deletes.
 
-## Workspace Layout (Planned)
+## Not implemented
 
-```text
-agenticDB/
-├── crates/
-│   ├── db-primitives/   # Shared zero-copy mmap, LE codecs, CasStore, Roaring/BM25/CSR, BudgetedWriter
-│   ├── db-core/         # Thread-per-core shards, WAL + group commit, memtable, MVCC, compaction
-│   ├── db-index/        # Filtered HNSW/DiskANN, SIMD int8 & 1-bit quantization, BM25 delta
-│   ├── db-query/        # Hybrid planner, Roaring pre-filter, RRF + time-decay fusion, projection
-│   ├── db-realtime/     # WAL-coupled CDC ring buffer, compiled predicate matcher, live streams
-│   ├── db-server/       # gRPC, Apache Arrow Flight, WebSockets, auth & tenant quotas
-│   └── db-cli/          # Admin CLI, criterion benchmarks, WAL inspector, DST fuzzer
-└── docs/
-    ├── ARCHITECTURE.md        # End-to-end system architecture & query execution pipeline
-    ├── STORAGE_FORMAT.md      # Byte-level WAL & Segment Bundle layouts + crash recovery
-    ├── FCG_EXTRACTION_PLAN.md # Shared foundation crate boundary with fast-code-graph (fcg)
-    └── ROADMAP.md             # Phased implementation milestones & benchmark gates
+The documents in `docs/` describe the target design. These parts of it do not exist yet:
+
+| Design says | Today |
+|---|---|
+| Thread-per-core with CPU pinning | One thread per shard, unpinned; the HTTP server is single-shard behind a mutex |
+| `io_uring`, `O_DIRECT` | Buffered file I/O. `DirectOsStorageIo` reads into unaligned buffers, so it falls back to buffered reads |
+| DiskANN | HNSW only |
+| gRPC, Arrow Flight | JSON over HTTP/1.1 with gRPC-style length framing; standard gRPC and Flight clients will not connect |
+| S3 / GCS tiering | An `ObjectStore` trait with in-memory and local-directory backends |
+
+## Rust quick start
+
+Requires Rust 1.91 or newer.
+
+```bash
+cargo build --release
 ```
+
+```bash
+./target/release/agenticdb demo
+```
+
+```bash
+./target/release/agenticdb serve --data-dir ./agenticdb_data --dim 4
+```
+
+```bash
+curl -X POST http://127.0.0.1:7420/v1/records -H 'X-Tenant-Id: 1' -d '{"id":1,"text":"retry with backoff","vector":[1,0,0,0]}'
+```
+
+```bash
+curl -X POST http://127.0.0.1:7420/v1/query -H 'X-Tenant-Id: 1' -d '{"text_query":"backoff","max_tokens":128}'
+```
+
+`--dim` defaults to 1536. Vectors of any other length are rejected.
+
+### HTTP routes
+
+| Method and path | Purpose |
+|---|---|
+| `GET /health`, `GET /v1/contract` | Liveness, server contract |
+| `POST /v1/records`, `DELETE /v1/records/{id}` | Write, delete |
+| `POST /v1/flight/ingest` | Batch write (JSON) |
+| `POST /v1/query` | Hybrid query |
+| `POST /v1/branches`, `DELETE /v1/branches/{id}` | Create, drop a branch |
+| `POST /v1/flush`, `POST /v1/compact` | Maintenance |
+| `GET /v1/cdc/stream`, `GET /v1/ws` | Change stream (SSE, WebSocket) |
+| `POST /agenticdb.v1.AgenticDb/{Put,Query}` | Length-framed JSON |
+
+## Blood quick start
+
+Requires the Blood toolchain 0.0.23
+([releases](https://github.com/anomalyco/blood/releases/tag/v0.0.23)).
+
+```bash
+cd blood
+```
+
+```bash
+blood test
+```
+
+```bash
+blood build --release -o agenticdb
+```
+
+```bash
+./agenticdb demo
+```
+
+`agenticdb --help` lists the commands. `agenticdb serve <dir>` is a batch protocol: it reads
+commands from stdin until EOF, then runs them. It is not a network server, and the CLI is a
+local administration tool with no tenant enforcement.
+
+## Security
+
+- **Tenant identity is not authenticated.** `X-Tenant-Id`, `X-Agent-Id` and
+  `X-Admin-Override` are taken at the caller's word. Tenant scoping protects cooperating
+  agents from each other's mistakes; it is not a boundary against a hostile client. Put your
+  own authentication in front and set these headers there.
+- **Branch drop, flush and compact are not tenant-scoped.** Any caller can run them.
+- **Loopback only unless a token is set.** To listen elsewhere, set `AGENTICDB_TOKEN`;
+  every route except `/health` then needs `Authorization: Bearer <token>`.
+- **No TLS.** Terminate TLS in a reverse proxy.
+- **No browser access.** Requests carrying an `Origin` header are refused.
+- **No connection or rate limits**, and an idle change stream holds its thread after the
+  client disconnects. Do not expose the server to untrusted networks.
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `crates/db-primitives` | Byte codecs, checksums, mmap and token-budget re-exports |
+| `crates/db-core` | WAL, memtable, segments, branches, compaction |
+| `crates/db-index` | Vector index, quantization, SIMD kernels |
+| `crates/db-query` | Hybrid planner, BM25, shard router |
+| `crates/db-realtime` | Change-data-capture broker |
+| `crates/db-server`, `crates/db-cli` | HTTP server and `agenticdb` binary |
+| `blood/` | The Blood implementation |
+| `golden_vectors/` | Fixtures proving both engines write identical bytes |
+
+`cargo test` rewrites `golden_vectors/rust_out` and compares it byte for byte with
+`golden_vectors/blood_out`, which `blood test` writes.
 
 ## Documentation
 
-- [System Architecture](docs/ARCHITECTURE.md)
-- [On-Disk Storage Format & Crash Recovery](docs/STORAGE_FORMAT.md)
-- [Filtered Vector Index & SIMD Quantization](docs/VECTOR_INDEX.md)
-- [Query API, `contract.json` & Real-Time Protocol](docs/QUERY_AND_API.md)
-- [Shared Primitives Extraction Plan (`fcg`)](docs/FCG_EXTRACTION_PLAN.md)
-- [Implementation Roadmap & Benchmark Gates](docs/ROADMAP.md)
+- [Architecture (design)](docs/ARCHITECTURE.md)
+- [On-disk format and crash recovery](docs/STORAGE_FORMAT.md)
+- [Vector index](docs/VECTOR_INDEX.md)
+- [Query API and real-time protocol (design)](docs/QUERY_AND_API.md)
+- [Shared primitives plan](docs/FCG_EXTRACTION_PLAN.md)
+- [Roadmap](docs/ROADMAP.md)
+
+## License
+
+[MIT](LICENSE)

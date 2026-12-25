@@ -1,5 +1,8 @@
 # Query API, `contract.json` & Real-Time Protocol Specification
 
+> Design document: the `AgentDb` API, namespace contract, gRPC and Arrow Flight below are
+> not implemented as written. For the routes that exist, see the [README](../README.md).
+
 This document specifies AgenticDB's **embedded Rust API**, **declarative `contract.json` schema & RLS policy**, **hybrid query DSL**, and **real-time WebSocket / gRPC streaming protocols**.
 
 ---

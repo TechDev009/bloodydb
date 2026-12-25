@@ -168,8 +168,8 @@ impl Default for DirectIoConfig {
 
 /// Phase 5 direct-I/O storage backend.
 ///
-/// On Linux with `use_o_direct: true`, sets `O_DIRECT` (`0x4000` on x86_64/aarch64) via
-/// `OpenOptionsExt::custom_flags` for page-cache bypass (paired with `CachedStorageIo` S3-FIFO).
+/// Experimental: does not bypass the page cache yet. Reads use unaligned buffers and `0x4000`
+/// is `O_DIRECT` on x86_64 only, so it falls back to `OsStorageIo`.
 /// On macOS and Windows, uses positional `pread`/`pwrite` + zero-copy `mmap` fallback.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirectOsStorageIo {
@@ -200,7 +200,11 @@ impl StorageIo for DirectOsStorageIo {
         if self.config.use_o_direct {
             use std::os::unix::fs::OpenOptionsExt;
             const O_DIRECT: i32 = 0x4000;
-            if let Ok(mut f) = OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
+            if let Ok(mut f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECT)
+                .open(path)
+            {
                 let mut buf = Vec::new();
                 if f.read_to_end(&mut buf).is_ok() {
                     return Ok(buf);

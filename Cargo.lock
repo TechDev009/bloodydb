@@ -224,7 +224,8 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fcg-core"
-version = "0.11.0"
+version = "0.12.0"
+source = "git+https://github.com/TechDev009/fast-code-graph.git?rev=59685e50a2cc940d909bbb4927e1c2a11e198103#59685e50a2cc940d909bbb4927e1c2a11e198103"
 dependencies = [
  "blake3",
  "globset",

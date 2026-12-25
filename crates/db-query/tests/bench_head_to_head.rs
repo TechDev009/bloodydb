@@ -256,7 +256,13 @@ fn bench_group_commit_and_10k_regimes() {
     println!("1. Group-commit WAL + HNSW + BM25 ingest: {ingest_ms} ms ({ingest_rps} rec/s)");
 
     bench_regime_queries(&col, "2a. Regime 1 (1% sel, 100 rows)", 1, dim, n_queries);
-    bench_regime_queries(&col, "2b. Regime 2 (48% sel, ~4800 rows)", 2, dim, n_queries);
+    bench_regime_queries(
+        &col,
+        "2b. Regime 2 (48% sel, ~4800 rows)",
+        2,
+        dim,
+        n_queries,
+    );
     bench_regime_queries(&col, "2c. Regime 3 (3% sel, 300 rows)", 3, dim, n_queries);
 
     let tf0 = Instant::now();
@@ -341,7 +347,9 @@ fn bench_group_commit_and_10k_regimes() {
         let mut q_i8 = Vec::with_capacity(vq.len());
         let mut q_sum = 0i32;
         for &x in &vq {
-            let q = ((x - min_val) / q_scale - 127.0).round().clamp(-127.0, 127.0) as i8;
+            let q = ((x - min_val) / q_scale - 127.0)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
             q_i8.push(q);
             q_sum += i32::from(q);
         }

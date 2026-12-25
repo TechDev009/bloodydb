@@ -231,18 +231,14 @@ impl VectorIndex {
 
     fn prune_neighbors(&self, center: u32, adj: &mut Vec<u32>, max_deg: usize) {
         let q = &self.int8_arena[center as usize];
-        adj.sort_unstable_by(|&a, &b| {
-            self.score_i8(q, b).total_cmp(&self.score_i8(q, a))
-        });
+        adj.sort_unstable_by(|&a, &b| self.score_i8(q, b).total_cmp(&self.score_i8(q, a)));
         adj.truncate(max_deg);
     }
 
     fn neighbors_at(&self, id: u32, upper_layer: Option<usize>) -> &[u32] {
         match upper_layer {
             None => &self.layer0[id as usize],
-            Some(l) => self.upper_layers[l]
-                .get(&id)
-                .map_or(&[], Vec::as_slice),
+            Some(l) => self.upper_layers[l].get(&id).map_or(&[], Vec::as_slice),
         }
     }
 
@@ -295,8 +291,8 @@ impl VectorIndex {
                     continue;
                 }
                 let s = self.score_i8(q, nb);
-                let should_push = results.len() < ef
-                    || results.peek().is_none_or(|worst| s > worst.0.score);
+                let should_push =
+                    results.len() < ef || results.peek().is_none_or(|worst| s > worst.0.score);
                 if should_push {
                     let node = ScoredNode { id: nb, score: s };
                     candidates.push(node);
@@ -479,7 +475,9 @@ impl VectorIndex {
                         if two_hop_used >= M_2HOP_CAP {
                             break;
                         }
-                        if !bitset_contains(&allowed_bits, w) || !bitset_test_and_set(&mut visited, w) {
+                        if !bitset_contains(&allowed_bits, w)
+                            || !bitset_test_and_set(&mut visited, w)
+                        {
                             continue;
                         }
                         two_hop_used += 1;

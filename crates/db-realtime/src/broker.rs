@@ -169,7 +169,8 @@ impl SubscriptionBroker {
     }
 
     pub fn publish_put(&mut self, branch_id: BranchId, ts_ns: u64, record: &Record) {
-        self.ring.publish(CdcEvent::from_put(branch_id, ts_ns, record));
+        self.ring
+            .publish(CdcEvent::from_put(branch_id, ts_ns, record));
     }
 
     #[allow(clippy::too_many_arguments)]

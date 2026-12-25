@@ -192,10 +192,13 @@ fn rust_blood_golden_binary_interop() {
             "graph.csr",
         ];
         for rel in files {
-            let r_bytes = fs::read(rust_dir.join(rel)).unwrap_or_else(|e| panic!("read rust {rel}: {e}"));
-            let b_bytes = fs::read(blood_dir.join(rel)).unwrap_or_else(|e| panic!("read blood {rel}: {e}"));
+            let r_bytes =
+                fs::read(rust_dir.join(rel)).unwrap_or_else(|e| panic!("read rust {rel}: {e}"));
+            let b_bytes =
+                fs::read(blood_dir.join(rel)).unwrap_or_else(|e| panic!("read blood {rel}: {e}"));
             assert_eq!(
-                r_bytes, b_bytes,
+                r_bytes,
+                b_bytes,
                 "BYTE MISMATCH between Rust and Blood for {rel} (rust_len={}, blood_len={})",
                 r_bytes.len(),
                 b_bytes.len()
@@ -203,27 +206,37 @@ fn rust_blood_golden_binary_interop() {
         }
 
         // Also explicitly decode Blood-written files via Rust readers
-        let wal_rep = recover_wal_file(&io, &blood_dir.join("wal_0_1.log"), 0, true).expect("rust decode blood wal");
+        let wal_rep = recover_wal_file(&io, &blood_dir.join("wal_0_1.log"), 0, true)
+            .expect("rust decode blood wal");
         assert_eq!(wal_rep.frames.len(), 2);
-        let decoded_r1: Record = postcard::from_bytes(&wal_rep.frames[0].payload).expect("postcard r1");
+        let decoded_r1: Record =
+            postcard::from_bytes(&wal_rep.frames[0].payload).expect("postcard r1");
         assert_eq!(decoded_r1.id, 1);
         assert_eq!(decoded_r1.text.as_deref(), Some("golden wal one"));
 
-        let mlog = ManifestLog::open_or_create(io, blood_dir.join("branch_0.manifest"), canonical_policy())
-            .expect("rust decode blood manifest");
+        let mlog = ManifestLog::open_or_create(
+            io,
+            blood_dir.join("branch_0.manifest"),
+            canonical_policy(),
+        )
+        .expect("rust decode blood manifest");
         assert_eq!(mlog.state().checkpoint_lsn, 2);
 
-        let seg = SegmentReader::open(&io, &blood_dir.join("seg_1")).expect("rust decode blood seg");
+        let seg =
+            SegmentReader::open(&io, &blood_dir.join("seg_1")).expect("rust decode blood seg");
         assert_eq!(seg.meta.record_count, 2);
 
-        let bm25 = Bm25SegmentReader::open(&io, &blood_dir.join("text.bm25")).expect("rust decode blood bm25");
+        let bm25 = Bm25SegmentReader::open(&io, &blood_dir.join("text.bm25"))
+            .expect("rust decode blood bm25");
         assert_eq!(bm25.postings(fnv1a_64_lower("agenticdb")).len(), 2);
 
-        let vidx = VecSegmentReader::open(&io, &blood_dir.join("vec.idx")).expect("rust decode blood vec.idx");
+        let vidx = VecSegmentReader::open(&io, &blood_dir.join("vec.idx"))
+            .expect("rust decode blood vec.idx");
         assert!(vidx.int8_row(0).is_some());
         assert!(vidx.f16_row(1).is_some());
 
-        let csr = CsrSegmentReader::open(&io, &blood_dir.join("graph.csr")).expect("rust decode blood graph.csr");
+        let csr = CsrSegmentReader::open(&io, &blood_dir.join("graph.csr"))
+            .expect("rust decode blood graph.csr");
         assert_eq!(csr.fwd_edges(0).len(), 1);
         assert_eq!(csr.rev_edges(1).len(), 1);
     }

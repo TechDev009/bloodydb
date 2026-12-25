@@ -105,6 +105,41 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
         self.contract.to_json()
     }
 
+    // Record ids are shard-global, so overwriting or deleting by id can cross tenants.
+    // Returns the current owner, or the caller's tenant when the id is free.
+    fn authorize_owner(
+        &self,
+        ctx: &RequestContext,
+        branch_id: BranchId,
+        record_id: u64,
+    ) -> Result<u32> {
+        match self
+            .collection
+            .shard()
+            .get_owned(branch_id, record_id, None)?
+        {
+            Some(existing) if existing.tenant_id != ctx.tenant_id && !ctx.admin_override => {
+                Err(DbError::Codec(format!(
+                    "RLS violation: tenant {} cannot modify record {record_id}",
+                    ctx.tenant_id
+                )))
+            }
+            Some(existing) => Ok(existing.tenant_id),
+            None => Ok(ctx.tenant_id),
+        }
+    }
+
+    fn validate_dim(&self, record: &Record) -> Result<()> {
+        let want = self.contract.vector_dim;
+        match &record.vector {
+            Some(v) if want > 0 && v.len() != want => Err(DbError::Codec(format!(
+                "vector has {} dimensions, contract requires {want}",
+                v.len()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Durably inserts `record` on `branch_id` under RLS and emits a WAL-coupled CDC event.
     pub fn put(
         &mut self,
@@ -112,15 +147,15 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
         branch_id: BranchId,
         mut record: Record,
     ) -> Result<u64> {
-        self.contract
-            .validate_tenant(ctx)
-            .map_err(DbError::Codec)?;
+        self.contract.validate_tenant(ctx).map_err(DbError::Codec)?;
         if record.tenant_id != ctx.tenant_id && !ctx.admin_override {
             return Err(DbError::Codec(format!(
                 "RLS violation: tenant {} cannot write record for tenant {}",
                 ctx.tenant_id, record.tenant_id
             )));
         }
+        self.authorize_owner(ctx, branch_id, record.id)?;
+        self.validate_dim(&record)?;
         let ts_ns = self.clock.now_ns();
         let lsn = self.collection.put(branch_id, record.clone())?;
         record.lsn = lsn;
@@ -136,9 +171,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
         branch_id: BranchId,
         records: Vec<Record>,
     ) -> Result<Vec<u64>> {
-        self.contract
-            .validate_tenant(ctx)
-            .map_err(DbError::Codec)?;
+        self.contract.validate_tenant(ctx).map_err(DbError::Codec)?;
         if !ctx.admin_override {
             for rec in &records {
                 if rec.tenant_id != ctx.tenant_id {
@@ -148,6 +181,11 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
                     )));
                 }
             }
+        }
+        // Check the whole batch before the first write so a rejection leaves nothing behind.
+        for rec in &records {
+            self.authorize_owner(ctx, branch_id, rec.id)?;
+            self.validate_dim(rec)?;
         }
         let mut lsns = Vec::with_capacity(records.len());
         let ts_ns = self.clock.now_ns();
@@ -184,9 +222,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
         record_id: u64,
         session_id: u64,
     ) -> Result<u64> {
-        self.contract
-            .validate_tenant(ctx)
-            .map_err(DbError::Codec)?;
+        self.contract.validate_tenant(ctx).map_err(DbError::Codec)?;
+        let owner = self.authorize_owner(ctx, branch_id, record_id)?;
         let ts_ns = self.clock.now_ns();
         let lsn = self.collection.shard_mut().delete(branch_id, record_id)?;
         self.broker.publish_delete(
@@ -194,7 +231,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
             lsn,
             ts_ns,
             record_id,
-            ctx.tenant_id,
+            owner,
             ctx.agent_id,
             session_id,
         );
@@ -318,7 +355,11 @@ mod tests {
 
         // Tenant 1 cannot write a record stamped with tenant 2.
         assert!(svc
-            .put(&t1, MAIN_BRANCH_ID, sample_rec(1, 2, "forged", vec![1.0, 0.0, 0.0, 0.0]))
+            .put(
+                &t1,
+                MAIN_BRANCH_ID,
+                sample_rec(1, 2, "forged", vec![1.0, 0.0, 0.0, 0.0])
+            )
             .is_err());
 
         svc.put(
@@ -352,6 +393,45 @@ mod tests {
     }
 
     #[test]
+    fn record_ids_cannot_be_overwritten_or_deleted_across_tenants() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let mut svc = AgenticDbService::open(
+            io,
+            clock,
+            PathBuf::from("/owner"),
+            0,
+            AgentContract::new(4),
+            64,
+        )
+        .unwrap();
+        let [t1, t2] = [1, 2].map(|tenant_id| RequestContext {
+            tenant_id,
+            agent_id: 1,
+            admin_override: false,
+        });
+        let unit = vec![1.0, 0.0, 0.0, 0.0];
+        let mine = |t: u32| sample_rec(1, t, "owned", unit.clone());
+
+        svc.put(&t1, MAIN_BRANCH_ID, mine(1)).unwrap();
+        // Ownership must hold both in the memtable and once flushed to a segment.
+        for _ in 0..2 {
+            assert!(svc.put(&t2, MAIN_BRANCH_ID, mine(2)).is_err());
+            assert!(svc.put_batch(&t2, MAIN_BRANCH_ID, vec![mine(2)]).is_err());
+            assert!(svc.delete(&t2, MAIN_BRANCH_ID, 1, 0).is_err());
+            svc.flush(MAIN_BRANCH_ID).unwrap();
+        }
+
+        // Once the owner deletes it, the id is free again, even across segments.
+        svc.delete(&t1, MAIN_BRANCH_ID, 1, 0).unwrap();
+        svc.flush(MAIN_BRANCH_ID).unwrap();
+        svc.put(&t2, MAIN_BRANCH_ID, mine(2)).unwrap();
+
+        let short = sample_rec(2, 2, "bad dim", vec![1.0]);
+        assert!(svc.put(&t2, MAIN_BRANCH_ID, short).is_err());
+    }
+
+    #[test]
     fn auto_maintenance_flushes_memtable_and_compacts_l0_to_l1() {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(1_000));
@@ -379,7 +459,12 @@ mod tests {
             svc.put(
                 &ctx,
                 MAIN_BRANCH_ID,
-                sample_rec(id, 1, &format!("auto compacted record {id}"), vec![1.0, 0.0, 0.0, 0.0]),
+                sample_rec(
+                    id,
+                    1,
+                    &format!("auto compacted record {id}"),
+                    vec![1.0, 0.0, 0.0, 0.0],
+                ),
             )
             .unwrap();
         }

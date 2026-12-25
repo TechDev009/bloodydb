@@ -138,7 +138,9 @@ pub fn decode_branch_header(bytes: &[u8]) -> Result<BranchPolicy> {
         )));
     }
     if &bytes[0..8] != BRANCH_MANIFEST_MAGIC {
-        return Err(DbError::CorruptManifest("invalid branch manifest magic".to_owned()));
+        return Err(DbError::CorruptManifest(
+            "invalid branch manifest magic".to_owned(),
+        ));
     }
     let stored_crc = read_u32_le(bytes, 76)
         .ok_or_else(|| DbError::CorruptManifest("missing header crc".to_owned()))?;

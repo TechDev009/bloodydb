@@ -36,6 +36,31 @@ fn default_main_policy() -> agenticdb.record.BranchPolicy {
     }
 }
 
+// Strict: a typo'd id must never fall back to a default and overwrite that record.
+fn parse_num(s: str, max: u64) -> u64 fails { agenticdb.error.DbError } {
+    let acc: u64 = 0u64
+    let ok = s.len() > 0u64
+    let i: u64 = 0u64
+    while ok && i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            ok = false
+        } else {
+            let d = (ch - 48u8).to_u64()
+            if acc > (max - d) / 10u64 {
+                ok = false
+            } else {
+                acc = acc * 10u64 + d
+                i = i + 1u64
+            }
+        }
+    }
+    if !ok {
+        fail agenticdb.error.DbError.Codec { msg: "invalid number: ${s}" }
+    }
+    acc
+}
+
 fn str_to_bytes(s: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_str(s)
@@ -455,11 +480,11 @@ fn join_from(toks: Vec<str>, start_idx: u64) -> str {
     try { b.to_str()? } catch { _ => "" }
 }
 
-/// Interactive JSON-line stdin/stdout server mode keeping a warm in-memory `Database` instance
-/// across requests (compatible with pipes, SSH, or `socat TCP-LISTEN:7474,fork EXEC:"./agenticdb serve ./data"`).
+/// Batch line protocol over stdin/stdout: reads until EOF, then runs each command in order
+/// against one open `Database`. Not a long-running interactive server.
 fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
     let db = agenticdb.router.Database.open(dir, num_shards, default_main_policy(), 4u64)?
-    write_line("{\"ok\":true,\"event\":\"ready\",\"dir\":\"${dir}\",\"shards\":${num_shards}}")
+    write_line("{\"ok\":true,\"event\":\"ready\",\"dir\":${std.json.encode(dir)},\"shards\":${num_shards}}")
 
     let raw = std.bytes.Bytes.new()
     while true {
@@ -485,34 +510,37 @@ fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, 
                     if op == "quit" || op == "exit" {
                         write_line("{\"ok\":true,\"event\":\"bye\"}")
                         break
-                    } else if op == "put" && toks.len() >= 4u64 {
-                        let id = parse_u64_default(toks[1], 1u64)
-                        let tenant = parse_u64_default(toks[2], 1u64).to_u32()
+                    }
+                    // A bad line must not discard the rest of the batch.
+                    let handled = try {
+                    if op == "put" && toks.len() >= 4u64 {
+                        let id = parse_num(toks[1], std.u64.MAX)?
+                        let tenant = parse_num(toks[2], 4294967295u64)?.to_u32()
                         let text = join_from(toks, 3u64)
                         let rec = make_cli_record(id, tenant, text, std.sys.Clock.now())
                         let (sid, lsn) = db.put(0u64, move rec)?
                         write_line("{\"ok\":true,\"op\":\"put\",\"id\":${id},\"shard\":${sid},\"lsn\":${lsn}}")
                     } else if op == "get" && toks.len() >= 2u64 {
-                        let id = parse_u64_default(toks[1], 1u64)
-                        let bid = if toks.len() >= 3u64 { parse_u64_default(toks[2], 0u64) } else { 0u64 }
+                        let id = parse_num(toks[1], std.u64.MAX)?
+                        let bid = if toks.len() >= 3u64 { parse_num(toks[2], std.u64.MAX)? } else { 0u64 }
                         match db.get(bid, id, .None)? {
                             .Some(r) => {
                                 let txt = match r.text { .Some(t) => t, .None => "" }
-                                write_line("{\"ok\":true,\"op\":\"get\",\"found\":true,\"id\":${r.id},\"lsn\":${r.lsn},\"tenant\":${r.tenant_id},\"text\":\"${txt}\"}")
+                                write_line("{\"ok\":true,\"op\":\"get\",\"found\":true,\"id\":${r.id},\"lsn\":${r.lsn},\"tenant\":${r.tenant_id},\"text\":${std.json.encode(txt)}}")
                             },
                             .None => write_line("{\"ok\":true,\"op\":\"get\",\"found\":false,\"id\":${id},\"branch\":${bid}}"),
                         }
                     } else if op == "delete" && toks.len() >= 2u64 {
-                        let id = parse_u64_default(toks[1], 1u64)
-                        let bid = if toks.len() >= 3u64 { parse_u64_default(toks[2], 0u64) } else { 0u64 }
+                        let id = parse_num(toks[1], std.u64.MAX)?
+                        let bid = if toks.len() >= 3u64 { parse_num(toks[2], std.u64.MAX)? } else { 0u64 }
                         let (sid, lsn) = db.delete(bid, id)?
                         write_line("{\"ok\":true,\"op\":\"delete\",\"id\":${id},\"branch\":${bid},\"shard\":${sid},\"lsn\":${lsn}}")
                     } else if op == "branch" {
-                        let parent = if toks.len() >= 2u64 { parse_u64_default(toks[1], 0u64) } else { 0u64 }
+                        let parent = if toks.len() >= 2u64 { parse_num(toks[1], std.u64.MAX)? } else { 0u64 }
                         let bid = db.create_branch(parent, 0u64, 0u64, false)?
                         write_line("{\"ok\":true,\"op\":\"branch\",\"branch_id\":${bid},\"parent\":${parent}}")
                     } else if op == "query" && toks.len() >= 3u64 {
-                        let tenant = parse_u64_default(toks[1], 1u64).to_u32()
+                        let tenant = parse_num(toks[1], 4294967295u64)?.to_u32()
                         let tq = join_from(toks, 2u64)
                         let q = agenticdb.query.HybridQuery.new(0u64, 5u64)
                         q.filter.tenant_id = .Some(tenant)
@@ -529,6 +557,11 @@ fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, 
                     } else {
                         write_line("{\"ok\":false,\"error\":\"unknown_or_invalid_command\"}")
                     }
+                    } catch {
+                        agenticdb.error.DbError.Codec { msg } => write_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}"),
+                        _ => write_line("{\"ok\":false,\"error\":\"command_failed\"}"),
+                    }
+                    let _ = handled
                 }
             }
         } else {
@@ -552,23 +585,26 @@ fn print_usage() needs { std.sys.Stdio } {
     write_line("  agenticdb bench [n_records] [dim] [n_queries]")
 }
 
-pub fn main() {
+/// Exit status: 0 success, 1 operation failed, 2 usage error.
+pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 0u64 {
             print_usage()
-            return ()
+            return 0u8
         }
         let cmd = args[0]
         if cmd == "--help" || cmd == "-h" || cmd == "help" {
             print_usage()
-            return ()
+            return 0u8
         }
 
         let res = try {
             if cmd == "demo" {
-                let out = agenticdb.server.run_cli_demo()?
-                write_line(out)
+                provide { std.sys.MemFs } {
+                    let out = agenticdb.server.run_cli_demo()?
+                    write_line(out)
+                }
             } else if cmd == "init" {
                 let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
                 let shards = if args.len() > 2u64 { parse_u64_default(args[2], 4u64).to_u16() } else { 4u16 }
@@ -579,10 +615,11 @@ pub fn main() {
             } else if cmd == "put" {
                 if args.len() < 5u64 {
                     write_line("usage: agenticdb put <dir> <id> <tenant_id> <text> [blob_text]")
+                    return 2u8
                 } else {
                     let dir = args[1]
-                    let id = parse_u64_default(args[2], 1u64)
-                    let tenant = parse_u64_default(args[3], 1u64).to_u32()
+                    let id = parse_num(args[2], std.u64.MAX)?
+                    let tenant = parse_num(args[3], 4294967295u64)?.to_u32()
                     let text = args[4]
                     let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
                     let rec = make_cli_record(id, tenant, text, std.sys.Clock.now())
@@ -598,10 +635,11 @@ pub fn main() {
             } else if cmd == "get" {
                 if args.len() < 3u64 {
                     write_line("usage: agenticdb get <dir> <id> [branch_id]")
+                    return 2u8
                 } else {
                     let dir = args[1]
-                    let id = parse_u64_default(args[2], 1u64)
-                    let branch = if args.len() > 3u64 { parse_u64_default(args[3], 0u64) } else { 0u64 }
+                    let id = parse_num(args[2], std.u64.MAX)?
+                    let branch = if args.len() > 3u64 { parse_num(args[3], std.u64.MAX)? } else { 0u64 }
                     let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
                     match db.get(branch, id, .None)? {
                         .Some(r) => {
@@ -618,9 +656,10 @@ pub fn main() {
             } else if cmd == "query" {
                 if args.len() < 4u64 {
                     write_line("usage: agenticdb query <dir> <tenant_id> <text_query> [top_k]")
+                    return 2u8
                 } else {
                     let dir = args[1]
-                    let tenant = parse_u64_default(args[2], 1u64).to_u32()
+                    let tenant = parse_num(args[2], 4294967295u64)?.to_u32()
                     let tq = args[3]
                     let k = if args.len() > 4u64 { parse_u64_default(args[4], 5u64) } else { 5u64 }
                     let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
@@ -662,7 +701,9 @@ pub fn main() {
             } else {
                 write_line("unknown command: ${cmd}")
                 print_usage()
+                return 2u8
             }
+            return 0u8
         } catch {
             agenticdb.error.DbError.Codec { msg } => std.sys.Stdio.eprintln("codec error: ${msg}"),
             agenticdb.error.DbError.Io { path, msg } => std.sys.Stdio.eprintln("io error (${path}): ${msg}"),
@@ -676,5 +717,6 @@ pub fn main() {
             _ => std.sys.Stdio.eprintln("unexpected error"),
         }
         let _ = res
+        1u8
     }
 }

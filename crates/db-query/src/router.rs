@@ -12,7 +12,9 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use db_core::{BranchId, BranchPolicy, Clock, CompactionReport, DbError, Record, Result, SegmentRef, StorageIo};
+use db_core::{
+    BranchId, BranchPolicy, Clock, CompactionReport, DbError, Record, Result, SegmentRef, StorageIo,
+};
 use db_primitives::budget::BudgetedWriter;
 
 use crate::planner::{HybridCollection, HybridHit, HybridQuery, HybridQueryResponse};
@@ -198,18 +200,19 @@ impl MultiShardRouter {
                                     record_id,
                                     reply,
                                 } => {
-                                    let _ =
-                                        reply.send(collection.shard_mut().delete(branch_id, record_id));
+                                    let _ = reply
+                                        .send(collection.shard_mut().delete(branch_id, record_id));
                                 }
                                 ShardCmd::Query { query, reply } => {
                                     let _ = reply.send(collection.query(&query));
                                 }
                                 ShardCmd::Flush { branch_id, reply } => {
-                                    let _ = reply.send(collection.shard_mut().flush_memtable(branch_id));
+                                    let _ = reply
+                                        .send(collection.shard_mut().flush_memtable(branch_id));
                                 }
                                 ShardCmd::Compact { branch_id, reply } => {
-                                    let _ =
-                                        reply.send(collection.shard_mut().compact_l0_to_l1(branch_id));
+                                    let _ = reply
+                                        .send(collection.shard_mut().compact_l0_to_l1(branch_id));
                                 }
                                 ShardCmd::Shutdown => break,
                             }

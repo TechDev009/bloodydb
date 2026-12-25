@@ -172,6 +172,27 @@ pub fn AgenticDbService.contract_json(svc: AgenticDbService) -> str {
     svc.contract.to_json()
 }
 
+// Record ids are shard-global, so overwriting or deleting by id can cross tenants.
+// Returns the current owner, or the caller's tenant when the id is free.
+fn AgenticDbService.authorize_owner(
+    svc: AgenticDbService,
+    ctx: RequestContext,
+    branch_id: u64,
+    record_id: u64,
+) -> u32 needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    match svc.collection.shard.get(branch_id, record_id, .None)? {
+        .Some(existing) => {
+            if existing.tenant_id != ctx.tenant_id && !ctx.admin_override {
+                fail agenticdb.error.DbError.Codec {
+                    msg: "RLS violation: tenant ${ctx.tenant_id} cannot modify record ${record_id}",
+                }
+            }
+            existing.tenant_id
+        },
+        .None => ctx.tenant_id,
+    }
+}
+
 /// Durably inserts `record` on `branch_id` under RLS and emits a WAL-coupled CDC event.
 pub fn AgenticDbService.put(
     mut svc: AgenticDbService,
@@ -183,6 +204,14 @@ pub fn AgenticDbService.put(
     if record.tenant_id != ctx.tenant_id && !ctx.admin_override {
         fail agenticdb.error.DbError.Codec {
             msg: "RLS violation: tenant ${ctx.tenant_id} cannot write record for tenant ${record.tenant_id}",
+        }
+    }
+    let _ = svc.authorize_owner(ctx, branch_id, record.id)?
+    if record.vector is .Some(v) {
+        if svc.contract.vector_dim > 0u64 && v.len() != svc.contract.vector_dim {
+            fail agenticdb.error.DbError.Codec {
+                msg: "vector has ${v.len()} dimensions, contract requires ${svc.contract.vector_dim}",
+            }
         }
     }
     let ts_ns = std.sys.Clock.now()
@@ -202,9 +231,10 @@ pub fn AgenticDbService.delete(
     session_id: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
     svc.contract.validate_tenant(ctx)?
+    let owner = svc.authorize_owner(ctx, branch_id, record_id)?
     let ts_ns = std.sys.Clock.now()
     let lsn = svc.collection.delete(branch_id, record_id)?
-    svc.broker.publish_delete(branch_id, lsn, ts_ns, record_id, ctx.tenant_id, ctx.agent_id, session_id)
+    svc.broker.publish_delete(branch_id, lsn, ts_ns, record_id, owner, ctx.agent_id, session_id)
     lsn
 }
 

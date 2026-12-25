@@ -422,7 +422,8 @@ pub fn write_segment_bundle<I: StorageIo>(
 pub fn encode_segment_meta(meta: &SegmentMeta) -> Result<Vec<u8>> {
     let file_count = u8::try_from(meta.files.len())
         .map_err(|_| DbError::Codec("segment file_count overflows u8".into()))?;
-    let mut out = Vec::with_capacity(SEG_META_HEADER_LEN + meta.files.len() * SEG_FILE_ENTRY_LEN + 4);
+    let mut out =
+        Vec::with_capacity(SEG_META_HEADER_LEN + meta.files.len() * SEG_FILE_ENTRY_LEN + 4);
     out.extend_from_slice(SEG_META_MAGIC);
     out.extend_from_slice(&meta.segment_id.to_le_bytes());
     out.extend_from_slice(&meta.min_lsn.to_le_bytes());
@@ -494,7 +495,8 @@ pub fn decode_segment_meta(bytes: &[u8]) -> Result<SegmentMeta> {
         record_count: read_u32_le(bytes, 48)
             .ok_or_else(|| DbError::Codec("bad record_count".into()))?,
         level: bytes[52],
-        live_bytes: read_u64_le(bytes, 56).ok_or_else(|| DbError::Codec("bad live_bytes".into()))?,
+        live_bytes: read_u64_le(bytes, 56)
+            .ok_or_else(|| DbError::Codec("bad live_bytes".into()))?,
         files,
     })
 }
@@ -620,9 +622,7 @@ impl SegmentReader {
             }
         }
 
-        if records_bytes.len() < RECORDS_HEADER_LEN + 4
-            || &records_bytes[0..8] != RECORDS_MAGIC
-        {
+        if records_bytes.len() < RECORDS_HEADER_LEN + 4 || &records_bytes[0..8] != RECORDS_MAGIC {
             return Err(DbError::Codec("invalid records.dat header".into()));
         }
         let rec_crc = read_u32_le(&records_bytes, records_bytes.len() - 4)
@@ -909,10 +909,8 @@ mod tests {
     fn segment_bundle_persists_and_mmaps_all_companion_indexes() {
         use crate::io::OsStorageIo;
 
-        let dir = std::env::temp_dir().join(format!(
-            "agenticdb_companions_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agenticdb_companions_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut r1 = sample_record(10, 1, "note", "rust mmap segment");
@@ -960,7 +958,10 @@ mod tests {
             assert!(matches!(csr.backing(), IndexBacking::Mmap(_)));
         }
 
-        assert_eq!(bm25.postings(fnv1a_64_lower("segment")), vec![(0, 1), (1, 1)]);
+        assert_eq!(
+            bm25.postings(fnv1a_64_lower("segment")),
+            vec![(0, 1), (1, 1)]
+        );
         assert_eq!(bm25.postings(fnv1a_64_lower("mmap")), vec![(0, 1)]);
         assert_eq!(vec_idx.dim, 4);
         assert_eq!(vec_idx.row_count, 2);

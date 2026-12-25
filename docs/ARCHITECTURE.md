@@ -1,5 +1,8 @@
 # AgenticDB System Architecture
 
+> Design document: it describes the target system. See "Not implemented" in the
+> [README](../README.md) for what differs today.
+
 This document defines the end-to-end architecture of **AgenticDB**, a high-throughput, low-latency Rust database engineered for AI agent memory, tool-trace ingestion, filtered hybrid retrieval, and real-time reactive workloads.
 
 ---

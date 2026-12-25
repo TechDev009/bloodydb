@@ -73,10 +73,7 @@ impl ObjectStore for InMemoryObjectStore {
     }
 
     fn delete_object(&self, key: &str) -> Result<()> {
-        self.objects
-            .lock()
-            .expect("object store lock")
-            .remove(key);
+        self.objects.lock().expect("object store lock").remove(key);
         Ok(())
     }
 
@@ -483,14 +480,8 @@ mod tests {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(5_000));
         let root = PathBuf::from("/tier_test");
-        let mut engine = ShardEngine::open(
-            Arc::clone(&io),
-            clock,
-            root.clone(),
-            0,
-            test_main_policy(),
-        )
-        .unwrap();
+        let mut engine =
+            ShardEngine::open(Arc::clone(&io), clock, root.clone(), 0, test_main_policy()).unwrap();
 
         for id in 1..=3u64 {
             engine

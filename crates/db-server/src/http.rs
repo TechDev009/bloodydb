@@ -16,7 +16,11 @@
 //! - `POST /agenticdb.v1.AgenticDb/Put` (gRPC 5-byte length-prefixed framing)
 //! - `POST /agenticdb.v1.AgenticDb/Query` (gRPC 5-byte length-prefixed framing)
 //!
-//! Every request carries tenant/agent RLS identity via headers:
+//! Access control: with a token, every route except `/health` needs `Authorization: Bearer`;
+//! without one the server binds loopback only. Browser-originated requests are always refused.
+//!
+//! Every request carries tenant/agent RLS identity via headers. These are asserted by the
+//! caller, not authenticated: anyone holding the token can act as any tenant.
 //! - `X-Tenant-Id` (default `1`)
 //! - `X-Agent-Id` (default `1`)
 //! - `X-Admin-Override` (`true` / `false`, default `false`)
@@ -36,9 +40,13 @@ use serde_json::json;
 
 use crate::contract::RequestContext;
 use crate::service::AgenticDbService;
-use crate::ws::{decode_grpc_frame, encode_grpc_frame, encode_ws_close, encode_ws_text, websocket_accept_key};
+use crate::ws::{
+    decode_grpc_frame, encode_grpc_frame, encode_ws_close, encode_ws_text, websocket_accept_key,
+};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEAD_BYTES: u64 = 64 * 1024;
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 struct PutRecordRequest {
@@ -130,14 +138,32 @@ struct QueryHitDto {
 pub struct HttpServer<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> {
     listener: TcpListener,
     service: Arc<Mutex<AgenticDbService<S, C>>>,
+    token: Option<Arc<str>>,
 }
 
 impl<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> HttpServer<S, C> {
+    /// Unauthenticated server. Fails for a non-loopback `addr`.
     pub fn bind(addr: &str, service: AgenticDbService<S, C>) -> std::io::Result<Self> {
+        Self::bind_with_token(addr, service, None)
+    }
+
+    pub fn bind_with_token(
+        addr: &str,
+        service: AgenticDbService<S, C>,
+        token: Option<String>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
+        let token = token.filter(|t| !t.is_empty()).map(Arc::from);
+        if token.is_none() && !listener.local_addr()?.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to listen beyond loopback without an auth token",
+            ));
+        }
         Ok(Self {
             listener,
             service: Arc::new(Mutex::new(service)),
+            token,
         })
     }
 
@@ -152,10 +178,15 @@ impl<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> HttpServer<S, C
     /// Accepts incoming TCP connections and spawns a worker thread per request/stream.
     pub fn serve_forever(self) -> std::io::Result<()> {
         for incoming in self.listener.incoming() {
-            let stream = incoming?;
+            // Accept errors (fd exhaustion, aborted handshakes) are transient.
+            let Ok(stream) = incoming else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
             let svc = Arc::clone(&self.service);
+            let token = self.token.clone();
             thread::spawn(move || {
-                let _ = handle_connection(stream, &svc);
+                let _ = handle_connection(stream, &svc, token.as_deref());
             });
         }
         Ok(())
@@ -172,8 +203,9 @@ struct HttpRequest {
 
 fn parse_request<R: Read>(input: R) -> std::io::Result<Option<HttpRequest>> {
     let mut reader = BufReader::new(input);
+    let mut head = (&mut reader).take(MAX_HEAD_BYTES);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
+    let n = head.read_line(&mut request_line)?;
     if n == 0 {
         return Ok(None);
     }
@@ -197,13 +229,20 @@ fn parse_request<R: Read>(input: R) -> std::io::Result<Option<HttpRequest>> {
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let read = head.read_line(&mut line)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
+    }
+
+    if head.limit() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request head exceeds 64 KiB limit",
+        ));
     }
 
     let content_len: usize = headers
@@ -249,7 +288,12 @@ fn extract_ctx(headers: &HashMap<String, String>) -> RequestContext {
     }
 }
 
-fn write_json<W: Write>(writer: &mut W, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
+fn write_json<W: Write>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -261,20 +305,86 @@ fn write_json<W: Write>(writer: &mut W, status: u16, reason: &str, body: &str) -
 fn handle_connection<S: StorageIo + Clone, C: Clock + Clone>(
     stream: TcpStream,
     service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    token: Option<&str>,
 ) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let reader = stream.try_clone()?;
-    handle_http_stream(reader, stream, service)
+    handle_request(reader, stream, service, token)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
+
+fn token_matches(header: Option<&String>, token: &str) -> bool {
+    let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    // Constant-time over the token bytes; only the length can leak.
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Returns the status to refuse `req` with, if any.
+fn refusal(req: &HttpRequest, token: Option<&str>) -> Option<(u16, &'static str, &'static str)> {
+    // Blocks cross-site writes and WebSocket hijacking from any web page.
+    if req.headers.contains_key("origin") {
+        return Some((
+            403,
+            "Forbidden",
+            r#"{"error":"browser requests are not allowed"}"#,
+        ));
+    }
+    match token {
+        Some(t) if req.path != "/health" && !token_matches(req.headers.get("authorization"), t) => {
+            Some((
+                401,
+                "Unauthorized",
+                r#"{"error":"missing or invalid bearer token"}"#,
+            ))
+        }
+        // Without a token, a foreign Host means DNS rebinding.
+        None if req
+            .headers
+            .get("host")
+            .is_some_and(|h| !is_loopback_host(h)) =>
+        {
+            Some((403, "Forbidden", r#"{"error":"unexpected Host header"}"#))
+        }
+        _ => None,
+    }
 }
 
 /// Handles one HTTP/1.1 request or SSE stream over arbitrary `Read`/`Write` transports.
 pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     reader: R,
+    stream: W,
+    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+) -> std::io::Result<()> {
+    handle_request(reader, stream, service, None)
+}
+
+fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
+    reader: R,
     mut stream: W,
     service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    token: Option<&str>,
 ) -> std::io::Result<()> {
     let Some(req) = parse_request(reader)? else {
         return Ok(());
     };
+    if let Some((status, reason, body)) = refusal(&req, token) {
+        return write_json(&mut stream, status, reason, body);
+    }
     let ctx = extract_ctx(&req.headers);
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -441,9 +551,12 @@ pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Cl
                 )
             };
             match res {
-                Ok(branch_id) => {
-                    write_json(&mut stream, 200, "OK", &json!({ "branch_id": branch_id }).to_string())
-                }
+                Ok(branch_id) => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({ "branch_id": branch_id }).to_string(),
+                ),
                 Err(e) => write_json(
                     &mut stream,
                     400,
@@ -588,8 +701,12 @@ pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Cl
             }
         }
         ("POST", "/v1/flight/ingest") => handle_flight_ingest(&mut stream, &req, &ctx, service),
-        ("POST", "/agenticdb.v1.AgenticDb/Put") => handle_grpc_put(&mut stream, &req, &ctx, service),
-        ("POST", "/agenticdb.v1.AgenticDb/Query") => handle_grpc_query(&mut stream, &req, &ctx, service),
+        ("POST", "/agenticdb.v1.AgenticDb/Put") => {
+            handle_grpc_put(&mut stream, &req, &ctx, service)
+        }
+        ("POST", "/agenticdb.v1.AgenticDb/Query") => {
+            handle_grpc_query(&mut stream, &req, &ctx, service)
+        }
         ("GET", "/v1/cdc/stream") => handle_cdc_sse(&mut stream, &req, &ctx, service),
         ("GET", "/v1/ws") => handle_cdc_ws(&mut stream, &req, &ctx, service),
         _ => write_json(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#),
@@ -982,6 +1099,39 @@ mod tests {
     }
 
     #[test]
+    fn refuses_browser_rebound_and_unauthenticated_requests() {
+        let status = |raw: &str, token: Option<&str>| {
+            let req = parse_request(raw.as_bytes()).unwrap().unwrap();
+            refusal(&req, token).map(|r| r.0)
+        };
+        let local = "POST /v1/query HTTP/1.1\r\nHost: 127.0.0.1:7420\r\n\r\n";
+        assert_eq!(status(local, None), None);
+        assert_eq!(
+            status("GET /health HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", None),
+            None
+        );
+        assert_eq!(
+            status(
+                "GET /v1/ws HTTP/1.1\r\nOrigin: http://a.example\r\n\r\n",
+                None
+            ),
+            Some(403)
+        );
+        assert_eq!(
+            status("GET /v1/contract HTTP/1.1\r\nHost: a.example\r\n\r\n", None),
+            Some(403)
+        );
+        assert_eq!(status(local, Some("s3cret")), Some(401));
+        let bearer = "POST /v1/query HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n";
+        assert_eq!(status(bearer, Some("s3cret")), None);
+        assert_eq!(status(bearer, Some("other!")), Some(401));
+        assert_eq!(status("GET /health HTTP/1.1\r\n\r\n", Some("s3cret")), None);
+
+        let oversized = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(70_000));
+        assert!(parse_request(oversized.as_bytes()).is_err());
+    }
+
+    #[test]
     fn http_server_handles_crud_hybrid_query_rls_flush_and_sse_cdc() {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(10_000));
@@ -1002,7 +1152,8 @@ mod tests {
         assert!(contract_resp.contains("\"vector_dim\": 4"));
 
         // 2. Put record under tenant 1
-        let put_body = r#"{"id":101,"text":"zero-copy mmap hybrid agent memory","vector":[1.0,0.0,0.0,0.0]}"#;
+        let put_body =
+            r#"{"id":101,"text":"zero-copy mmap hybrid agent memory","vector":[1.0,0.0,0.0,0.0]}"#;
         let put_req = format!(
             "POST /v1/records HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nX-Agent-Id: 7\r\nContent-Length: {}\r\n\r\n{put_body}",
             put_body.len()
@@ -1140,7 +1291,9 @@ mod tests {
         let hdr = std::str::from_utf8(&grpc_put_out[..hdr_end]).unwrap();
         assert!(hdr.contains("Grpc-Status: 0"));
         let (_, put_json) = decode_grpc_frame(&grpc_put_out[hdr_end + 4..]).unwrap();
-        assert!(std::str::from_utf8(put_json).unwrap().contains(r#""lsn":3"#));
+        assert!(std::str::from_utf8(put_json)
+            .unwrap()
+            .contains(r#""lsn":3"#));
 
         let grpc_q_payload = encode_grpc_frame(false, br#"{"text_query":"gamma","top_k":3}"#);
         let mut grpc_q_req = format!(
@@ -1162,10 +1315,7 @@ mod tests {
         let ws_req = "GET /v1/ws?from_lsn=0&limit=2 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Tenant-Id: 1\r\n\r\n";
         let mut ws_out = Vec::new();
         handle_http_stream(ws_req.as_bytes(), &mut ws_out, &svc).unwrap();
-        let ws_hdr_end = ws_out
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap();
+        let ws_hdr_end = ws_out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let ws_hdr = std::str::from_utf8(&ws_out[..ws_hdr_end]).unwrap();
         assert!(ws_hdr.starts_with("HTTP/1.1 101 Switching Protocols"));
         assert!(ws_hdr.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
@@ -1173,10 +1323,14 @@ mod tests {
         let mut cursor = Cursor::new(&ws_out[ws_hdr_end + 4..]);
         let f1 = decode_ws_frame(&mut cursor).unwrap();
         assert_eq!(f1.opcode, WsOpcode::Text);
-        assert!(std::str::from_utf8(&f1.payload).unwrap().contains(r#""record_id":1"#));
+        assert!(std::str::from_utf8(&f1.payload)
+            .unwrap()
+            .contains(r#""record_id":1"#));
         let f2 = decode_ws_frame(&mut cursor).unwrap();
         assert_eq!(f2.opcode, WsOpcode::Text);
-        assert!(std::str::from_utf8(&f2.payload).unwrap().contains(r#""record_id":2"#));
+        assert!(std::str::from_utf8(&f2.payload)
+            .unwrap()
+            .contains(r#""record_id":2"#));
         let close = decode_ws_frame(&mut cursor).unwrap();
         assert_eq!(close.opcode, WsOpcode::Close);
     }

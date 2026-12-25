@@ -28,11 +28,7 @@ pub struct CdcEvent {
 impl CdcEvent {
     /// Builds a `Put` CDC event directly from a committed `Record`.
     pub fn from_put(branch_id: BranchId, ts_ns: u64, record: &Record) -> Self {
-        let attr_hashes = record
-            .attrs
-            .iter()
-            .map(|(k, v)| hash_attr(*k, v))
-            .collect();
+        let attr_hashes = record.attrs.iter().map(|(k, v)| hash_attr(*k, v)).collect();
         Self {
             lsn: record.lsn,
             branch_id,

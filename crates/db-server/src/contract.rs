@@ -40,7 +40,10 @@ impl AgentContract {
 
     pub fn validate_tenant(&self, ctx: &RequestContext) -> Result<(), String> {
         if !self.allowed_tenants.is_empty() && !self.allowed_tenants.contains(&ctx.tenant_id) {
-            return Err(format!("tenant {} is not permitted by contract", ctx.tenant_id));
+            return Err(format!(
+                "tenant {} is not permitted by contract",
+                ctx.tenant_id
+            ));
         }
         Ok(())
     }

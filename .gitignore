@@ -1,6 +1,44 @@
-/target
-.fcg/
+# Build output
+target/
 blood/agenticdb
+blood/agenticdb.exe
+*.o
+*.obj
+*.exe
+*.dll
+*.dylib
+*.so
+*.pdb
+
+# Blood toolchain store
+blood/.blood/
+
+# Local database files
+agenticdb_data/
+
+# Secrets
+.env
+.env.*
+!.env.example
+.secrets
+*.pem
+*.key
+
+# Editors and OS
 .DS_Store
-*.tmp.*
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local tooling
+.fcg/
+.code-review-graph/
+.claude/
+
+# Logs and temporary files
 *.log
+*.tmp
+*.tmp.*
+# Golden interop WAL fixtures are test inputs, not logs.
+!golden_vectors/**/*.log

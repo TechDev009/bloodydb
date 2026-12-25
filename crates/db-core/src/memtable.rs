@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use db_primitives::roaring::RoaringBitmap;
 use db_primitives::fnv1a_64_lower;
+use db_primitives::roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::record::{AttrVal, Record};

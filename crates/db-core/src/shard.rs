@@ -200,13 +200,13 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         let checkpoint_lsn = manifest.state().checkpoint_lsn;
 
         // Open all active immutable Segment Bundles recorded in MANIFEST (newest-first).
-        let mut seg_refs: Vec<SegmentRef> = manifest
-            .state()
-            .active_segments
-            .values()
-            .copied()
-            .collect();
-        seg_refs.sort_unstable_by(|a, b| b.max_lsn.cmp(&a.max_lsn).then(b.segment_id.cmp(&a.segment_id)));
+        let mut seg_refs: Vec<SegmentRef> =
+            manifest.state().active_segments.values().copied().collect();
+        seg_refs.sort_unstable_by(|a, b| {
+            b.max_lsn
+                .cmp(&a.max_lsn)
+                .then(b.segment_id.cmp(&a.segment_id))
+        });
         let mut segments = Vec::with_capacity(seg_refs.len());
         for seg_ref in seg_refs {
             let dir = Self::segment_dir(root, shard_id, seg_ref.segment_id);
@@ -214,13 +214,13 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         }
 
         // Open all parent-pinned immutable Segment Bundles recorded in MANIFEST (newest-first).
-        let mut pin_refs: Vec<SegmentRef> = manifest
-            .state()
-            .pinned_segments
-            .values()
-            .copied()
-            .collect();
-        pin_refs.sort_unstable_by(|a, b| b.max_lsn.cmp(&a.max_lsn).then(b.segment_id.cmp(&a.segment_id)));
+        let mut pin_refs: Vec<SegmentRef> =
+            manifest.state().pinned_segments.values().copied().collect();
+        pin_refs.sort_unstable_by(|a, b| {
+            b.max_lsn
+                .cmp(&a.max_lsn)
+                .then(b.segment_id.cmp(&a.segment_id))
+        });
         let mut pinned_segments = Vec::with_capacity(pin_refs.len());
         for seg_ref in pin_refs {
             let dir = Self::segment_dir(root, shard_id, seg_ref.segment_id);
@@ -440,7 +440,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             {
                 rt.manifest.append(ManifestOp::PinSegment(seg_ref))?;
                 let dir = Self::segment_dir(&self.root, self.shard_id, seg_ref.segment_id);
-                rt.pinned_segments.push(SegmentReader::open(&self.io, &dir)?);
+                rt.pinned_segments
+                    .push(SegmentReader::open(&self.io, &dir)?);
             }
         }
         rt.pinned_segments.sort_unstable_by(|a, b| {
@@ -503,11 +504,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
 
     /// Returns the union of all `segment_id`s currently referenced across `main` and active branches.
     pub fn union_referenced_segments(&self) -> HashSet<u64> {
-        let states: Vec<&ManifestState> = self
-            .branches
-            .values()
-            .map(|b| b.manifest.state())
-            .collect();
+        let states: Vec<&ManifestState> =
+            self.branches.values().map(|b| b.manifest.state()).collect();
         ManifestState::union_referenced_segments(&states)
     }
 
@@ -615,7 +613,13 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         min_trigger_segments: usize,
     ) -> Result<Option<CompactionReport>> {
         let now_ns = self.clock.now_ns();
-        let (compacted_ids, merged_entries, dropped_tombstones, dropped_expired, deduplicated_versions) = {
+        let (
+            compacted_ids,
+            merged_entries,
+            dropped_tombstones,
+            dropped_expired,
+            deduplicated_versions,
+        ) = {
             let branch = self
                 .branches
                 .get(&branch_id)
@@ -866,8 +870,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                         }
                         let dead = is_tombstone
                             || (meta.expires_at_ns != 0 && meta.expires_at_ns <= now_ns);
-                        if let Some((pin_lsn, pin_dead, pin_branch, pin_seg, pin_row)) =
-                            best_pinned
+                        if let Some((pin_lsn, pin_dead, pin_branch, pin_seg, pin_row)) = best_pinned
                         {
                             if pin_lsn > meta.lsn {
                                 if pin_dead {
@@ -896,13 +899,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                         let dead = is_tombstone
                             || (meta.expires_at_ns != 0 && meta.expires_at_ns <= now_ns);
                         if best_pinned.is_none_or(|(lsn, ..)| meta.lsn > lsn) {
-                            best_pinned = Some((
-                                meta.lsn,
-                                dead,
-                                cur_id,
-                                seg.meta.segment_id,
-                                row_idx,
-                            ));
+                            best_pinned =
+                                Some((meta.lsn, dead, cur_id, seg.meta.segment_id, row_idx));
                         }
                         break;
                     }
@@ -1776,9 +1774,14 @@ mod dst_tests {
 
         // Reboot shard from disk: segment 1 loads from MANIFEST, LSNs 3..4 replay from WAL.
         drop(engine);
-        let recovered =
-            ShardEngine::open(Arc::clone(&io), Arc::clone(&clock), root, 0, prod_main_policy())
-                .unwrap();
+        let recovered = ShardEngine::open(
+            Arc::clone(&io),
+            Arc::clone(&clock),
+            root,
+            0,
+            prod_main_policy(),
+        )
+        .unwrap();
 
         assert_eq!(
             recovered
@@ -1878,23 +1881,35 @@ mod dst_tests {
 
         // Main reads from L1: rec 1 = v2, rec 2 = None, rec 3 = None, rec 4 = live-4.
         assert_eq!(
-            engine.get_owned(MAIN_BRANCH_ID, 1, None).unwrap().and_then(|r| r.text),
+            engine
+                .get_owned(MAIN_BRANCH_ID, 1, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("v2".to_string())
         );
         assert!(engine.get_owned(MAIN_BRANCH_ID, 2, None).unwrap().is_none());
         assert!(engine.get_owned(MAIN_BRANCH_ID, 3, None).unwrap().is_none());
         assert_eq!(
-            engine.get_owned(MAIN_BRANCH_ID, 4, None).unwrap().and_then(|r| r.text),
+            engine
+                .get_owned(MAIN_BRANCH_ID, 4, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("live-4".to_string())
         );
 
         // Child branch still reads its pre-compaction snapshot from pinned seg_1!
         assert_eq!(
-            engine.get_owned(child, 1, None).unwrap().and_then(|r| r.text),
+            engine
+                .get_owned(child, 1, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("v1".to_string())
         );
         assert_eq!(
-            engine.get_owned(child, 2, None).unwrap().and_then(|r| r.text),
+            engine
+                .get_owned(child, 2, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("to-delete".to_string())
         );
 
@@ -1905,17 +1920,28 @@ mod dst_tests {
 
         // Reboot shard from disk: only L1 remains active in MANIFEST and reads match.
         drop(engine);
-        let recovered =
-            ShardEngine::open(Arc::clone(&io), Arc::clone(&clock), root, 0, prod_main_policy())
-                .unwrap();
+        let recovered = ShardEngine::open(
+            Arc::clone(&io),
+            Arc::clone(&clock),
+            root,
+            0,
+            prod_main_policy(),
+        )
+        .unwrap();
         assert_eq!(recovered.segments(MAIN_BRANCH_ID).unwrap().len(), 1);
         assert_eq!(recovered.segments(MAIN_BRANCH_ID).unwrap()[0].meta.level, 1);
         assert_eq!(
-            recovered.get_owned(MAIN_BRANCH_ID, 1, None).unwrap().and_then(|r| r.text),
+            recovered
+                .get_owned(MAIN_BRANCH_ID, 1, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("v2".to_string())
         );
         assert_eq!(
-            recovered.get_owned(MAIN_BRANCH_ID, 4, None).unwrap().and_then(|r| r.text),
+            recovered
+                .get_owned(MAIN_BRANCH_ID, 4, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("live-4".to_string())
         );
     }
@@ -1940,7 +1966,10 @@ mod dst_tests {
 
         for id in 1u64..=3 {
             engine
-                .put(MAIN_BRANCH_ID, make_record(id, 1, format!("pre-flush-{id}"), 0))
+                .put(
+                    MAIN_BRANCH_ID,
+                    make_record(id, 1, format!("pre-flush-{id}"), 0),
+                )
                 .unwrap();
         }
         assert!(io.exists(&wal1));
@@ -1968,7 +1997,8 @@ mod dst_tests {
 
         // Inject torn tail garbage at the end of rotated wal_2 and reboot.
         let tail_off = engine.wal_write_offset(MAIN_BRANCH_ID).unwrap();
-        io.write_at(&wal2, tail_off, b"TORN_AFTER_ROTATION").unwrap();
+        io.write_at(&wal2, tail_off, b"TORN_AFTER_ROTATION")
+            .unwrap();
         drop(engine);
 
         let mut recovered = ShardEngine::open(
@@ -1983,16 +2013,25 @@ mod dst_tests {
         assert_eq!(recovered.durable_lsn(MAIN_BRANCH_ID).unwrap(), 5);
         for id in 1u64..=3 {
             assert_eq!(
-                recovered.get_owned(MAIN_BRANCH_ID, id, None).unwrap().and_then(|r| r.text),
+                recovered
+                    .get_owned(MAIN_BRANCH_ID, id, None)
+                    .unwrap()
+                    .and_then(|r| r.text),
                 Some(format!("pre-flush-{id}"))
             );
         }
         assert_eq!(
-            recovered.get_owned(MAIN_BRANCH_ID, 4, None).unwrap().and_then(|r| r.text),
+            recovered
+                .get_owned(MAIN_BRANCH_ID, 4, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("post-flush-4".to_string())
         );
         assert_eq!(
-            recovered.get_owned(MAIN_BRANCH_ID, 5, None).unwrap().and_then(|r| r.text),
+            recovered
+                .get_owned(MAIN_BRANCH_ID, 5, None)
+                .unwrap()
+                .and_then(|r| r.text),
             Some("post-flush-5".to_string())
         );
 

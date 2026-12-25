@@ -189,8 +189,12 @@ mod tests {
     fn simd_dot_i8_matches_scalar_bit_exact() {
         let kernels = SimdKernels::detect();
         for dim in [64usize, 128, 384, 768, 1536] {
-            let a: Vec<i8> = (0..dim).map(|i| ((i * 37) as i32 % 255 - 128) as i8).collect();
-            let b: Vec<i8> = (0..dim).map(|i| ((i * 53) as i32 % 255 - 128) as i8).collect();
+            let a: Vec<i8> = (0..dim)
+                .map(|i| ((i * 37) as i32 % 255 - 128) as i8)
+                .collect();
+            let b: Vec<i8> = (0..dim)
+                .map(|i| ((i * 53) as i32 % 255 - 128) as i8)
+                .collect();
             let simd = (kernels.dot_i8)(&a, &b);
             let scalar = dot_i8_scalar(&a, &b);
             assert_eq!(

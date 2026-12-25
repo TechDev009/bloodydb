@@ -59,7 +59,10 @@ impl Bm25Index {
             *entry = entry.saturating_add(1);
         }
         for (term_hash, tf) in tf_map {
-            self.postings.entry(term_hash).or_default().push((row_idx, tf));
+            self.postings
+                .entry(term_hash)
+                .or_default()
+                .push((row_idx, tf));
         }
     }
 

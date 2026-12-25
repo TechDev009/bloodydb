@@ -122,12 +122,11 @@ impl WalFrame {
         let aligned_len = align_up(raw_len, 8);
         out.resize(start + aligned_len, 0);
 
-        let payload_len_u32 = u32::try_from(self.payload.len()).map_err(|_| {
-            DbError::PayloadTooLarge {
+        let payload_len_u32 =
+            u32::try_from(self.payload.len()).map_err(|_| DbError::PayloadTooLarge {
                 len: self.payload.len(),
                 max: MAX_WAL_PAYLOAD_BYTES,
-            }
-        })?;
+            })?;
 
         let frame = &mut out[start..start + aligned_len];
         frame[4..8].copy_from_slice(&payload_len_u32.to_le_bytes());
@@ -253,7 +252,8 @@ impl<S: StorageIo> WalWriter<S> {
         if self.staging.is_empty() {
             return Ok(self.last_lsn);
         }
-        self.io.write_at(&self.path, self.write_offset, &self.staging)?;
+        self.io
+            .write_at(&self.path, self.write_offset, &self.staging)?;
         self.io.sync_file(&self.path)?;
         self.write_offset += self.staging.len() as u64;
         self.staging.clear();
@@ -306,9 +306,7 @@ pub fn recover_wal_file<S: StorageIo>(
         }
 
         match WalFrame::decode_at(&bytes, offset) {
-            Ok((frame, next_off))
-                if frame.prev_lsn == last_lsn && frame.lsn == last_lsn + 1 =>
-            {
+            Ok((frame, next_off)) if frame.prev_lsn == last_lsn && frame.lsn == last_lsn + 1 => {
                 last_lsn = frame.lsn;
                 frames.push(frame);
                 offset = next_off;
@@ -394,13 +392,28 @@ mod tests {
         };
 
         let mut writer = WalWriter::create(SharedMem(Arc::clone(&mem)), path.clone(), hdr).unwrap();
-        assert_eq!(writer.stage_record(WalOp::Put, 0, b"rec-1".to_vec()).unwrap(), 1);
-        assert_eq!(writer.stage_record(WalOp::Put, 1, b"rec-2".to_vec()).unwrap(), 2);
+        assert_eq!(
+            writer
+                .stage_record(WalOp::Put, 0, b"rec-1".to_vec())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            writer
+                .stage_record(WalOp::Put, 1, b"rec-2".to_vec())
+                .unwrap(),
+            2
+        );
         assert_eq!(writer.commit_batch().unwrap(), 2);
 
         // Append a third record and simulate a torn tail write by flipping a byte inside it.
         let offset_before_third = writer.write_offset as usize;
-        assert_eq!(writer.stage_record(WalOp::Delete, 0, b"rec-3".to_vec()).unwrap(), 3);
+        assert_eq!(
+            writer
+                .stage_record(WalOp::Delete, 0, b"rec-3".to_vec())
+                .unwrap(),
+            3
+        );
         assert_eq!(writer.commit_batch().unwrap(), 3);
         mem.corrupt_byte(&path, offset_before_third + 10);
 
@@ -427,7 +440,9 @@ mod tests {
         };
 
         let mut writer = WalWriter::create(SharedMem(Arc::clone(&mem)), path.clone(), hdr).unwrap();
-        writer.stage_record(WalOp::Put, 0, b"ack-1".to_vec()).unwrap();
+        writer
+            .stage_record(WalOp::Put, 0, b"ack-1".to_vec())
+            .unwrap();
         writer.commit_batch().unwrap();
         mem.corrupt_byte(&path, WAL_HEADER_PADDED_LEN + 20);
 

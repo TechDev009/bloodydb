@@ -7,7 +7,9 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::path::Path;
 
-use db_primitives::{align_up, checksum_crc32, read_u16_le, read_u32_le, read_u64_le, IndexBacking};
+use db_primitives::{
+    align_up, checksum_crc32, read_u16_le, read_u32_le, read_u64_le, IndexBacking,
+};
 
 use crate::error::{DbError, Result};
 use crate::io::StorageIo;
@@ -197,7 +199,11 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
             f32::from_bits(sign)
         } else {
             let val = (mant as f32) * 2.0f32.powi(-24);
-            if sign != 0 { -val } else { val }
+            if sign != 0 {
+                -val
+            } else {
+                val
+            }
         }
     } else if exp == 31 {
         f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
@@ -240,7 +246,11 @@ impl VecRowInput {
             max_val = 0.0;
         }
         let range = max_val - min_val;
-        let scale = if range <= f32::EPSILON { 1.0 } else { range / 254.0 };
+        let scale = if range <= f32::EPSILON {
+            1.0
+        } else {
+            range / 254.0
+        };
 
         let mut int8_vec = Vec::with_capacity(dim);
         let mut bin_words = vec![0u64; bin_words_len];
@@ -366,13 +376,17 @@ impl VecSegmentReader {
         }
         let hnsw = if hnsw_off < bytes.len() {
             if hnsw_off + 20 > bytes.len() || &bytes[hnsw_off..hnsw_off + 4] != b"HNSW" {
-                return Err(DbError::Codec("invalid frozen HNSW header in vec.idx".into()));
+                return Err(DbError::Codec(
+                    "invalid frozen HNSW header in vec.idx".into(),
+                ));
             }
             let crc_off = bytes.len() - 4;
             let stored_crc = read_u32_le(&bytes, crc_off).unwrap_or(0);
             let computed_crc = checksum_crc32(&bytes[hnsw_off..crc_off]);
             if stored_crc != computed_crc {
-                return Err(DbError::Codec("frozen HNSW CRC32 mismatch in vec.idx".into()));
+                return Err(DbError::Codec(
+                    "frozen HNSW CRC32 mismatch in vec.idx".into(),
+                ));
             }
             let ep_raw = read_u32_le(&bytes, hnsw_off + 4).unwrap_or(u32::MAX);
             let entry_point = (ep_raw != u32::MAX).then_some(ep_raw);
@@ -384,9 +398,12 @@ impl VecSegmentReader {
             let l0_offsets_off = hnsw_off + 16;
             let offsets_bytes = (node_count + 1) * 4;
             if l0_offsets_off + offsets_bytes > crc_off {
-                return Err(DbError::Codec("truncated frozen HNSW layer0 offsets".into()));
+                return Err(DbError::Codec(
+                    "truncated frozen HNSW layer0 offsets".into(),
+                ));
             }
-            let total_l0_edges = read_u32_le(&bytes, l0_offsets_off + node_count * 4).unwrap_or(0) as usize;
+            let total_l0_edges =
+                read_u32_le(&bytes, l0_offsets_off + node_count * 4).unwrap_or(0) as usize;
             let l0_edges_off = l0_offsets_off + offsets_bytes;
             let mut pos = l0_edges_off + total_l0_edges * 4;
             if pos > crc_off {
@@ -408,7 +425,9 @@ impl VecSegmentReader {
                     let deg = read_u32_le(&bytes, pos + 4).unwrap_or(0) as usize;
                     pos += 8;
                     if pos + deg * 4 > crc_off {
-                        return Err(DbError::Codec("truncated frozen HNSW upper neighbors".into()));
+                        return Err(DbError::Codec(
+                            "truncated frozen HNSW upper neighbors".into(),
+                        ));
                     }
                     let mut nbs = Vec::with_capacity(deg);
                     for b in 0..deg {
@@ -588,12 +607,18 @@ impl VecSegmentReader {
             max_val = 0.0;
         }
         let range = max_val - min_val;
-        let q_scale = if range <= f32::EPSILON { 1.0 } else { range / 254.0 };
+        let q_scale = if range <= f32::EPSILON {
+            1.0
+        } else {
+            range / 254.0
+        };
         let q_center = min_val + 127.0 * q_scale;
         let mut q_i8 = Vec::with_capacity(self.dim);
         let mut q_sum = 0i32;
         for &x in query {
-            let q = ((x - min_val) / q_scale - 127.0).round().clamp(-127.0, 127.0) as i8;
+            let q = ((x - min_val) / q_scale - 127.0)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
             q_i8.push(q);
             q_sum += i32::from(q);
         }
@@ -604,7 +629,10 @@ impl VecSegmentReader {
         };
 
         #[derive(Clone, Copy)]
-        struct Cand { score: f32, id: u32 }
+        struct Cand {
+            score: f32,
+            id: u32,
+        }
         impl PartialEq for Cand {
             fn eq(&self, other: &Self) -> bool {
                 self.id == other.id && self.score.to_bits() == other.score.to_bits()
@@ -612,11 +640,15 @@ impl VecSegmentReader {
         }
         impl Eq for Cand {}
         impl PartialOrd for Cand {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
         }
         impl Ord for Cand {
             fn cmp(&self, other: &Self) -> Ordering {
-                self.score.total_cmp(&other.score).then_with(|| other.id.cmp(&self.id))
+                self.score
+                    .total_cmp(&other.score)
+                    .then_with(|| other.id.cmp(&self.id))
             }
         }
 
@@ -663,9 +695,13 @@ impl VecSegmentReader {
         };
         let mark_visited = |vis: &mut [u64], id: u32| -> bool {
             let idx = id as usize;
-            if idx >= n_nodes { return false; }
+            if idx >= n_nodes {
+                return false;
+            }
             let mask = 1u64 << (idx & 63);
-            if (vis[idx >> 6] & mask) != 0 { return false; }
+            if (vis[idx >> 6] & mask) != 0 {
+                return false;
+            }
             vis[idx >> 6] |= mask;
             true
         };
@@ -685,7 +721,10 @@ impl VecSegmentReader {
         }
         for seed in seeds {
             if mark_visited(&mut visited, seed) {
-                let c = Cand { score: score_node(seed), id: seed };
+                let c = Cand {
+                    score: score_node(seed),
+                    id: seed,
+                };
                 candidates.push(c);
                 if is_allowed(seed) {
                     results.push(Reverse(c));
@@ -699,7 +738,8 @@ impl VecSegmentReader {
             }
             let uid = u.id as usize;
             let s0 = read_u32_le(&self.bytes, hnsw.l0_offsets_off + uid * 4).unwrap_or(0) as usize;
-            let e0 = read_u32_le(&self.bytes, hnsw.l0_offsets_off + (uid + 1) * 4).unwrap_or(0) as usize;
+            let e0 =
+                read_u32_le(&self.bytes, hnsw.l0_offsets_off + (uid + 1) * 4).unwrap_or(0) as usize;
             let mut two_hop_used = 0usize;
             for ei in s0..e0 {
                 let v = read_u32_le(&self.bytes, hnsw.l0_edges_off + ei * 4).unwrap_or(0);
@@ -718,10 +758,14 @@ impl VecSegmentReader {
                     }
                 } else if acorn_two_hop && two_hop_used < 32 {
                     let vid = v as usize;
-                    let s2 = read_u32_le(&self.bytes, hnsw.l0_offsets_off + vid * 4).unwrap_or(0) as usize;
-                    let e2 = read_u32_le(&self.bytes, hnsw.l0_offsets_off + (vid + 1) * 4).unwrap_or(0) as usize;
+                    let s2 = read_u32_le(&self.bytes, hnsw.l0_offsets_off + vid * 4).unwrap_or(0)
+                        as usize;
+                    let e2 = read_u32_le(&self.bytes, hnsw.l0_offsets_off + (vid + 1) * 4)
+                        .unwrap_or(0) as usize;
                     for wi in s2..e2 {
-                        if two_hop_used >= 32 { break; }
+                        if two_hop_used >= 32 {
+                            break;
+                        }
                         let w = read_u32_le(&self.bytes, hnsw.l0_edges_off + wi * 4).unwrap_or(0);
                         if is_allowed(w) && mark_visited(&mut visited, w) {
                             two_hop_used += 1;
@@ -774,7 +818,9 @@ pub struct CsrEdge {
 /// Encodes forward and reverse CSR adjacency arrays into `graph.csr` (`ADB_CSR1`).
 pub fn encode_csr_file(fwd: &[Vec<CsrEdge>], rev: &[Vec<CsrEdge>]) -> Result<Vec<u8>> {
     if fwd.len() != rev.len() {
-        return Err(DbError::Codec("graph.csr fwd/rev node_count mismatch".into()));
+        return Err(DbError::Codec(
+            "graph.csr fwd/rev node_count mismatch".into(),
+        ));
     }
     let node_count = u32::try_from(fwd.len())
         .map_err(|_| DbError::Codec("graph.csr node_count overflows u32".into()))?;

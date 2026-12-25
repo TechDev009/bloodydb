@@ -63,10 +63,7 @@ fn run_demo() {
     println!("  forked_branch : {scratch}");
     println!("  hybrid_hits   : {}", resp.hits.len());
     println!("  cdc_events    : {}", cdc.events.len());
-    println!(
-        "  flushed_seg   : {}",
-        seg.map_or(0, |s| s.segment_id)
-    );
+    println!("  flushed_seg   : {}", seg.map_or(0, |s| s.segment_id));
     if let Some(ctx_str) = resp.compact_context {
         println!("\n{ctx_str}");
     }
@@ -93,7 +90,11 @@ fn normalized_vec(seed: u64, dim: usize) -> Vec<f32> {
 
 fn run_bench() {
     let kernels = SimdKernels::detect();
-    println!("AgenticDB {} micro-benchmarks (SIMD: {})", env!("CARGO_PKG_VERSION"), kernels.backend_name);
+    println!(
+        "AgenticDB {} micro-benchmarks (SIMD: {})",
+        env!("CARGO_PKG_VERSION"),
+        kernels.backend_name
+    );
 
     // 1. SIMD int8 dot product (1536-dim, 200k ops)
     let a: Vec<i8> = (0..1536).map(|i| ((i * 37) % 255 - 128) as i8).collect();
@@ -166,7 +167,9 @@ fn run_bench() {
             expires_at_ns: 0,
             importance: 1.0,
             attrs: Default::default(),
-            text: Some(format!("agenticdb wal segment hybrid vector memory item {id}")),
+            text: Some(format!(
+                "agenticdb wal segment hybrid vector memory item {id}"
+            )),
             vector: Some(normalized_vec(id, 64)),
             edges: Default::default(),
             blob_ref: None,
@@ -193,7 +196,8 @@ fn run_bench() {
     );
 
     // 4. Flushed mmap + Compacted L1 zero-copy hybrid query (OsStorageIo, 500 records, 0 heap hydration)
-    let mmap_dir = std::env::temp_dir().join(format!("agenticdb_bench_mmap_{}", std::process::id()));
+    let mmap_dir =
+        std::env::temp_dir().join(format!("agenticdb_bench_mmap_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&mmap_dir);
     let mut os_svc = AgenticDbService::open(
         db_core::OsStorageIo,
@@ -284,10 +288,15 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
                     dim = v;
                 }
             }
-            _ => {}
+            other => {
+                eprintln!("unknown serve flag: {other}");
+                std::process::exit(2);
+            }
         }
     }
 
+    // Env, not a flag, so the secret never shows up in process listings.
+    let token = std::env::var("AGENTICDB_TOKEN").ok();
     let contract = AgentContract::new(dim);
     let svc = AgenticDbService::open(
         db_core::OsStorageIo,
@@ -299,7 +308,10 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
     )
     .expect("open AgenticDB service");
 
-    let server = db_server::HttpServer::bind(&addr, svc).expect("bind HTTP server");
+    let server = db_server::HttpServer::bind_with_token(&addr, svc, token).unwrap_or_else(|e| {
+        eprintln!("cannot listen on {addr}: {e} (set AGENTICDB_TOKEN)");
+        std::process::exit(1);
+    });
     let bound = server.local_addr().expect("local_addr");
     println!(
         "agenticdb {} listening on http://{bound} (data_dir={}, vector_dim={dim})",
@@ -322,10 +334,13 @@ fn main() {
         _ => {
             println!("agenticdb {}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
-            println!("  agenticdb contract                               Print default contract.json");
+            println!(
+                "  agenticdb contract                               Print default contract.json"
+            );
             println!("  agenticdb demo                                   Run end-to-end storage + hybrid + CDC + flush demo");
             println!("  agenticdb bench                                  Run SIMD, ACORN, and 5-stage hybrid micro-benchmarks");
-            println!("  agenticdb serve [--addr ADDR] [--data-dir DIR]   Start local HTTP + SSE CDC server");
+            println!("  agenticdb serve [--addr ADDR] [--data-dir DIR] [--dim N]");
+            println!("                  Local HTTP + SSE CDC server (AGENTICDB_TOKEN required beyond loopback)");
         }
     }
 }

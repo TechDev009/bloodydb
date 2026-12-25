@@ -4,9 +4,9 @@ To avoid maintaining two copies of the same zero-copy storage and indexing codeâ
 
 ---
 
-## 1. Current Phase 1 Setup (Interim Path Dependency)
+## 1. Current Setup (Interim Git Dependency)
 
-- `crates/db-primitives` depends directly on `fcg-core` via a workspace path dependency (`fcg-core = { path = "../fast code graph/crates/fcg-core" }`) and re-exports only the shared primitives (`budget`, `CasStore`, `roaring`, `blake3`).
+- `crates/db-primitives` depends on `fcg-core` from [fast-code-graph](https://github.com/TechDev009/fast-code-graph), pinned to a commit in the workspace `Cargo.toml`, and re-exports only the shared primitives (`budget`, `CasStore`, `roaring`, `blake3`).
 - **Isolation rule:** No other AgenticDB crate (`db-core`, `db-index`, `db-query`, `db-realtime`, `db-server`, `db-cli`) may import `fcg-core` directly.
 - Once `fast-code-graph` extracts its zero-tree-sitter foundation crate, only `crates/db-primitives/Cargo.toml` changesâ€”zero downstream refactoring.
 

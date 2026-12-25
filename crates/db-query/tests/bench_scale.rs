@@ -133,7 +133,9 @@ fn phase5_selectivity_recall_spsc_and_s3fifo_benchmarks() {
 
             let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
             q.filter.tenant_id = Some(1);
-            q.filter.attrs.push((attr_key, AttrVal::Str(attr_val.into())));
+            q.filter
+                .attrs
+                .push((attr_key, AttrVal::Str(attr_val.into())));
             q.vector_query = Some(qv);
 
             let t0 = Instant::now();

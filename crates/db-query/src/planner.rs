@@ -229,16 +229,16 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         }
 
         // Stage 1: Metadata-only MVCC + TTL + RoaringBitmap pre-filter (zero payload decoding).
-        let visible_metas = self
-            .shard
-            .filter_visible_meta(q.branch_id, &q.filter, q.snapshot_lsn)?;
+        let visible_metas =
+            self.shard
+                .filter_visible_meta(q.branch_id, &q.filter, q.snapshot_lsn)?;
         if visible_metas.is_empty() {
             return Ok(HybridQueryResponse {
                 hits: Vec::new(),
                 vector_regime: None,
-                compact_context: q.max_tokens.map(|b| {
-                    BudgetedWriter::new("# agenticdb hits (0)", b).finish(None)
-                }),
+                compact_context: q
+                    .max_tokens
+                    .map(|b| BudgetedWriter::new("# agenticdb hits (0)", b).finish(None)),
             });
         }
 
@@ -348,15 +348,14 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                                 }
                             }
                             if vector_regime.is_none() {
-                                let sel = (srows.len() as f64)
-                                    / (vec_reader.row_count.max(1) as f64);
-                                vector_regime = Some(
-                                    if sel >= db_index::ACORN_SELECTIVITY_THRESHOLD {
+                                let sel =
+                                    (srows.len() as f64) / (vec_reader.row_count.max(1) as f64);
+                                vector_regime =
+                                    Some(if sel >= db_index::ACORN_SELECTIVITY_THRESHOLD {
                                         SearchRegime::InlineFilteredHnsw
                                     } else {
                                         SearchRegime::AcornTwoHopHnsw
-                                    },
-                                );
+                                    });
                             }
                             let hnsw_hits = vec_reader.search_frozen_hnsw(
                                 &srows,
@@ -463,9 +462,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                                 }
                             }
                             if screened.len() > rerank_k {
-                                screened.select_nth_unstable_by(rerank_k, |a, b| {
-                                    b.2.total_cmp(&a.2)
-                                });
+                                screened
+                                    .select_nth_unstable_by(rerank_k, |a, b| b.2.total_cmp(&a.2));
                                 screened.truncate(rerank_k);
                             }
                             // Stage 2a-ii: Exact `f16` rerank on top-`rerank_k` screened candidates.
@@ -488,8 +486,11 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     }
                 }
                 vec_hits.sort_unstable_by(|a, b| {
-                    b.1.total_cmp(&a.1)
-                        .then(visible_metas[a.0].record_id.cmp(&visible_metas[b.0].record_id))
+                    b.1.total_cmp(&a.1).then(
+                        visible_metas[a.0]
+                            .record_id
+                            .cmp(&visible_metas[b.0].record_id),
+                    )
                 });
                 vec_hits.truncate(candidate_k);
             }
@@ -571,8 +572,11 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 }
             }
             bm25_hits.sort_unstable_by(|a, b| {
-                b.1.total_cmp(&a.1)
-                    .then(visible_metas[a.0].record_id.cmp(&visible_metas[b.0].record_id))
+                b.1.total_cmp(&a.1).then(
+                    visible_metas[a.0]
+                        .record_id
+                        .cmp(&visible_metas[b.0].record_id),
+                )
             });
             bm25_hits.truncate(candidate_k);
         }
@@ -766,50 +770,75 @@ mod tests {
     fn five_stage_hybrid_pipeline_fuses_vector_bm25_graph_decay_and_budget() {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(10_000));
-        let mut col =
-            HybridCollection::open(io, Arc::clone(&clock), PathBuf::from("/hybrid"), 0, prod_policy(), 4)
-                .expect("open");
+        let mut col = HybridCollection::open(
+            io,
+            Arc::clone(&clock),
+            PathBuf::from("/hybrid"),
+            0,
+            prod_policy(),
+            4,
+        )
+        .expect("open");
 
-        let make_rec = |id: u64, created_at_ns: u64, text: &str, vec: Vec<f32>, edge: Option<u64>| {
-            let mut rec = Record {
-                id,
-                lsn: 0,
-                tenant_id: 1,
-                agent_id: 42,
-                session_id: 1,
-                created_at_ns,
-                expires_at_ns: 0,
-                importance: 1.0,
-                attrs: Default::default(),
-                text: Some(text.to_string()),
-                vector: Some(vec),
-                edges: Default::default(),
-                blob_ref: None,
+        let make_rec =
+            |id: u64, created_at_ns: u64, text: &str, vec: Vec<f32>, edge: Option<u64>| {
+                let mut rec = Record {
+                    id,
+                    lsn: 0,
+                    tenant_id: 1,
+                    agent_id: 42,
+                    session_id: 1,
+                    created_at_ns,
+                    expires_at_ns: 0,
+                    importance: 1.0,
+                    attrs: Default::default(),
+                    text: Some(text.to_string()),
+                    vector: Some(vec),
+                    edges: Default::default(),
+                    blob_ref: None,
+                };
+                rec.attrs.push((1, AttrVal::Str("memory".into())));
+                if let Some(target) = edge {
+                    rec.edges.push(Edge {
+                        target_id: target,
+                        kind: 1,
+                        weight: 1.0,
+                    });
+                }
+                rec
             };
-            rec.attrs.push((1, AttrVal::Str("memory".into())));
-            if let Some(target) = edge {
-                rec.edges.push(Edge {
-                    target_id: target,
-                    kind: 1,
-                    weight: 1.0,
-                });
-            }
-            rec
-        };
 
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(1, 9_500, "agenticdb wal crash recovery", vec![1.0, 0.0, 0.0, 0.0], Some(99)),
+            make_rec(
+                1,
+                9_500,
+                "agenticdb wal crash recovery",
+                vec![1.0, 0.0, 0.0, 0.0],
+                Some(99),
+            ),
         )
         .unwrap();
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(2, 1_000, "agenticdb wal crash recovery", vec![1.0, 0.0, 0.0, 0.0], None),
+            make_rec(
+                2,
+                1_000,
+                "agenticdb wal crash recovery",
+                vec![1.0, 0.0, 0.0, 0.0],
+                None,
+            ),
         )
         .unwrap();
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(3, 9_900, "unrelated cooking recipe", vec![0.0, 0.0, 0.0, 1.0], None),
+            make_rec(
+                3,
+                9_900,
+                "unrelated cooking recipe",
+                vec![0.0, 0.0, 0.0, 1.0],
+                None,
+            ),
         )
         .unwrap();
 
@@ -852,42 +881,55 @@ mod tests {
         )
         .expect("open initial");
 
-        let make_rec = |id: u64, created_at_ns: u64, text: &str, vec: Vec<f32>, edge: Option<u64>| {
-            let mut rec = Record {
-                id,
-                lsn: 0,
-                tenant_id: 1,
-                agent_id: 7,
-                session_id: 9,
-                created_at_ns,
-                expires_at_ns: 0,
-                importance: 1.0,
-                attrs: Default::default(),
-                text: Some(text.to_string()),
-                vector: Some(vec),
-                edges: Default::default(),
-                blob_ref: None,
+        let make_rec =
+            |id: u64, created_at_ns: u64, text: &str, vec: Vec<f32>, edge: Option<u64>| {
+                let mut rec = Record {
+                    id,
+                    lsn: 0,
+                    tenant_id: 1,
+                    agent_id: 7,
+                    session_id: 9,
+                    created_at_ns,
+                    expires_at_ns: 0,
+                    importance: 1.0,
+                    attrs: Default::default(),
+                    text: Some(text.to_string()),
+                    vector: Some(vec),
+                    edges: Default::default(),
+                    blob_ref: None,
+                };
+                rec.attrs.push((1, AttrVal::Str("memory".into())));
+                if let Some(target) = edge {
+                    rec.edges.push(Edge {
+                        target_id: target,
+                        kind: 1,
+                        weight: 1.0,
+                    });
+                }
+                rec
             };
-            rec.attrs.push((1, AttrVal::Str("memory".into())));
-            if let Some(target) = edge {
-                rec.edges.push(Edge {
-                    target_id: target,
-                    kind: 1,
-                    weight: 1.0,
-                });
-            }
-            rec
-        };
 
         // Write 2 records and flush them to an immutable mmap Segment Bundle.
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(1, 19_000, "flushed mmap segment vector", vec![1.0, 0.0, 0.0, 0.0], Some(50)),
+            make_rec(
+                1,
+                19_000,
+                "flushed mmap segment vector",
+                vec![1.0, 0.0, 0.0, 0.0],
+                Some(50),
+            ),
         )
         .unwrap();
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(2, 18_000, "stale flushed version", vec![0.0, 1.0, 0.0, 0.0], None),
+            make_rec(
+                2,
+                18_000,
+                "stale flushed version",
+                vec![0.0, 1.0, 0.0, 0.0],
+                None,
+            ),
         )
         .unwrap();
         let seg_ref = col
@@ -901,12 +943,24 @@ mod tests {
         // Post-flush writes: shadow record 2 and add memtable-only record 3.
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(2, 19_500, "updated memtable vector", vec![0.9, 0.1, 0.0, 0.0], None),
+            make_rec(
+                2,
+                19_500,
+                "updated memtable vector",
+                vec![0.9, 0.1, 0.0, 0.0],
+                None,
+            ),
         )
         .unwrap();
         col.put(
             MAIN_BRANCH_ID,
-            make_rec(3, 19_800, "fresh memtable segment", vec![0.8, 0.2, 0.0, 0.0], None),
+            make_rec(
+                3,
+                19_800,
+                "fresh memtable segment",
+                vec![0.8, 0.2, 0.0, 0.0],
+                None,
+            ),
         )
         .unwrap();
 
