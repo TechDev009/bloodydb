@@ -1,0 +1,424 @@
+namespace agenticdb.record;
+
+pub const MAIN_BRANCH_ID: u64 = 0u64
+
+pub const FLAG_PROTECTED_PROD: u32 = 1u32
+pub const FLAG_READ_ONLY: u32 = 2u32
+pub const FLAG_ALLOW_DESTRUCTIVE: u32 = 4u32
+
+@derive(Eq)
+pub enum AttrVal {
+    Str(str),
+    Int(i64),
+    Uint(u64),
+    Bool(bool),
+}
+
+@derive(Eq)
+pub struct AttrEntry {
+    pub key_id: u32,
+    pub val: AttrVal,
+}
+
+@derive(Copy)
+pub struct Edge {
+    pub target_id: u64,
+    pub kind: u16,
+    pub weight: f32,
+}
+
+pub struct Record {
+    pub id: u64,
+    pub lsn: u64,
+    pub tenant_id: u32,
+    pub agent_id: u32,
+    pub session_id: u64,
+    pub created_at_ns: u64,
+    pub expires_at_ns: u64,
+    pub importance: f32,
+    pub attrs: Vec<AttrEntry>,
+    pub text: Option<str>,
+    pub vector: Option<Vec<f32>>,
+    pub edges: Vec<Edge>,
+    pub blob_ref: Option<[u8; 32]>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BranchPolicy {
+    pub branch_id: u64,
+    pub parent_branch_id: u64,
+    pub fork_lsn: u64,
+    pub created_at_ns: u64,
+    pub expires_at_ns: u64,
+    pub tombstone_retention_ns: u64,
+    pub flags: u32,
+}
+
+pub fn BranchPolicy.blocks_destructive(p: BranchPolicy) -> bool {
+    (p.flags & FLAG_PROTECTED_PROD) != 0u32 && (p.flags & FLAG_ALLOW_DESTRUCTIVE) == 0u32
+}
+
+pub fn BranchPolicy.is_read_only(p: BranchPolicy) -> bool {
+    (p.flags & FLAG_READ_ONLY) != 0u32
+}
+
+/// Deterministic 64-bit FNV-1a attribute hash matching Rust `memtable::hash_attr`.
+@overflow(wrap)
+pub fn hash_attr(key_id: u32, val: AttrVal) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x00000100000001b3u64
+    h = (h ^ (key_id & 0xFFu32).to_u64()) * prime
+    h = (h ^ ((key_id >> 8u32) & 0xFFu32).to_u64()) * prime
+    h = (h ^ ((key_id >> 16u32) & 0xFFu32).to_u64()) * prime
+    h = (h ^ ((key_id >> 24u32) & 0xFFu32).to_u64()) * prime
+
+    match val {
+        .Str(s) => {
+            h = (h ^ 1u64) * prime
+            h ^ agenticdb.primitives.fnv1a_64_lower(s)
+        },
+        .Int(i) => {
+            h = (h ^ 2u64) * prime
+            let u = i.to_u64()
+            let shift: u64 = 0u64
+            while shift < 64u64 {
+                h = (h ^ ((u >> shift) & 0xFFu64)) * prime
+                shift = shift + 8u64
+            }
+            h
+        },
+        .Uint(u) => {
+            h = (h ^ 3u64) * prime
+            let shift: u64 = 0u64
+            while shift < 64u64 {
+                h = (h ^ ((u >> shift) & 0xFFu64)) * prime
+                shift = shift + 8u64
+            }
+            h
+        },
+        .Bool(b) => {
+            h = (h ^ 4u64) * prime
+            let bv: u64 = if b { 1u64 } else { 0u64 }
+            h ^ bv
+        },
+    }
+}
+
+/// WAL mutation payload matching Rust `shard::WalPayload` (postcard wire format).
+pub enum WalPayload {
+    Put(Record),
+    Delete { record_id: u64, created_at_ns: u64 },
+}
+
+// ============================================================================
+// Postcard-compatible binary wire codec (100% byte-compatible with Rust `postcard`)
+// ============================================================================
+
+fn push_varint_u64(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+@overflow(wrap)
+fn zigzag_i64(n: i64) -> u64 {
+    let u = n.to_u64()
+    let sign = if n < 0i64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    (u << 1u64) ^ sign
+}
+
+@overflow(wrap)
+fn unzigzag_i64(z: u64) -> i64 {
+    let half = z >> 1u64
+    let mask = if (z & 1u64) != 0u64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    (half ^ mask).to_i64()
+}
+
+fn push_f32_le(mut out: std.bytes.Bytes, x: f32) {
+    let v: Vec<u8> = Vec.with_capacity(4u64)
+    bind.Pack.pack(x, mut v.items)
+    out.push_bytes(v)
+}
+
+fn push_postcard_str(mut out: std.bytes.Bytes, s: str) {
+    push_varint_u64(mut out, s.len())
+    out.push_str(s)
+}
+
+fn read_varint_u64(bytes: [u8], mut pos: u64) -> u64 fails { agenticdb.error.DbError } {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        if pos >= bytes.len() {
+            fail agenticdb.error.DbError.Codec { msg: "unexpected eof in varint" }
+        }
+        let b = bytes[pos]
+        pos = pos + 1u64
+        res = res | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return res
+        }
+        shift = shift + 7u64
+    }
+    fail agenticdb.error.DbError.Codec { msg: "varint overflow" }
+}
+
+fn read_u8(bytes: [u8], mut pos: u64) -> u8 fails { agenticdb.error.DbError } {
+    if pos >= bytes.len() {
+        fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading u8" }
+    }
+    let v = bytes[pos]
+    pos = pos + 1u64
+    v
+}
+
+fn read_f32_le(bytes: [u8], mut pos: u64) -> f32 fails { agenticdb.error.DbError } {
+    if pos > bytes.len() || bytes.len() - pos < 4u64 {
+        fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading f32" }
+    }
+    let slice = bytes[pos..pos + 4u64]
+    let r = bind.reader_with_budget(0u64, 64u64, 64u64)
+    let val = try {
+        bind.Pack.unpack<f32>(slice, mut r)?
+    } catch {
+        _ => fail agenticdb.error.DbError.Codec { msg: "malformed f32 bytes" },
+    }
+    pos = pos + 4u64
+    val
+}
+
+fn read_postcard_str(bytes: [u8], mut pos: u64) -> str fails { agenticdb.error.DbError } {
+    let len = read_varint_u64(bytes, mut pos)?
+    if pos > bytes.len() || bytes.len() - pos < len {
+        fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading str" }
+    }
+    let s = try {
+        std.text.from_utf8_slice(bytes[pos..pos + len])?
+    } catch {
+        _ => fail agenticdb.error.DbError.Codec { msg: "invalid utf-8 in str" },
+    }
+    pos = pos + len
+    s
+}
+
+pub fn encode_record_into(rec: Record, mut out: std.bytes.Bytes) {
+    push_varint_u64(mut out, rec.id)
+    push_varint_u64(mut out, rec.lsn)
+    push_varint_u64(mut out, rec.tenant_id.to_u64())
+    push_varint_u64(mut out, rec.agent_id.to_u64())
+    push_varint_u64(mut out, rec.session_id)
+    push_varint_u64(mut out, rec.created_at_ns)
+    push_varint_u64(mut out, rec.expires_at_ns)
+    push_f32_le(mut out, rec.importance)
+
+    // attrs: Vec<(u32, AttrVal)>
+    push_varint_u64(mut out, rec.attrs.len())
+    let i: u64 = 0u64
+    while i < rec.attrs.len() {
+        push_varint_u64(mut out, rec.attrs[i].key_id.to_u64())
+        match rec.attrs[i].val {
+            .Str(s) => {
+                out.push_byte(0u8)
+                push_postcard_str(mut out, s)
+            },
+            .Int(v) => {
+                out.push_byte(1u8)
+                push_varint_u64(mut out, zigzag_i64(v))
+            },
+            .Uint(v) => {
+                out.push_byte(2u8)
+                push_varint_u64(mut out, v)
+            },
+            .Bool(b) => {
+                out.push_byte(3u8)
+                out.push_byte(if b { 1u8 } else { 0u8 })
+            },
+        }
+        i = i + 1u64
+    }
+
+    // text: Option<str>
+    match rec.text {
+        .None => out.push_byte(0u8),
+        .Some(s) => {
+            out.push_byte(1u8)
+            push_postcard_str(mut out, s)
+        },
+    }
+
+    // vector: Option<Vec<f32>>
+    match rec.vector {
+        .None => out.push_byte(0u8),
+        .Some(v) => {
+            out.push_byte(1u8)
+            push_varint_u64(mut out, v.len())
+            let j: u64 = 0u64
+            while j < v.len() {
+                push_f32_le(mut out, v[j])
+                j = j + 1u64
+            }
+        },
+    }
+
+    // edges: Vec<Edge>
+    push_varint_u64(mut out, rec.edges.len())
+    let e: u64 = 0u64
+    while e < rec.edges.len() {
+        push_varint_u64(mut out, rec.edges[e].target_id)
+        push_varint_u64(mut out, rec.edges[e].kind.to_u64())
+        push_f32_le(mut out, rec.edges[e].weight)
+        e = e + 1u64
+    }
+
+    // blob_ref: Option<[u8; 32]>
+    match rec.blob_ref {
+        .None => out.push_byte(0u8),
+        .Some(b) => {
+            out.push_byte(1u8)
+            out.push_bytes(b)
+        },
+    }
+}
+
+pub fn encode_record(rec: Record) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    encode_record_into(rec, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.error.DbError } {
+    let id = read_varint_u64(bytes, mut pos)?
+    let lsn = read_varint_u64(bytes, mut pos)?
+    let tenant_id = read_varint_u64(bytes, mut pos)?.to_u32()
+    let agent_id = read_varint_u64(bytes, mut pos)?.to_u32()
+    let session_id = read_varint_u64(bytes, mut pos)?
+    let created_at_ns = read_varint_u64(bytes, mut pos)?
+    let expires_at_ns = read_varint_u64(bytes, mut pos)?
+    let importance = read_f32_le(bytes, mut pos)?
+
+    let attr_len = read_varint_u64(bytes, mut pos)?
+    let attrs: Vec<AttrEntry> = Vec.with_capacity(attr_len)
+    let i: u64 = 0u64
+    while i < attr_len {
+        let key_id = read_varint_u64(bytes, mut pos)?.to_u32()
+        let tag = read_u8(bytes, mut pos)?
+        let val = match tag {
+            0u8 => AttrVal.Str(read_postcard_str(bytes, mut pos)?),
+            1u8 => AttrVal.Int(unzigzag_i64(read_varint_u64(bytes, mut pos)?)),
+            2u8 => AttrVal.Uint(read_varint_u64(bytes, mut pos)?),
+            3u8 => AttrVal.Bool(read_u8(bytes, mut pos)? != 0u8),
+            _ => fail agenticdb.error.DbError.Codec { msg: "unknown AttrVal tag $tag" },
+        }
+        attrs.push(AttrEntry { key_id, val: move val })
+        i = i + 1u64
+    }
+
+    let text_tag = read_u8(bytes, mut pos)?
+    let text: Option<str> = if text_tag == 0u8 {
+        .None
+    } else if text_tag == 1u8 {
+        .Some(read_postcard_str(bytes, mut pos)?)
+    } else {
+        fail agenticdb.error.DbError.Codec { msg: "invalid Option<str> tag $text_tag" }
+    }
+
+    let vec_tag = read_u8(bytes, mut pos)?
+    let vector: Option<Vec<f32>> = if vec_tag == 0u8 {
+        .None
+    } else if vec_tag == 1u8 {
+        let vlen = read_varint_u64(bytes, mut pos)?
+        let vf: Vec<f32> = Vec.with_capacity(vlen)
+        let j: u64 = 0u64
+        while j < vlen {
+            vf.push(read_f32_le(bytes, mut pos)?)
+            j = j + 1u64
+        }
+        .Some(move vf)
+    } else {
+        fail agenticdb.error.DbError.Codec { msg: "invalid Option<Vec<f32>> tag $vec_tag" }
+    }
+
+    let edge_len = read_varint_u64(bytes, mut pos)?
+    let edges: Vec<Edge> = Vec.with_capacity(edge_len)
+    let e: u64 = 0u64
+    while e < edge_len {
+        let target_id = read_varint_u64(bytes, mut pos)?
+        let kind = read_varint_u64(bytes, mut pos)?.to_u16()
+        let weight = read_f32_le(bytes, mut pos)?
+        edges.push(Edge { target_id, kind, weight })
+        e = e + 1u64
+    }
+
+    let blob_tag = read_u8(bytes, mut pos)?
+    let blob_ref: Option<[u8; 32]> = if blob_tag == 0u8 {
+        .None
+    } else if blob_tag == 1u8 {
+        if pos > bytes.len() || bytes.len() - pos < 32u64 {
+            fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading blob_ref" }
+        }
+        let arr: [u8; 32] = [0u8; 32]
+        let k: u64 = 0u64
+        while k < 32u64 {
+            arr[k] = bytes[pos + k]
+            k = k + 1u64
+        }
+        pos = pos + 32u64
+        .Some(arr)
+    } else {
+        fail agenticdb.error.DbError.Codec { msg: "invalid Option<blob_ref> tag $blob_tag" }
+    }
+
+    Record {
+        id,
+        lsn,
+        tenant_id,
+        agent_id,
+        session_id,
+        created_at_ns,
+        expires_at_ns,
+        importance,
+        attrs: move attrs,
+        text: move text,
+        vector: move vector,
+        edges: move edges,
+        blob_ref,
+    }
+}
+
+pub fn decode_record(bytes: [u8]) -> Record fails { agenticdb.error.DbError } {
+    let pos: u64 = 0u64
+    decode_record_at(bytes, mut pos)?
+}
+
+pub fn encode_wal_payload(p: WalPayload) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    match p {
+        .Put(rec) => {
+            out.push_byte(0u8)
+            encode_record_into(rec, mut out)
+        },
+        .Delete { record_id, created_at_ns } => {
+            out.push_byte(1u8)
+            push_varint_u64(mut out, record_id)
+            push_varint_u64(mut out, created_at_ns)
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_wal_payload(bytes: [u8]) -> WalPayload fails { agenticdb.error.DbError } {
+    let pos: u64 = 0u64
+    let tag = read_u8(bytes, mut pos)?
+    match tag {
+        0u8 => WalPayload.Put(decode_record_at(bytes, mut pos)?),
+        1u8 => {
+            let record_id = read_varint_u64(bytes, mut pos)?
+            let created_at_ns = read_varint_u64(bytes, mut pos)?
+            WalPayload.Delete { record_id, created_at_ns }
+        },
+        _ => fail agenticdb.error.DbError.Codec { msg: "unknown WalPayload tag $tag" },
+    }
+}

@@ -1,0 +1,398 @@
+namespace agenticdb.realtime;
+
+/// Mutation kind emitted into the WAL-coupled CDC ring buffer.
+@derive(Copy, Eq, Show)
+pub enum CdcOp {
+    Put,
+    Delete,
+    BranchFork { parent_branch_id: u64 },
+}
+
+/// Compact change-data-capture event anchored to a durable WAL LSN.
+pub struct CdcEvent {
+    pub lsn: u64,
+    pub branch_id: u64,
+    pub op: CdcOp,
+    pub record_id: u64,
+    pub tenant_id: u32,
+    pub agent_id: u32,
+    pub session_id: u64,
+    pub ts_ns: u64,
+    /// Pre-hashed `(key_id, AttrVal)` pairs matching `agenticdb.record.hash_attr` for O(1) filter checks.
+    pub attr_hashes: Vec<u64>,
+}
+
+pub fn CdcEvent.duplicate(e: CdcEvent) -> CdcEvent {
+    let hashes: Vec<u64> = Vec.with_capacity(e.attr_hashes.len())
+    let i: u64 = 0u64
+    while i < e.attr_hashes.len() {
+        hashes.push(e.attr_hashes[i])
+        i = i + 1u64
+    }
+    CdcEvent {
+        lsn: e.lsn,
+        branch_id: e.branch_id,
+        op: e.op,
+        record_id: e.record_id,
+        tenant_id: e.tenant_id,
+        agent_id: e.agent_id,
+        session_id: e.session_id,
+        ts_ns: e.ts_ns,
+        attr_hashes: move hashes,
+    }
+}
+
+pub fn CdcEvent.from_put(branch_id: u64, ts_ns: u64, rec: agenticdb.record.Record) -> CdcEvent {
+    let hashes: Vec<u64> = Vec.with_capacity(rec.attrs.len())
+    let i: u64 = 0u64
+    while i < rec.attrs.len() {
+        hashes.push(agenticdb.record.hash_attr(rec.attrs[i].key_id, rec.attrs[i].val))
+        i = i + 1u64
+    }
+    CdcEvent {
+        lsn: rec.lsn,
+        branch_id,
+        op: CdcOp.Put,
+        record_id: rec.id,
+        tenant_id: rec.tenant_id,
+        agent_id: rec.agent_id,
+        session_id: rec.session_id,
+        ts_ns,
+        attr_hashes: move hashes,
+    }
+}
+
+pub fn CdcEvent.from_delete(
+    branch_id: u64,
+    lsn: u64,
+    ts_ns: u64,
+    record_id: u64,
+    tenant_id: u32,
+    agent_id: u32,
+    session_id: u64,
+) -> CdcEvent {
+    CdcEvent {
+        lsn,
+        branch_id,
+        op: CdcOp.Delete,
+        record_id,
+        tenant_id,
+        agent_id,
+        session_id,
+        ts_ns,
+        attr_hashes: Vec.new(),
+    }
+}
+
+pub fn CdcEvent.from_branch_fork(
+    branch_id: u64,
+    parent_branch_id: u64,
+    lsn: u64,
+    ts_ns: u64,
+) -> CdcEvent {
+    CdcEvent {
+        lsn,
+        branch_id,
+        op: CdcOp.BranchFork { parent_branch_id },
+        record_id: 0u64,
+        tenant_id: 0u32,
+        agent_id: 0u32,
+        session_id: 0u64,
+        ts_ns,
+        attr_hashes: Vec.new(),
+    }
+}
+
+/// Serializes a `CdcEvent` into a compact JSON streaming frame for WebSocket / gRPC-JSON delivery.
+pub fn CdcEvent.to_json_frame(e: CdcEvent) -> str {
+    let op_str = match e.op {
+        .Put => "put",
+        .Delete => "delete",
+        .BranchFork { .. } => "branch_fork",
+    }
+    "{\"lsn\":${e.lsn},\"branch_id\":${e.branch_id},\"op\":\"${op_str}\",\"record_id\":${e.record_id},\"tenant_id\":${e.tenant_id},\"agent_id\":${e.agent_id},\"session_id\":${e.session_id},\"ts_ns\":${e.ts_ns}}"
+}
+
+/// Result of reading events strictly newer than a subscriber's cursor LSN.
+pub enum ReadSinceResult {
+    Events(Vec<CdcEvent>),
+    Lagged {
+        oldest_available_lsn: u64,
+        events: Vec<CdcEvent>,
+    },
+}
+
+fn next_power_of_two(n: u64) -> u64 {
+    let p: u64 = 16u64
+    while p < n && p < 0x8000000000000000u64 {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Bounded power-of-two ring buffer retaining the most recent committed WAL events.
+pub struct CdcRingBuffer {
+    pub slots: Vec<Option<CdcEvent>>,
+    pub mask: u64,
+    pub write_seq: u64,
+    pub latest_lsn: u64,
+}
+
+pub fn CdcRingBuffer.with_capacity(min_capacity: u64) -> CdcRingBuffer {
+    let cap = next_power_of_two(min_capacity)
+    let slots: Vec<Option<CdcEvent>> = Vec.with_capacity(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        slots.push(.None)
+        i = i + 1u64
+    }
+    CdcRingBuffer {
+        slots: move slots,
+        mask: cap - 1u64,
+        write_seq: 0u64,
+        latest_lsn: 0u64,
+    }
+}
+
+pub fn CdcRingBuffer.capacity(r: CdcRingBuffer) -> u64 {
+    r.slots.len()
+}
+
+pub fn CdcRingBuffer.oldest_lsn(r: CdcRingBuffer) -> Option<u64> {
+    if r.write_seq == 0u64 {
+        return .None
+    }
+    let cap = r.slots.len()
+    let oldest_seq = if r.write_seq > cap { r.write_seq - cap } else { 0u64 }
+    let idx = oldest_seq & r.mask
+    match r.slots[idx] {
+        .Some(ev) => .Some(ev.lsn),
+        .None => .None,
+    }
+}
+
+pub fn CdcRingBuffer.publish(mut r: CdcRingBuffer, move event: CdcEvent) {
+    let idx = r.write_seq & r.mask
+    if event.lsn > r.latest_lsn {
+        r.latest_lsn = event.lsn
+    }
+    r.slots[idx] = .Some(move event)
+    r.write_seq = r.write_seq + 1u64
+}
+
+pub fn CdcRingBuffer.read_since(r: CdcRingBuffer, after_lsn: u64, limit: u64) -> ReadSinceResult {
+    if r.write_seq == 0u64 || limit == 0u64 {
+        return .Events(Vec.new())
+    }
+    let cap = r.slots.len()
+    let start_seq = if r.write_seq > cap { r.write_seq - cap } else { 0u64 }
+    let oldest_lsn: u64 = match r.slots[start_seq & r.mask] {
+        .Some(ev) => ev.lsn,
+        .None => 0u64,
+    }
+    let lagged = r.write_seq > cap && (after_lsn + 1u64) < oldest_lsn
+
+    let out: Vec<CdcEvent> = Vec.new()
+    let seq = start_seq
+    while seq < r.write_seq && out.len() < limit {
+        if r.slots[seq & r.mask] is .Some(ev) {
+            if ev.lsn > after_lsn {
+                out.push(ev.duplicate())
+            }
+        }
+        seq = seq + 1u64
+    }
+
+    if lagged {
+        .Lagged {
+            oldest_available_lsn: oldest_lsn,
+            events: move out,
+        }
+    } else {
+        .Events(move out)
+    }
+}
+
+// ============================================================================
+// Predicate-filtered resumable live subscriptions (`SubscriptionBroker`)
+// ============================================================================
+
+pub struct SubscriptionFilter {
+    pub branch_id: Option<u64>,
+    pub tenant_id: Option<u32>,
+    pub agent_id: Option<u32>,
+    pub session_id: Option<u64>,
+    pub required_attr_hashes: Vec<u64>,
+    pub include_deletes: bool,
+}
+
+pub fn SubscriptionFilter.empty() -> SubscriptionFilter {
+    SubscriptionFilter {
+        branch_id: .None,
+        tenant_id: .None,
+        agent_id: .None,
+        session_id: .None,
+        required_attr_hashes: Vec.new(),
+        include_deletes: false,
+    }
+}
+
+pub fn SubscriptionFilter.add_attr(mut f: SubscriptionFilter, key_id: u32, val: agenticdb.record.AttrVal) {
+    f.required_attr_hashes.push(agenticdb.record.hash_attr(key_id, val))
+}
+
+fn vec_contains_u64(v: Vec<u64>, target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == target {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn SubscriptionFilter.matches(f: SubscriptionFilter, event: CdcEvent) -> bool {
+    if event.op is .Delete {
+        if !f.include_deletes {
+            return false
+        }
+    }
+    if f.branch_id is .Some(b) {
+        if b != event.branch_id { return false }
+    }
+    if f.tenant_id is .Some(t) {
+        if t != event.tenant_id { return false }
+    }
+    if f.agent_id is .Some(a) {
+        if a != event.agent_id { return false }
+    }
+    if f.session_id is .Some(s) {
+        if s != event.session_id { return false }
+    }
+    if !f.required_attr_hashes.is_empty() && !(event.op is .Delete) {
+        let i: u64 = 0u64
+        while i < f.required_attr_hashes.len() {
+            if !vec_contains_u64(event.attr_hashes, f.required_attr_hashes[i]) {
+                return false
+            }
+            i = i + 1u64
+        }
+    }
+    true
+}
+
+pub struct PollBatch {
+    pub events: Vec<CdcEvent>,
+    pub cursor_lsn: u64,
+    pub lagged_to_lsn: Option<u64>,
+}
+
+pub struct SubscriptionState {
+    pub filter: SubscriptionFilter,
+    pub cursor_lsn: u64,
+}
+
+/// Shard-local pub/sub broker coupling durable WAL commits to resumable filtered subscribers.
+pub struct SubscriptionBroker {
+    pub ring: CdcRingBuffer,
+    pub subs: Map<u64, SubscriptionState>,
+    pub next_sub_id: u64,
+}
+
+pub fn SubscriptionBroker.new(ring_capacity: u64) -> SubscriptionBroker {
+    SubscriptionBroker {
+        ring: CdcRingBuffer.with_capacity(ring_capacity),
+        subs: Map.new(),
+        next_sub_id: 1u64,
+    }
+}
+
+pub fn SubscriptionBroker.latest_lsn(b: SubscriptionBroker) -> u64 {
+    b.ring.latest_lsn
+}
+
+pub fn SubscriptionBroker.subscribe(
+    mut b: SubscriptionBroker,
+    move filter: SubscriptionFilter,
+    from_lsn: u64,
+) -> u64 {
+    let id = b.next_sub_id
+    b.next_sub_id = b.next_sub_id + 1u64
+    b.subs.insert(id, SubscriptionState {
+        filter: move filter,
+        cursor_lsn: from_lsn,
+    })
+    id
+}
+
+pub fn SubscriptionBroker.unsubscribe(mut b: SubscriptionBroker, sub_id: u64) -> bool {
+    b.subs.remove(sub_id) is .Some(_)
+}
+
+pub fn SubscriptionBroker.publish_event(mut b: SubscriptionBroker, move event: CdcEvent) {
+    b.ring.publish(move event)
+}
+
+pub fn SubscriptionBroker.publish_put(
+    mut b: SubscriptionBroker,
+    branch_id: u64,
+    ts_ns: u64,
+    rec: agenticdb.record.Record,
+) {
+    b.ring.publish(CdcEvent.from_put(branch_id, ts_ns, rec))
+}
+
+pub fn SubscriptionBroker.publish_delete(
+    mut b: SubscriptionBroker,
+    branch_id: u64,
+    lsn: u64,
+    ts_ns: u64,
+    record_id: u64,
+    tenant_id: u32,
+    agent_id: u32,
+    session_id: u64,
+) {
+    b.ring.publish(CdcEvent.from_delete(branch_id, lsn, ts_ns, record_id, tenant_id, agent_id, session_id))
+}
+
+pub fn SubscriptionBroker.poll(
+    mut b: SubscriptionBroker,
+    sub_id: u64,
+    max_events: u64,
+) -> Option<PollBatch> {
+    let sub = match b.subs.remove(sub_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let raw = b.ring.read_since(sub.cursor_lsn, b.ring.capacity())
+    let lagged_to_lsn: Option<u64> = .None
+    let all_events: Vec<CdcEvent> = match raw {
+        .Events(evs) => move evs,
+        .Lagged { oldest_available_lsn, events } => {
+            lagged_to_lsn = .Some(oldest_available_lsn)
+            move events
+        },
+    }
+
+    let matched: Vec<CdcEvent> = Vec.new()
+    let last_scanned_lsn = sub.cursor_lsn
+    let i: u64 = 0u64
+    while i < all_events.len() && matched.len() < max_events {
+        let ev = all_events[i].duplicate()
+        last_scanned_lsn = ev.lsn
+        if sub.filter.matches(ev) {
+            matched.push(move ev)
+        }
+        i = i + 1u64
+    }
+    sub.cursor_lsn = last_scanned_lsn
+    let out_cursor = sub.cursor_lsn
+    b.subs.insert(sub_id, move sub)
+
+    .Some(PollBatch {
+        events: move matched,
+        cursor_lsn: out_cursor,
+        lagged_to_lsn,
+    })
+}

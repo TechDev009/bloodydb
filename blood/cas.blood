@@ -1,0 +1,195 @@
+namespace agenticdb.cas;
+
+/// Encodes a 32-byte BLAKE3 digest as a 64-character lowercase hex string.
+pub fn hex_encode_32(hash: [u8; 32]) -> str {
+    let hex_chars: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = hash[i]
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push_byte(hex_chars[hi])
+        out.push_byte(hex_chars[lo])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Content-addressed BLAKE3 blob store (`<root>/cas/<prefix2>/<hex64>.blob`).
+/// Uses Blood's `std.sys.Fs` effect so tests swap in `MemFs` with zero boilerplate.
+pub struct CasStore {
+    pub root: str,
+}
+
+pub fn CasStore.open(root: str) -> CasStore needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let cas_root = std.path.join(root, "cas")
+    try {
+        std.sys.Fs.make_dir_all(cas_root)?
+    } catch {
+        e => fail agenticdb.error.from_io(cas_root, e),
+    }
+    CasStore { root: move cas_root }
+}
+
+pub fn CasStore.blob_path(store: CasStore, hash: [u8; 32]) -> str {
+    let hex = hex_encode_32(hash)
+    let b0 = hex.byte(0u64)
+    let b1 = hex.byte(1u64)
+    let pbuf = std.bytes.Bytes.with_capacity(2u64)
+    pbuf.push_byte(b0)
+    pbuf.push_byte(b1)
+    let prefix = try { pbuf.to_str()? } catch { _ => "00" }
+    let sub = std.path.join(store.root, prefix)
+    std.path.join(sub, "${hex}.blob")
+}
+
+fn blob_subdir(store: CasStore, hash: [u8; 32]) -> str {
+    let hex = hex_encode_32(hash)
+    let pbuf = std.bytes.Bytes.with_capacity(2u64)
+    pbuf.push_byte(hex.byte(0u64))
+    pbuf.push_byte(hex.byte(1u64))
+    let prefix = try { pbuf.to_str()? } catch { _ => "00" }
+    std.path.join(store.root, prefix)
+}
+
+/// Atomically stores `data` addressed by its BLAKE3 digest. Deduplicates identical blobs.
+pub fn CasStore.put_blob(
+    store: CasStore,
+    data: [u8],
+) -> [u8; 32] needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let hash = agenticdb.primitives.blake3_hash(data)
+    let path = store.blob_path(hash)
+    let already_exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    if already_exists {
+        return hash
+    }
+
+    let subdir = blob_subdir(store, hash)
+    try {
+        std.sys.Fs.make_dir_all(subdir)?
+    } catch {
+        e => fail agenticdb.error.from_io(subdir, e),
+    }
+
+    let tmp_path = "${path}.tmp"
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail agenticdb.error.from_io(tmp_path, e),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    }
+    try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail agenticdb.error.from_io(tmp_path, e),
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    hash
+}
+
+/// Checks whether a blob with `hash` exists on disk.
+pub fn CasStore.exists_blob(store: CasStore, hash: [u8; 32]) -> bool needs { std.sys.Fs } {
+    let path = store.blob_path(hash)
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+/// Reads and BLAKE3-verifies the blob addressed by `hash`.
+/// Returns `.None` if absent; fails with `DbError.Codec` if on-disk bytes are corrupted.
+pub fn CasStore.get_blob(
+    store: CasStore,
+    hash: [u8; 32],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let path = store.blob_path(hash)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    if !exists {
+        return .None
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    let actual = agenticdb.primitives.blake3_hash(bytes)
+    if !bytes32_eq(actual, hash) {
+        let hex = hex_encode_32(hash)
+        fail agenticdb.error.DbError.Codec {
+            msg: "CAS blob corruption detected for blake3=${hex}",
+        }
+    }
+    .Some(move bytes)
+}
+
+/// Removes a single blob if present, returning `true` if deleted.
+pub fn CasStore.delete_blob(
+    store: CasStore,
+    hash: [u8; 32],
+) -> bool needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let path = store.blob_path(hash)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    if !exists {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    true
+}
+
+/// Union-based blob GC: unlinks only candidate digests whose 64-char hex key is NOT in `live_hex_refs`.
+/// Returns the list of digests that were actually deleted.
+pub fn CasStore.gc_unreferenced_blobs(
+    store: CasStore,
+    candidates: Vec<[u8; 32]>,
+    live_hex_refs: Set<str>,
+) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let deleted: Vec<[u8; 32]> = Vec.new()
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let h = candidates[i]
+        let hex = hex_encode_32(h)
+        if !live_hex_refs.contains(hex) {
+            if store.delete_blob(h)? {
+                deleted.push(h)
+            }
+        }
+        i = i + 1u64
+    }
+    deleted
+}

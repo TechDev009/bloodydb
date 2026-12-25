@@ -1,0 +1,373 @@
+namespace agenticdb.router;
+
+/// Deterministic FNV-1a 64-bit partition function mapping `record_id` to `[0, num_shards)`.
+@overflow(wrap)
+pub fn shard_for_record(record_id: u64, num_shards: u16) -> u16 {
+    if num_shards <= 1u16 {
+        return 0u16
+    }
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b = ((record_id >> (i * 8u64)) & 0xFFu64)
+        h = (h ^ b) * 1099511628211u64
+        i = i + 1u64
+    }
+    (h % num_shards.to_u64()).to_u16()
+}
+
+pub struct ClusterCompactionReport {
+    pub shards_compacted: u64,
+    pub total_input_rows: u64,
+    pub total_output_rows: u64,
+    pub total_purged_rows: u64,
+}
+
+/// Multi-shard thread-per-core database coordinator with zero shared mutable state between shards,
+/// paired with a content-addressed BLAKE3 `CasStore`.
+pub struct Database {
+    pub root: str,
+    pub num_shards: u16,
+    pub vec_dim: u64,
+    pub shards: Vec<agenticdb.query.HybridCollection>,
+    pub cas: agenticdb.cas.CasStore,
+}
+
+/// Opens or initializes an `N`-shard database under `root` (`<root>/shard_0 .. shard_{N-1}` + `<root>/cas/`).
+pub fn Database.open(
+    root: str,
+    num_shards: u16,
+    main_policy: agenticdb.record.BranchPolicy,
+    vec_dim: u64,
+) -> Database needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let n = if num_shards == 0u16 { 1u16 } else { num_shards }
+    let cas = agenticdb.cas.CasStore.open(root)?
+    let shards: Vec<agenticdb.query.HybridCollection> = Vec.with_capacity(n.to_u64())
+    let s: u16 = 0u16
+    while s < n {
+        let sroot = std.path.join(root, "shard_${s}")
+        let col = agenticdb.query.HybridCollection.open(sroot, s, main_policy, vec_dim)?
+        shards.push(move col)
+        s = s + 1u16
+    }
+    Database {
+        root: root.clone(),
+        num_shards: n,
+        vec_dim,
+        shards: move shards,
+        cas: move cas,
+    }
+}
+
+/// Routes a single record write to its owning shard and returns `(shard_id, lsn)`.
+pub fn Database.put(
+    mut db: Database,
+    branch_id: u64,
+    move rec: agenticdb.record.Record,
+) -> (u16, u64) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let sid = shard_for_record(rec.id, db.num_shards)
+    let lsn = db.shards[sid.to_u64()].put(branch_id, move rec)?
+    (sid, lsn)
+}
+
+/// Atomically stores `blob_data` in `CasStore`, attaches its BLAKE3 digest to `rec.blob_ref`,
+/// and writes `rec` to its owning shard. Returns `(shard_id, lsn, blake3_hash)`.
+pub fn Database.put_with_blob(
+    mut db: Database,
+    branch_id: u64,
+    move rec: agenticdb.record.Record,
+    blob_data: [u8],
+) -> (u16, u64, [u8; 32]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let hash = db.cas.put_blob(blob_data)?
+    let r = rec
+    r.blob_ref = .Some(hash)
+    let (sid, lsn) = db.put(branch_id, move r)?
+    (sid, lsn, hash)
+}
+
+/// Partitions a batch of records by owning shard and writes each record to its target shard.
+/// Returns the number of records written.
+pub fn Database.put_batch(
+    mut db: Database,
+    branch_id: u64,
+    move records: Vec<agenticdb.record.Record>,
+) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let count: u64 = 0u64
+    for rec in move records {
+        let _ = db.put(branch_id, move rec)?
+        count = count + 1u64
+    }
+    count
+}
+
+/// Direct single-shard MVCC point lookup.
+pub fn Database.get(
+    db: Database,
+    branch_id: u64,
+    record_id: u64,
+    snapshot_lsn: Option<u64>,
+) -> Option<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let sid = shard_for_record(record_id, db.num_shards)
+    db.shards[sid.to_u64()].shard.get(branch_id, record_id, snapshot_lsn)?
+}
+
+/// Integrity-verified blob read from `CasStore`.
+pub fn Database.get_blob(
+    db: Database,
+    hash: [u8; 32],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    db.cas.get_blob(hash)?
+}
+
+/// Routes a soft-delete tombstone to the owning shard.
+pub fn Database.delete(
+    mut db: Database,
+    branch_id: u64,
+    record_id: u64,
+) -> (u16, u64) needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let sid = shard_for_record(record_id, db.num_shards)
+    let lsn = db.shards[sid.to_u64()].delete(branch_id, record_id)?
+    (sid, lsn)
+}
+
+/// Coordinated O(1) MVCC branch fork across all shards, returning the shared `branch_id`.
+pub fn Database.create_branch(
+    mut db: Database,
+    parent_branch_id: u64,
+    expires_at_ns: u64,
+    tombstone_retention_ns: u64,
+    protected_prod: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let created_id: u64 = 0u64
+    let s: u64 = 0u64
+    while s < db.shards.len() {
+        let bid = db.shards[s].create_branch(
+            parent_branch_id,
+            expires_at_ns,
+            tombstone_retention_ns,
+            protected_prod,
+        )?
+        if s == 0u64 {
+            created_id = bid
+        }
+        s = s + 1u64
+    }
+    created_id
+}
+
+/// Flushes `branch_id`'s memtable to an immutable segment on every shard that has buffered rows.
+/// Returns the number of shards flushed.
+pub fn Database.flush_branch(
+    mut db: Database,
+    branch_id: u64,
+    level: u8,
+) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let flushed: u64 = 0u64
+    let s: u64 = 0u64
+    while s < db.shards.len() {
+        let has_rows = match db.shards[s].shard.branches.get_view(branch_id) {
+            .Some(b) => b.memtable.entries.len() > 0u64,
+            .None => false,
+        }
+        if has_rows {
+            let _ = db.shards[s].shard.flush_branch_to_segment(branch_id, level)?
+            flushed = flushed + 1u64
+        }
+        s = s + 1u64
+    }
+    flushed
+}
+
+/// Runs L0 -> L1 compaction on `branch_id` across all shards.
+pub fn Database.compact_branch(
+    mut db: Database,
+    branch_id: u64,
+) -> ClusterCompactionReport needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let shards_compacted: u64 = 0u64
+    let total_input_rows: u64 = 0u64
+    let total_output_rows: u64 = 0u64
+    let total_purged_rows: u64 = 0u64
+
+    let s: u64 = 0u64
+    while s < db.shards.len() {
+        let rep = db.shards[s].shard.compact_branch(branch_id)?
+        if rep.new_segment_id is .Some(_) {
+            shards_compacted = shards_compacted + 1u64
+            total_input_rows = total_input_rows + rep.input_rows
+            total_output_rows = total_output_rows + rep.output_rows
+            total_purged_rows = total_purged_rows + rep.purged_rows
+        }
+        s = s + 1u64
+    }
+
+    ClusterCompactionReport {
+        shards_compacted,
+        total_input_rows,
+        total_output_rows,
+        total_purged_rows,
+    }
+}
+
+/// Union-based cluster-wide CAS blob GC: collects live `blob_ref` digests across all shards
+/// and all non-expired branches, and unlinks only unreferenced candidates.
+pub fn Database.gc_unreferenced_blobs(
+    db: Database,
+    candidates: Vec<[u8; 32]>,
+) -> Vec<[u8; 32]> needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let live: Set<str> = Set.new()
+    let s: u64 = 0u64
+    while s < db.shards.len() {
+        db.shards[s].shard.collect_live_blob_refs(mut live)?
+        s = s + 1u64
+    }
+    db.cas.gc_unreferenced_blobs(candidates, live)?
+}
+
+fn clone_query_without_budget(q: agenticdb.query.HybridQuery) -> agenticdb.query.HybridQuery {
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.with_capacity(q.filter.attrs.len())
+    let a: u64 = 0u64
+    while a < q.filter.attrs.len() {
+        attrs.push(q.filter.attrs[a].clone())
+        a = a + 1u64
+    }
+    let vec_q: Option<Vec<f32>> = match q.vector_query {
+        .Some(v) => {
+            let vc: Vec<f32> = Vec.with_capacity(v.len())
+            let i: u64 = 0u64
+            while i < v.len() { vc.push(v[i]); i = i + 1u64 }
+            .Some(move vc)
+        },
+        .None => .None,
+    }
+    let seeds: Vec<u64> = Vec.with_capacity(q.graph_seed_ids.len())
+    let si: u64 = 0u64
+    while si < q.graph_seed_ids.len() {
+        seeds.push(q.graph_seed_ids[si])
+        si = si + 1u64
+    }
+    let tq: Option<str> = match q.text_query {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    agenticdb.query.HybridQuery {
+        branch_id: q.branch_id,
+        snapshot_lsn: q.snapshot_lsn,
+        filter: agenticdb.memtable.MemFilter {
+            tenant_id: q.filter.tenant_id,
+            agent_id: q.filter.agent_id,
+            session_id: q.filter.session_id,
+            min_created_at_ns: q.filter.min_created_at_ns,
+            attrs: move attrs,
+        },
+        text_query: move tq,
+        vector_query: move vec_q,
+        graph_seed_ids: move seeds,
+        top_k: q.top_k,
+        ef_base: q.ef_base,
+        vec_weight: q.vec_weight,
+        bm25_weight: q.bm25_weight,
+        graph_weight: q.graph_weight,
+        recency_half_life_ns: q.recency_half_life_ns,
+        max_tokens: .None,
+    }
+}
+
+fn format_global_score_4dp(score: f32) -> str {
+    let scaled = (score * 10000.0f32).to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { 0i64 - scaled } else { scaled }
+    let whole = abs_s / 10000i64
+    let frac = abs_s % 10000i64
+    let prefix = if neg { "-" } else { "" }
+    if frac < 10i64 {
+        "${prefix}${whole}.000${frac}"
+    } else if frac < 100i64 {
+        "${prefix}${whole}.00${frac}"
+    } else if frac < 1000i64 {
+        "${prefix}${whole}.0${frac}"
+    } else {
+        "${prefix}${whole}.${frac}"
+    }
+}
+
+/// Scatter-gather hybrid query across all shards, merging into global top-`k` and
+/// optionally projecting a single global `MAX_TOKENS` compact context.
+pub fn Database.query(
+    db: Database,
+    q: agenticdb.query.HybridQuery,
+) -> agenticdb.query.HybridQueryResponse needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    if q.top_k == 0u64 {
+        return agenticdb.query.HybridQueryResponse {
+            hits: Vec.new(),
+            vector_regime: .None,
+            compact_context: .None,
+        }
+    }
+
+    let merged: Vec<agenticdb.query.HybridHit> = Vec.new()
+    let regime: Option<agenticdb.hnsw.SearchRegime> = .None
+
+    let s: u64 = 0u64
+    while s < db.shards.len() {
+        let sub_q = clone_query_without_budget(q)
+        let res = db.shards[s].query(sub_q)?
+        if regime is .None {
+            regime = res.vector_regime
+        }
+        for hit in move res.hits {
+            merged.push(move hit)
+        }
+        s = s + 1u64
+    }
+
+    merged.sort_by { (a: agenticdb.query.HybridHit, b: agenticdb.query.HybridHit) -> Ordering =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.record.id < b.record.id {
+            Ordering.Less
+        } else if a.record.id > b.record.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if merged.len() > q.top_k {
+        merged.truncate(q.top_k)
+    }
+
+    let compact_context: Option<str> = match q.max_tokens {
+        .Some(budget) => {
+            let writer = agenticdb.query.BudgetedWriter.new("# agenticdb cluster hits", budget)
+            let omitted: u64 = 0u64
+            let hi: u64 = 0u64
+            while hi < merged.len() {
+                let snippet = match merged[hi].record.text {
+                    .Some(t) => t,
+                    .None => "",
+                }
+                let sc_str = format_global_score_4dp(merged[hi].score)
+                let rid = merged[hi].record.id
+                let line = "${sc_str} | ${rid} | ${snippet}"
+                if !writer.push_line(line) {
+                    omitted = omitted + 1u64
+                }
+                hi = hi + 1u64
+            }
+            let footer: Option<str> = if omitted > 0u64 {
+                .Some("... (${omitted} more hits omitted)")
+            } else {
+                .None
+            }
+            .Some(writer.finish(footer))
+        },
+        .None => .None,
+    }
+
+    agenticdb.query.HybridQueryResponse {
+        hits: move merged,
+        vector_regime: regime,
+        compact_context: move compact_context,
+    }
+}

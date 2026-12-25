@@ -1,0 +1,331 @@
+//! AgenticDB CLI (`agenticdb`): contract inspection, end-to-end demo, and micro-benchmarks.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use db_core::{AttrVal, MemoryStorageIo, MockClock, Record, MAIN_BRANCH_ID};
+use db_index::{SimdKernels, VectorIndex};
+use db_primitives::roaring::RoaringBitmap;
+use db_query::HybridQuery;
+use db_realtime::SubscriptionFilter;
+use db_server::{AgentContract, AgenticDbService, RequestContext};
+
+fn run_demo() {
+    let io = Arc::new(MemoryStorageIo::new());
+    let clock = Arc::new(MockClock::new(10_000));
+    let contract = AgentContract::new(4);
+    let mut svc = AgenticDbService::open(io, clock, PathBuf::from("/demo"), 0, contract, 64)
+        .expect("open demo service");
+
+    let ctx = RequestContext {
+        tenant_id: 1,
+        agent_id: 7,
+        admin_override: false,
+    };
+    let sub = svc
+        .subscribe(&ctx, SubscriptionFilter::default(), 0)
+        .expect("subscribe");
+
+    let mut rec = Record {
+        id: 1,
+        lsn: 0,
+        tenant_id: 1,
+        agent_id: 7,
+        session_id: 1,
+        created_at_ns: 9_900,
+        expires_at_ns: 0,
+        importance: 1.0,
+        attrs: Default::default(),
+        text: Some("AgenticDB zero-copy MVCC branching and SIMD hybrid search".into()),
+        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        edges: Default::default(),
+        blob_ref: None,
+    };
+    rec.attrs.push((1, AttrVal::Str("architecture".into())));
+
+    let lsn = svc.put(&ctx, MAIN_BRANCH_ID, rec).expect("put");
+    let scratch = svc
+        .create_branch(MAIN_BRANCH_ID, 0, false)
+        .expect("create_branch");
+
+    let mut q = HybridQuery::new(scratch, 5);
+    q.text_query = Some("MVCC SIMD search".into());
+    q.vector_query = Some(vec![1.0, 0.0, 0.0, 0.0]);
+    q.max_tokens = Some(128);
+
+    let resp = svc.query(&ctx, q).expect("query");
+    let cdc = svc.poll_subscription(sub, 10).expect("poll");
+    let seg = svc.flush(MAIN_BRANCH_ID).expect("flush");
+
+    println!("agenticdb {} demo ok", env!("CARGO_PKG_VERSION"));
+    println!("  committed_lsn : {lsn}");
+    println!("  forked_branch : {scratch}");
+    println!("  hybrid_hits   : {}", resp.hits.len());
+    println!("  cdc_events    : {}", cdc.events.len());
+    println!(
+        "  flushed_seg   : {}",
+        seg.map_or(0, |s| s.segment_id)
+    );
+    if let Some(ctx_str) = resp.compact_context {
+        println!("\n{ctx_str}");
+    }
+}
+
+fn normalized_vec(seed: u64, dim: usize) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut v = Vec::with_capacity(dim);
+    let mut norm_sq = 0.0f32;
+    for _ in 0..dim {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let val = (((x >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+        norm_sq += val * val;
+        v.push(val);
+    }
+    let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+    for e in &mut v {
+        *e *= inv;
+    }
+    v
+}
+
+fn run_bench() {
+    let kernels = SimdKernels::detect();
+    println!("AgenticDB {} micro-benchmarks (SIMD: {})", env!("CARGO_PKG_VERSION"), kernels.backend_name);
+
+    // 1. SIMD int8 dot product (1536-dim, 200k ops)
+    let a: Vec<i8> = (0..1536).map(|i| ((i * 37) % 255 - 128) as i8).collect();
+    let b: Vec<i8> = (0..1536).map(|i| ((i * 53) % 255 - 128) as i8).collect();
+    let iters = 200_000usize;
+    let t0 = Instant::now();
+    let mut sink = 0i64;
+    for _ in 0..iters {
+        sink = sink.wrapping_add(i64::from((kernels.dot_i8)(&a, &b)));
+    }
+    let dt = t0.elapsed();
+    let ns_per_dot = (dt.as_nanos() as f64) / (iters as f64);
+    println!(
+        "  [1] SIMD int8 dot (dim=1536): {:.1} ns/op ({:.2}M ops/s) [sink={}]",
+        ns_per_dot,
+        1_000.0 / ns_per_dot,
+        sink & 0xFF
+    );
+
+    // 2. VectorIndex ACORN 2-hop filtered search (2,500 vectors, dim=128, 3% selectivity)
+    let n_vecs = 2_500usize;
+    let dim = 128usize;
+    let mut vidx = VectorIndex::new(dim).with_exact_scan_threshold(50);
+    let t_build = Instant::now();
+    for i in 0..n_vecs {
+        vidx.insert(&normalized_vec(i as u64 + 1, dim));
+    }
+    let build_ms = t_build.elapsed().as_secs_f64() * 1_000.0;
+    let mask_3pct: RoaringBitmap = (0..n_vecs as u32).step_by(33).collect();
+    let qv = normalized_vec(99_999, dim);
+    let q_iters = 500usize;
+    let t_q = Instant::now();
+    let mut regime = None;
+    for _ in 0..q_iters {
+        let res = vidx.search_filtered(&qv, &mask_3pct, 10, 64);
+        regime = Some(res.regime);
+    }
+    let q_us = (t_q.elapsed().as_secs_f64() * 1_000_000.0) / (q_iters as f64);
+    println!(
+        "  [2] Filtered VectorIndex (N={n_vecs}, dim={dim}, 3% mask, {regime:?}): build={build_ms:.1} ms, query={q_us:.1} us/op"
+    );
+
+    // 3. End-to-end AgenticDbService writes + 5-stage hybrid queries (500 records)
+    let io = Arc::new(MemoryStorageIo::new());
+    let clock = Arc::new(MockClock::new(100_000));
+    let mut svc = AgenticDbService::open(
+        io,
+        clock,
+        PathBuf::from("/bench"),
+        0,
+        AgentContract::new(64),
+        1024,
+    )
+    .expect("open bench svc");
+    let ctx = RequestContext {
+        tenant_id: 1,
+        agent_id: 1,
+        admin_override: false,
+    };
+    let n_rec = 500u64;
+    let t_w = Instant::now();
+    for id in 1..=n_rec {
+        let mut rec = Record {
+            id,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: (id % 4) as u32,
+            session_id: 1,
+            created_at_ns: 90_000 + id,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: Default::default(),
+            text: Some(format!("agenticdb wal segment hybrid vector memory item {id}")),
+            vector: Some(normalized_vec(id, 64)),
+            edges: Default::default(),
+            blob_ref: None,
+        };
+        rec.attrs.push((1, AttrVal::Str("memory".into())));
+        svc.put(&ctx, MAIN_BRANCH_ID, rec).expect("put");
+    }
+    let w_us = (t_w.elapsed().as_secs_f64() * 1_000_000.0) / (n_rec as f64);
+
+    let h_iters = 200usize;
+    let t_h = Instant::now();
+    for _ in 0..h_iters {
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
+        q.text_query = Some("wal hybrid vector".into());
+        q.vector_query = Some(normalized_vec(42, 64));
+        q.recency_half_life_ns = Some(5_000);
+        q.max_tokens = Some(256);
+        let resp = svc.query(&ctx, q).expect("query");
+        assert!(!resp.hits.is_empty());
+    }
+    let h_us = (t_h.elapsed().as_secs_f64() * 1_000_000.0) / (h_iters as f64);
+    println!(
+        "  [3] AgenticDbService memtable (N={n_rec}, dim=64): put={w_us:.1} us/op, 5-stage hybrid+budget={h_us:.1} us/op"
+    );
+
+    // 4. Flushed mmap + Compacted L1 zero-copy hybrid query (OsStorageIo, 500 records, 0 heap hydration)
+    let mmap_dir = std::env::temp_dir().join(format!("agenticdb_bench_mmap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mmap_dir);
+    let mut os_svc = AgenticDbService::open(
+        db_core::OsStorageIo,
+        db_core::SystemClock,
+        mmap_dir.clone(),
+        0,
+        AgentContract::new(64),
+        1024,
+    )
+    .expect("open os bench svc");
+    for id in 1..=n_rec {
+        let mut rec = Record {
+            id,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: (id % 4) as u32,
+            session_id: 1,
+            created_at_ns: 90_000 + id,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: Default::default(),
+            text: Some(format!("agenticdb mmap l1 segment hybrid vector item {id}")),
+            vector: Some(normalized_vec(id, 64)),
+            edges: Default::default(),
+            blob_ref: None,
+        };
+        rec.attrs.push((1, AttrVal::Str("memory".into())));
+        os_svc.put(&ctx, MAIN_BRANCH_ID, rec).expect("put");
+        if id == n_rec / 2 || id == n_rec {
+            os_svc.flush(MAIN_BRANCH_ID).expect("flush");
+        }
+    }
+    let t_cmp = Instant::now();
+    let cmp_report = os_svc
+        .compact(MAIN_BRANCH_ID)
+        .expect("compact")
+        .expect("L1 report");
+    let cmp_ms = t_cmp.elapsed().as_secs_f64() * 1_000.0;
+    drop(os_svc);
+
+    let reopened = AgenticDbService::open(
+        db_core::OsStorageIo,
+        db_core::SystemClock,
+        mmap_dir.clone(),
+        0,
+        AgentContract::new(64),
+        1024,
+    )
+    .expect("reopen os bench svc");
+    assert_eq!(reopened.heap_indexed_count(), 0);
+    let t_mh = Instant::now();
+    for _ in 0..h_iters {
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
+        q.text_query = Some("mmap l1 vector".into());
+        q.vector_query = Some(normalized_vec(42, 64));
+        q.recency_half_life_ns = Some(5_000);
+        q.max_tokens = Some(256);
+        let resp = reopened.query(&ctx, q).expect("mmap query");
+        assert!(!resp.hits.is_empty());
+    }
+    let mh_us = (t_mh.elapsed().as_secs_f64() * 1_000_000.0) / (h_iters as f64);
+    println!(
+        "  [4] Flushed mmap L1 (N={}, dim=64, heap_hydrated=0): compact={cmp_ms:.1} ms, 5-stage hybrid+budget={mh_us:.1} us/op",
+        cmp_report.output_segment.map_or(0, |s| s.record_count)
+    );
+    let _ = std::fs::remove_dir_all(&mmap_dir);
+}
+
+fn run_serve(mut args: impl Iterator<Item = String>) {
+    let mut addr = String::from("127.0.0.1:7420");
+    let mut data_dir = PathBuf::from("./agenticdb_data");
+    let mut dim = 1536usize;
+
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--addr" => {
+                if let Some(v) = args.next() {
+                    addr = v;
+                }
+            }
+            "--data-dir" => {
+                if let Some(v) = args.next() {
+                    data_dir = PathBuf::from(v);
+                }
+            }
+            "--dim" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    dim = v;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let contract = AgentContract::new(dim);
+    let svc = AgenticDbService::open(
+        db_core::OsStorageIo,
+        db_core::SystemClock,
+        data_dir.clone(),
+        0,
+        contract,
+        4_096,
+    )
+    .expect("open AgenticDB service");
+
+    let server = db_server::HttpServer::bind(&addr, svc).expect("bind HTTP server");
+    let bound = server.local_addr().expect("local_addr");
+    println!(
+        "agenticdb {} listening on http://{bound} (data_dir={}, vector_dim={dim})",
+        env!("CARGO_PKG_VERSION"),
+        data_dir.display()
+    );
+    server.serve_forever().expect("serve HTTP");
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("contract") => {
+            let contract = AgentContract::new(1536);
+            println!("{}", contract.to_json());
+        }
+        Some("demo") => run_demo(),
+        Some("bench") => run_bench(),
+        Some("serve") => run_serve(args),
+        _ => {
+            println!("agenticdb {}", env!("CARGO_PKG_VERSION"));
+            println!("Usage:");
+            println!("  agenticdb contract                               Print default contract.json");
+            println!("  agenticdb demo                                   Run end-to-end storage + hybrid + CDC + flush demo");
+            println!("  agenticdb bench                                  Run SIMD, ACORN, and 5-stage hybrid micro-benchmarks");
+            println!("  agenticdb serve [--addr ADDR] [--data-dir DIR]   Start local HTTP + SSE CDC server");
+        }
+    }
+}

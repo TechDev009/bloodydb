@@ -1,0 +1,6 @@
+/target
+.fcg/
+blood/agenticdb
+.DS_Store
+*.tmp.*
+*.log

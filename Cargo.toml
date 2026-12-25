@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/db-primitives",
+  "crates/db-core",
+  "crates/db-index",
+  "crates/db-query",
+  "crates/db-realtime",
+  "crates/db-server",
+  "crates/db-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.91"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+
+[workspace.dependencies]
+fcg-core = { path = "../fast code graph/crates/fcg-core" }
+blake3 = "1.8"
+crc32fast = "1.4"
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+roaring = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = { version = "1.13", features = ["serde"] }
+thiserror = "2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

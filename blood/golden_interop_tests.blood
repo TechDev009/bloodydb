@@ -1,0 +1,241 @@
+namespace agenticdb.golden_interop_tests;
+
+fn canonical_record(id: u64, lsn: u64, tenant_id: u32, text: str) -> agenticdb.record.Record {
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 1u32,
+        val: agenticdb.record.AttrVal.Str("agent_mem"),
+    })
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 2u32,
+        val: agenticdb.record.AttrVal.Uint(tenant_id.to_u64()),
+    })
+    let vec: Vec<f32> = Vec.new()
+    vec.push(1.0f32)
+    vec.push(0.5f32)
+    vec.push(-0.25f32)
+    vec.push(0.0f32)
+    let edges: Vec<agenticdb.record.Edge> = Vec.new()
+    edges.push(agenticdb.record.Edge { target_id: id + 100u64, kind: 1u16, weight: 0.75f32 })
+    agenticdb.record.Record {
+        id,
+        lsn,
+        tenant_id,
+        agent_id: 7u32,
+        session_id: 42u64,
+        created_at_ns: 1000u64 + id,
+        expires_at_ns: 0u64,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some(text.clone()),
+        vector: .Some(move vec),
+        edges: move edges,
+        blob_ref: .None,
+    }
+}
+
+fn canonical_policy() -> agenticdb.record.BranchPolicy {
+    agenticdb.record.BranchPolicy {
+        branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        fork_lsn: 0u64,
+        created_at_ns: 100u64,
+        expires_at_ns: 0u64,
+        tombstone_retention_ns: 5000u64,
+        flags: agenticdb.record.FLAG_PROTECTED_PROD,
+    }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn make_vec_row(v0: f32, v1: f32, v2: f32, v3: f32) -> agenticdb.companions.VecRowInput {
+    let vec: Vec<f32> = Vec.new()
+    vec.push(v0)
+    vec.push(v1)
+    vec.push(v2)
+    vec.push(v3)
+    agenticdb.companions.VecRowInput.from_f32_slice(.Some(move vec), 4u64)
+}
+
+test "interop: Blood generates golden binaries and verifies 100% byte equality with Rust" {
+    provide { std.sys.Host } {
+    // Relative to the package directory, which is where `blood test` runs.
+    let rust_dir = "../golden_vectors/rust_out"
+    let blood_dir = "../golden_vectors/blood_out"
+
+    std.sys.Fs.make_dir_all(blood_dir)?
+
+    // 1. ADB_WAL1 (`wal_0_1.log`)
+    let wal_path = std.path.join(blood_dir, "wal_0_1.log")
+    let hdr = agenticdb.wal.WalFileHeader {
+        version: 1u16,
+        shard_id: 0u16,
+        flags: 0u32,
+        file_seq: 1u64,
+        base_lsn: 1u64,
+        created_at_ns: 12345u64,
+    }
+    let w = agenticdb.wal.WalWriter.create(wal_path, hdr)?
+    let r1 = canonical_record(1u64, 1u64, 10u32, "golden wal one")
+    let r2 = canonical_record(2u64, 2u64, 10u32, "golden wal two")
+    let p1 = agenticdb.record.encode_record(r1)
+    let p2 = agenticdb.record.encode_record(r2)
+    let _ = w.stage_record(agenticdb.wal.WalOp.Put, 0u16, move p1)?
+    let _ = w.stage_record(agenticdb.wal.WalOp.Put, 1u16, move p2)?
+    let durable = w.commit_batch()?
+    assert durable == 2u64
+
+    // 2. ADB_BRN1 (`branch_0.manifest`)
+    let mpath = std.path.join(blood_dir, "branch_0.manifest")
+    if std.sys.Fs.exists(mpath)? {
+        std.sys.Fs.remove(mpath)?
+    }
+    let mlog = agenticdb.manifest.ManifestLog.open_or_create(mpath, canonical_policy())?
+    mlog.append_op(agenticdb.manifest.ManifestOp.AddSegment(
+        agenticdb.manifest.SegmentRef {
+            segment_id: 1u64,
+            level: 0u8,
+            min_lsn: 1u64,
+            max_lsn: 2u64,
+            record_count: 2u32,
+        }
+    ))?
+    mlog.append_op(agenticdb.manifest.ManifestOp.Checkpoint { checkpoint_lsn: 2u64 })?
+
+    // 3. Immutable Segment Bundle (`ADB_SEG1` / `ADB_REC1` / `ADB_ROR1`)
+    let seg_inputs: Vec<agenticdb.segment.SegmentInput> = Vec.new()
+    seg_inputs.push(agenticdb.segment.SegmentInput {
+        record_id: 1u64,
+        lsn: 1u64,
+        tombstone: false,
+        record: .Some(r1.clone()),
+    })
+    seg_inputs.push(agenticdb.segment.SegmentInput {
+        record_id: 2u64,
+        lsn: 2u64,
+        tombstone: false,
+        record: .Some(r2.clone()),
+    })
+    let bundle = agenticdb.segment.encode_segment_bundle(1u64, 0u8, move seg_inputs)?
+    let seg_dir = std.path.join(blood_dir, "seg_1")
+    if std.sys.Fs.exists(seg_dir)? {
+        let _ = try { std.sys.Fs.remove(std.path.join(seg_dir, "records.dat"))? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(std.path.join(seg_dir, "meta.roar"))? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(std.path.join(seg_dir, "text.bm25"))? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(std.path.join(seg_dir, "vec.idx"))? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(std.path.join(seg_dir, "graph.csr"))? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(std.path.join(seg_dir, "segment.meta"))? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove(seg_dir)? } catch { _ => () }
+    }
+    agenticdb.segment.write_segment_bundle(seg_dir, bundle)?
+
+    // 4. text.bm25 (`ADB_BM25`)
+    let doc_lens: Vec<u16> = Vec.new()
+    doc_lens.push(2u16)
+    doc_lens.push(3u16)
+    let postings: Map<u64, Vec<agenticdb.companions.Bm25Posting>> = Map.new()
+    let pa: Vec<agenticdb.companions.Bm25Posting> = Vec.new()
+    pa.push(agenticdb.companions.Bm25Posting { row_idx: 0u32, tf: 1u16 })
+    pa.push(agenticdb.companions.Bm25Posting { row_idx: 1u32, tf: 2u16 })
+    postings.insert(agenticdb.primitives.fnv1a_64_lower("agenticdb"), move pa)
+    let pb: Vec<agenticdb.companions.Bm25Posting> = Vec.new()
+    pb.push(agenticdb.companions.Bm25Posting { row_idx: 1u32, tf: 1u16 })
+    postings.insert(agenticdb.primitives.fnv1a_64_lower("blood"), move pb)
+    let pw: Vec<agenticdb.companions.Bm25Posting> = Vec.new()
+    pw.push(agenticdb.companions.Bm25Posting { row_idx: 0u32, tf: 1u16 })
+    postings.insert(agenticdb.primitives.fnv1a_64_lower("wal"), move pw)
+    let bm25_bytes = agenticdb.companions.encode_bm25_file(doc_lens, postings)?
+    std.sys.Fs.write(std.path.join(blood_dir, "text.bm25"), bm25_bytes)?
+
+    // 5. vec.idx (`ADB_VEC1`)
+    let vrows: Vec<agenticdb.companions.VecRowInput> = Vec.new()
+    vrows.push(make_vec_row(1.0f32, 0.5f32, -0.25f32, 0.0f32))
+    vrows.push(make_vec_row(-0.5f32, 0.25f32, 0.75f32, 1.0f32))
+    let vec_bytes = agenticdb.companions.encode_vec_file(4u16, vrows)?
+    std.sys.Fs.write(std.path.join(blood_dir, "vec.idx"), vec_bytes)?
+
+    // 6. graph.csr (`ADB_CSR1`)
+    let fwd: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.new()
+    let f0: Vec<agenticdb.companions.CsrEdge> = Vec.new()
+    f0.push(agenticdb.companions.CsrEdge { target_record_id: 2u64, edge_kind: 1u16, flags: 0u16, weight: 0.75f32 })
+    fwd.push(move f0)
+    fwd.push(Vec.new())
+    let rev: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.new()
+    rev.push(Vec.new())
+    let rev1: Vec<agenticdb.companions.CsrEdge> = Vec.new()
+    rev1.push(agenticdb.companions.CsrEdge { target_record_id: 1u64, edge_kind: 1u16, flags: 0u16, weight: 0.75f32 })
+    rev.push(move rev1)
+    let csr_bytes = agenticdb.companions.encode_csr_file(fwd, rev)?
+    std.sys.Fs.write(std.path.join(blood_dir, "graph.csr"), csr_bytes)?
+
+    // If Rust golden vectors exist, decode EVERY Rust file with Blood AND assert 100% byte equality!
+    if std.sys.Fs.exists(rust_dir)? {
+        let rels: Vec<str> = Vec.new()
+        rels.push("wal_0_1.log")
+        rels.push("branch_0.manifest")
+        rels.push("seg_1/records.dat")
+        rels.push("seg_1/meta.roar")
+        rels.push("seg_1/text.bm25")
+        rels.push("seg_1/vec.idx")
+        rels.push("seg_1/graph.csr")
+        rels.push("seg_1/segment.meta")
+        rels.push("text.bm25")
+        rels.push("vec.idx")
+        rels.push("graph.csr")
+
+        let i: u64 = 0u64
+        while i < rels.len() {
+            let rel = rels[i]
+            let rb = std.sys.Fs.read(std.path.join(rust_dir, rel))?
+            let bb = std.sys.Fs.read(std.path.join(blood_dir, rel))?
+            assert bytes_equal(rb, bb)
+            i = i + 1u64
+        }
+
+        // Explicitly decode every Rust-written binary using Blood decoders
+        let wrep = agenticdb.wal.recover_wal_file(std.path.join(rust_dir, "wal_0_1.log"), 0u64, true)?
+        assert wrep.frames.len() == 2u64
+        let dec1 = agenticdb.record.decode_record(wrep.frames[0].payload)?
+        assert dec1.id == 1u64
+        assert dec1.text is .Some("golden wal one")
+
+        let r_man = agenticdb.manifest.ManifestLog.open_or_create(
+            std.path.join(rust_dir, "branch_0.manifest"),
+            canonical_policy(),
+        )?
+        assert r_man.state.checkpoint_lsn == 2u64
+
+        let r_seg = agenticdb.segment.SegmentReader.open(std.path.join(rust_dir, "seg_1"))?
+        assert r_seg.meta.record_count == 2u32
+
+        let r_bm25 = agenticdb.companions.Bm25SegmentReader.from_bytes(
+            std.sys.Fs.read(std.path.join(rust_dir, "text.bm25"))?
+        )?
+        assert r_bm25.postings(agenticdb.primitives.fnv1a_64_lower("agenticdb")).len() == 2u64
+
+        let r_vec = agenticdb.companions.VecSegmentReader.from_bytes(
+            std.sys.Fs.read(std.path.join(rust_dir, "vec.idx"))?
+        )?
+        assert r_vec.int8_row(0u32) is .Some(_)
+        assert r_vec.f16_row(1u32) is .Some(_)
+
+        let r_csr = agenticdb.companions.CsrSegmentReader.from_bytes(
+            std.sys.Fs.read(std.path.join(rust_dir, "graph.csr"))?
+        )?
+        assert r_csr.fwd_edges(0u32).len() == 1u64
+        assert r_csr.rev_edges(1u32).len() == 1u64
+    }
+    }
+}

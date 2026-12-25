@@ -1,0 +1,207 @@
+namespace agenticdb.phase4_tests;
+
+fn dummy_event(lsn: u64) -> agenticdb.realtime.CdcEvent {
+    agenticdb.realtime.CdcEvent {
+        lsn,
+        branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        op: agenticdb.realtime.CdcOp.Put,
+        record_id: lsn,
+        tenant_id: 1u32,
+        agent_id: 2u32,
+        session_id: 3u64,
+        ts_ns: lsn * 100u64,
+        attr_hashes: Vec.new(),
+    }
+}
+
+fn sample_rec(id: u64, tenant_id: u32, text: str, kind: str) -> agenticdb.record.Record {
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 1u32,
+        val: agenticdb.record.AttrVal.Str(kind.clone()),
+    })
+    let vec: Vec<f32> = Vec.new()
+    vec.push(1.0f32)
+    vec.push(0.0f32)
+    vec.push(0.0f32)
+    vec.push(0.0f32)
+    agenticdb.record.Record {
+        id,
+        lsn: 0u64,
+        tenant_id,
+        agent_id: 9u32,
+        session_id: 50u64,
+        created_at_ns: 1000u64,
+        expires_at_ns: 0u64,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some(text.clone()),
+        vector: .Some(move vec),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+}
+
+test "phase4: CdcRingBuffer reads chronologically and detects lag on wrap-around" {
+    let ring = agenticdb.realtime.CdcRingBuffer.with_capacity(16u64)
+    let lsn: u64 = 1u64
+    while lsn <= 10u64 {
+        ring.publish(dummy_event(lsn))
+        lsn = lsn + 1u64
+    }
+
+    match ring.read_since(7u64, 10u64) {
+        .Events(evs) => {
+            assert evs.len() == 3u64
+            assert evs[0].lsn == 8u64
+            assert evs[1].lsn == 9u64
+            assert evs[2].lsn == 10u64
+        },
+        .Lagged { .. } => assert false,
+    }
+
+    // Push past capacity (16) so LSNs 1..=9 are evicted
+    let l2: u64 = 11u64
+    while l2 <= 25u64 {
+        ring.publish(dummy_event(l2))
+        l2 = l2 + 1u64
+    }
+    assert (ring.oldest_lsn() ?? 0u64) == 10u64
+
+    match ring.read_since(5u64, 3u64) {
+        .Lagged { oldest_available_lsn, events } => {
+            assert oldest_available_lsn == 10u64
+            assert events.len() == 3u64
+            assert events[0].lsn == 10u64
+            assert events[1].lsn == 11u64
+            assert events[2].lsn == 12u64
+        },
+        .Events(_) => assert false,
+    }
+}
+
+test "phase4: SubscriptionBroker filters by branch, tenant, attr, deletes, and resumes by LSN" {
+    let broker = agenticdb.realtime.SubscriptionBroker.new(32u64)
+    let filter = agenticdb.realtime.SubscriptionFilter.empty()
+    filter.branch_id = .Some(agenticdb.record.MAIN_BRANCH_ID)
+    filter.tenant_id = .Some(7u32)
+    filter.include_deletes = true
+    filter.add_attr(1u32, agenticdb.record.AttrVal.Str("alert"))
+
+    let sub = broker.subscribe(move filter, 0u64)
+
+    let r1 = sample_rec(1u64, 7u32, "a1", "alert"); r1.lsn = 1u64
+    let r2 = sample_rec(2u64, 7u32, "d2", "debug"); r2.lsn = 2u64
+    let r3 = sample_rec(3u64, 99u32, "a3", "alert"); r3.lsn = 3u64
+    let r4 = sample_rec(4u64, 7u32, "a4", "alert"); r4.lsn = 4u64
+
+    broker.publish_put(agenticdb.record.MAIN_BRANCH_ID, 100u64, r1)
+    broker.publish_put(agenticdb.record.MAIN_BRANCH_ID, 101u64, r2)
+    broker.publish_put(agenticdb.record.MAIN_BRANCH_ID, 102u64, r3)
+    broker.publish_put(2u64, 103u64, r4)
+    broker.publish_delete(agenticdb.record.MAIN_BRANCH_ID, 5u64, 104u64, 1u64, 7u32, 9u32, 50u64)
+
+    let batch1_opt = broker.poll(sub, 10u64)
+    let .Some(batch1) = batch1_opt else { assert false; return }
+    assert batch1.lagged_to_lsn is .None
+    assert batch1.cursor_lsn == 5u64
+    assert batch1.events.len() == 2u64
+    assert batch1.events[0].record_id == 1u64
+    assert batch1.events[0].op == agenticdb.realtime.CdcOp.Put
+    assert batch1.events[1].record_id == 1u64
+    assert batch1.events[1].op == agenticdb.realtime.CdcOp.Delete
+
+    // Second poll returns empty without redelivery
+    let batch2_opt = broker.poll(sub, 10u64)
+    let .Some(batch2) = batch2_opt else { assert false; return }
+    assert batch2.events.is_empty()
+    assert batch2.cursor_lsn == 5u64
+}
+
+test "phase4: AgenticDbService enforces RLS, couples hybrid query + CDC + WS frames + flush" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
+        let contract = agenticdb.server.AgentContract.new(4u64)
+        contract.allowed_tenants.push(1u32)
+        contract.allowed_tenants.push(2u32)
+
+        let svc = agenticdb.server.AgenticDbService.open("/svc", 0u16, move contract, 64u64)?
+        assert svc.contract_json().contains("\"vector_dim\": 4")
+
+        let t1 = agenticdb.server.RequestContext { tenant_id: 1u32, agent_id: 10u32, admin_override: false }
+        let t2 = agenticdb.server.RequestContext { tenant_id: 2u32, agent_id: 20u32, admin_override: false }
+
+        let sub_t1 = svc.subscribe(t1, agenticdb.realtime.SubscriptionFilter.empty(), 0u64)?
+
+        // RLS: tenant 1 cannot write a record stamped with tenant 2
+        let forged_blocked = try {
+            let _ = svc.put(t1, agenticdb.record.MAIN_BRANCH_ID, sample_rec(1u64, 2u32, "forged", "fact"))?
+            false
+        } catch {
+            _ => true,
+        }
+        assert forged_blocked
+
+        let _ = svc.put(t1, agenticdb.record.MAIN_BRANCH_ID, sample_rec(1u64, 1u32, "tenant one secret memory", "fact"))?
+        let _ = svc.put(t2, agenticdb.record.MAIN_BRANCH_ID, sample_rec(2u64, 2u32, "tenant two memory", "fact"))?
+
+        // Tenant 2 querying without explicit tenant_id is auto-pinned to tenant 2 only
+        let q = agenticdb.query.HybridQuery.new(agenticdb.record.MAIN_BRANCH_ID, 5u64)
+        q.text_query = .Some("memory")
+        let resp = svc.query(t2, move q)?
+        assert resp.hits.len() == 1u64
+        assert resp.hits[0].record.id == 2u64
+
+        // Tenant 1's WebSocket CDC stream receives only tenant 1's write
+        let frames = svc.poll_ws_frames(sub_t1, 10u64)
+        assert frames.len() == 1u64
+        assert frames[0].contains("\"tenant_id\":1")
+        assert frames[0].contains("\"record_id\":1")
+
+        // Flush succeeds and creates immutable segment 1
+        let seg_id = svc.flush(agenticdb.record.MAIN_BRANCH_ID)?
+        assert seg_id == 1u64
+    }
+}
+
+test "phase4: CLI contract and end-to-end demo dispatch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10000i64 })
+        let cjson = agenticdb.server.cli_dispatch("contract")?
+        assert cjson.contains("\"vector_dim\": 1536")
+        assert cjson.contains("\"allow_destructive_by_default\": false")
+
+        let demo_out = agenticdb.server.cli_dispatch("demo")?
+        assert demo_out.contains("agenticdb-blood demo ok")
+        assert demo_out.contains("committed_lsn : 1")
+        assert demo_out.contains("hybrid_hits   : 1")
+        assert demo_out.contains("cdc_frames    : 1")
+        assert demo_out.contains("flushed_seg   : 1")
+    }
+}
+
+test "property: CdcRingBuffer never loses un-evicted events and always flags lag on wrap" {
+    verify.property(
+        verify.TrialOptions { seed: 202604u64, trials: 40u64, name: "cdc_ring_lag_safety" },
+    ) { mut t =>
+        let total = t.uint_span(1u64, 40u64)
+        let cursor = t.uint_span(0u64, total)
+        let ring = agenticdb.realtime.CdcRingBuffer.with_capacity(16u64)
+        let lsn: u64 = 1u64
+        while lsn <= total {
+            ring.publish(dummy_event(lsn))
+            lsn = lsn + 1u64
+        }
+        let res = ring.read_since(cursor, 64u64)
+        let expected_oldest = if total > 16u64 { total - 15u64 } else { 1u64 }
+        let should_lag = total > 16u64 && (cursor + 1u64) < expected_oldest
+        match res {
+            .Lagged { oldest_available_lsn, events } => {
+                should_lag && oldest_available_lsn == expected_oldest && events.len() == 16u64
+            },
+            .Events(evs) => {
+                !should_lag && evs.len() == (total - cursor)
+            },
+        }
+    }
+}

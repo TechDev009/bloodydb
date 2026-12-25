@@ -1,0 +1,228 @@
+namespace agenticdb.phase5_tests;
+
+fn make_policy(retention_ns: u64) -> agenticdb.record.BranchPolicy {
+    agenticdb.record.BranchPolicy {
+        branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        fork_lsn: 0u64,
+        created_at_ns: 100u64,
+        expires_at_ns: 0u64,
+        tombstone_retention_ns: retention_ns,
+        flags: agenticdb.record.FLAG_PROTECTED_PROD,
+    }
+}
+
+fn make_rec(id: u64, tenant_id: u32, text: str, v0: f32, v1: f32, v2: f32, v3: f32, created_at_ns: u64, expires_at_ns: u64) -> agenticdb.record.Record {
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 1u32,
+        val: agenticdb.record.AttrVal.Uint(tenant_id.to_u64()),
+    })
+    let vec: Vec<f32> = Vec.new()
+    vec.push(v0)
+    vec.push(v1)
+    vec.push(v2)
+    vec.push(v3)
+    agenticdb.record.Record {
+        id,
+        lsn: 0u64,
+        tenant_id,
+        agent_id: 1u32,
+        session_id: 10u64,
+        created_at_ns,
+        expires_at_ns,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some(text.clone()),
+        vector: .Some(move vec),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "phase5: CasStore dedup, BLAKE3 corruption detection, and union-based blob GC" {
+    provide { std.sys.MemFs } {
+        let store = agenticdb.cas.CasStore.open("/cas_test")?
+        let payload = str_to_bytes("agenticdb content-addressed payload v1")
+        let h1 = store.put_blob(payload)?
+        let h2 = store.put_blob(payload)?
+        assert agenticdb.cas.hex_encode_32(h1) == agenticdb.cas.hex_encode_32(h2)
+        assert store.exists_blob(h1)
+
+        // Integrity-verified read
+        let got = store.get_blob(h1)?
+        assert got is .Some(b) && b.len() == payload.len()
+
+        // Store a second blob and corrupt it on disk
+        let payload2 = str_to_bytes("corruptible blob payload")
+        let h_bad = store.put_blob(payload2)?
+        let bad_path = store.blob_path(h_bad)
+        let tampered = str_to_bytes("CORRUPTED! blob payload!")
+        std.sys.Fs.write(bad_path, tampered)?
+
+        let corrupt_detected = try {
+            let _ = store.get_blob(h_bad)?
+            false
+        } catch {
+            agenticdb.error.DbError.Codec { .. } => true,
+            _ => false,
+        }
+        assert corrupt_detected
+
+        // Union-based GC: keep h1 live, reclaim h_bad
+        let live: Set<str> = Set.new()
+        let _ = live.insert(agenticdb.cas.hex_encode_32(h1))
+        let candidates: Vec<[u8; 32]> = Vec.new()
+        candidates.push(h1)
+        candidates.push(h_bad)
+        let reclaimed = store.gc_unreferenced_blobs(candidates, live)?
+        assert reclaimed.len() == 1u64
+        assert agenticdb.cas.hex_encode_32(reclaimed[0]) == agenticdb.cas.hex_encode_32(h_bad)
+        assert store.exists_blob(h1)
+        assert !store.exists_blob(h_bad)
+    }
+}
+
+test "phase5: L0->L1 compaction preserves child fork_lsn snapshots & purges superseded/expired rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
+        // tombstone_retention_ns = 500
+        let engine = agenticdb.shard.ShardEngine.open("/compact_test", 0u16, make_policy(500u64))?
+
+        // L0 segment 1: record 1 (v1), record 2 (v1, expires at 1200), record 3 (v1)
+        let _ = engine.put(0u64, make_rec(1u64, 1u32, "r1_v1", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1000u64, 0u64))?
+        let _ = engine.put(0u64, make_rec(2u64, 1u32, "r2_expiring", 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1000u64, 1200u64))?
+        let _ = engine.put(0u64, make_rec(3u64, 1u32, "r3_to_delete", 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1000u64, 0u64))?
+        let seg1 = engine.flush_branch_to_segment(0u64, 0u8)?
+
+        // Fork a live child branch right after L0 segment 1 (sees r1_v1 at fork_lsn = 3)
+        let child_branch = engine.create_branch(0u64, 0u64, 500u64, false)?
+
+        // L0 segment 2: overwrite record 1 -> v2, delete record 3, and insert+delete ephemeral record 4
+        let _ = engine.put(0u64, make_rec(1u64, 1u32, "r1_v2", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1100u64, 0u64))?
+        let _ = engine.delete(0u64, 3u64)?
+        let _ = engine.put(0u64, make_rec(4u64, 1u32, "r4_ephemeral", 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1100u64, 0u64))?
+        let _ = engine.delete(0u64, 4u64)?
+        let seg2 = engine.flush_branch_to_segment(0u64, 0u8)?
+
+        // Advance clock past TTL (1200) and past tombstone retention (1100 + 500 = 1600)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2000i64 })
+
+        // Compact main's 2 L0 segments into 1 L1 segment
+        let rep = engine.compact_branch(0u64)?
+        assert rep.new_segment_id is .Some(_)
+        assert rep.compacted_segment_ids.len() == 2u64
+        assert rep.input_rows == 7u64
+        // r4's put + tombstone (not pinned by child, past retention) are both purged!
+        assert rep.purged_rows >= 2u64
+
+        // Main sees r1_v2, does NOT see expired r2, deleted r3 (no resurrection!), or purged r4
+        let main_r1 = engine.get(0u64, 1u64, .None)?
+        assert main_r1 is .Some(r) && r.text is .Some("r1_v2")
+        assert engine.get(0u64, 2u64, .None)? is .None
+        assert engine.get(0u64, 3u64, .None)? is .None
+        assert engine.get(0u64, 4u64, .None)? is .None
+
+        // Child branch MUST still see its historical snapshot r1_v1 and r3_to_delete!
+        let child_r1 = engine.get(child_branch, 1u64, .None)?
+        assert child_r1 is .Some(r) && r.text is .Some("r1_v1")
+        let child_r3 = engine.get(child_branch, 3u64, .None)?
+        assert child_r3 is .Some(r) && r.text is .Some("r3_to_delete")
+
+        // Union-based GC confirms both old L0 segments are now unreferenced
+        let cands: Vec<u64> = Vec.new()
+        cands.push(seg1)
+        cands.push(seg2)
+        let reclaimable = engine.gc_unreferenced_segments(cands)
+        assert reclaimable.len() == 2u64
+    }
+}
+
+test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, compaction & scatter-gather query" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000i64 })
+        let db = agenticdb.router.Database.open("/cluster_test", 4u16, make_policy(0u64), 4u64)?
+        assert db.num_shards == 4u16
+
+        // Insert 12 records across 4 shards, attaching CAS blobs to two of them
+        let blob_a = str_to_bytes("large multimodal attachment alpha")
+        let (_, _, hash_a) = db.put_with_blob(
+            0u64,
+            make_rec(101u64, 7u32, "quantum database engine architecture", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 5000u64, 0u64),
+            blob_a,
+        )?
+        let blob_b = str_to_bytes("ephemeral branch attachment beta")
+        let (_, _, hash_b) = db.put_with_blob(
+            0u64,
+            make_rec(102u64, 7u32, "quantum vector index quantization", 0.9f32, 0.1f32, 0.0f32, 0.0f32, 5000u64, 0u64),
+            blob_b,
+        )?
+
+        let batch: Vec<agenticdb.record.Record> = Vec.new()
+        let i: u64 = 103u64
+        while i <= 112u64 {
+            batch.push(make_rec(i, 7u32, "background telemetry log entry", 0.0f32, 0.0f32, 1.0f32, 0.0f32, 5000u64, 0u64))
+            i = i + 1u64
+        }
+        let written = db.put_batch(0u64, move batch)?
+        assert written == 10u64
+
+        // Direct single-shard lookup + CAS blob retrieval
+        let rec101 = db.get(0u64, 101u64, .None)?
+        assert rec101 is .Some(r) && r.blob_ref is .Some(_)
+        let loaded_blob = db.get_blob(hash_a)?
+        assert loaded_blob is .Some(b) && b.len() == blob_a.len()
+
+        // Coordinated MVCC branch fork across all 4 shards
+        let dev_branch = db.create_branch(0u64, 0u64, 0u64, false)?
+        let _ = db.delete(dev_branch, 102u64)?
+        assert db.get(dev_branch, 102u64, .None)? is .None
+        assert db.get(0u64, 102u64, .None)? is .Some(_)
+
+        // Scatter-gather hybrid query across all 4 shards with MAX_TOKENS budget
+        let q = agenticdb.query.HybridQuery.new(0u64, 3u64)
+        q.filter.tenant_id = .Some(7u32)
+        q.text_query = .Some("quantum database")
+        let qv: Vec<f32> = Vec.new()
+        qv.push(1.0f32)
+        qv.push(0.0f32)
+        qv.push(0.0f32)
+        qv.push(0.0f32)
+        q.vector_query = .Some(move qv)
+        q.max_tokens = .Some(128u64)
+
+        let res = db.query(q)?
+        assert res.hits.len() == 3u64
+        assert res.hits[0].record.id == 101u64
+        assert res.hits[1].record.id == 102u64
+        assert res.compact_context is .Some(ctx) && ctx.len() > 0u64
+
+        // Flush twice and run cluster-wide L0->L1 compaction
+        let flushed1 = db.flush_branch(0u64, 0u8)?
+        assert flushed1 >= 1u64
+        let _ = db.put(0u64, make_rec(101u64, 7u32, "quantum database engine v2", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 5100u64, 0u64))?
+        let flushed2 = db.flush_branch(0u64, 0u8)?
+        assert flushed2 >= 1u64
+        let crep = db.compact_branch(0u64)?
+        assert crep.shards_compacted >= 1u64
+
+        // Union-based blob GC: both hash_a and hash_b are live on main; an unreferenced blob is reclaimed
+        let orphan_hash = db.cas.put_blob(str_to_bytes("unreferenced orphan blob"))?
+        let blob_cands: Vec<[u8; 32]> = Vec.new()
+        blob_cands.push(hash_a)
+        blob_cands.push(hash_b)
+        blob_cands.push(orphan_hash)
+        let reclaimed_blobs = db.gc_unreferenced_blobs(blob_cands)?
+        assert reclaimed_blobs.len() == 1u64
+        assert agenticdb.cas.hex_encode_32(reclaimed_blobs[0]) == agenticdb.cas.hex_encode_32(orphan_hash)
+        assert db.cas.exists_blob(hash_a)
+        assert db.cas.exists_blob(hash_b)
+        assert !db.cas.exists_blob(orphan_hash)
+    }
+}

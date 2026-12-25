@@ -1,0 +1,347 @@
+namespace agenticdb.server;
+
+/// Caller identity attached to every read, write, or subscription request.
+@derive(Copy, Eq, Show)
+pub struct RequestContext {
+    pub tenant_id: u32,
+    pub agent_id: u32,
+    pub admin_override: bool,
+}
+
+/// Authoritative schema, branch safety, and RLS contract published to AI agents (`contract.json`).
+pub struct AgentContract {
+    pub schema_version: u32,
+    pub vector_dim: u64,
+    pub default_branch_id: u64,
+    pub protected_branches: Vec<u64>,
+    /// Non-empty list restricts access strictly to listed tenants; empty allows any tenant ID.
+    pub allowed_tenants: Vec<u32>,
+    pub max_tokens_default: u64,
+    pub allow_destructive_by_default: bool,
+}
+
+pub fn AgentContract.new(vector_dim: u64) -> AgentContract {
+    let protected: Vec<u64> = Vec.new()
+    protected.push(agenticdb.record.MAIN_BRANCH_ID)
+    AgentContract {
+        schema_version: 1u32,
+        vector_dim,
+        default_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        protected_branches: move protected,
+        allowed_tenants: Vec.new(),
+        max_tokens_default: 2048u64,
+        allow_destructive_by_default: false,
+    }
+}
+
+fn contains_u64(v: Vec<u64>, target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn contains_u32(v: Vec<u32>, target: u32) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn AgentContract.validate_tenant(c: AgentContract, ctx: RequestContext) fails { agenticdb.error.DbError } {
+    if !c.allowed_tenants.is_empty() && !contains_u32(c.allowed_tenants, ctx.tenant_id) {
+        fail agenticdb.error.DbError.Codec {
+            msg: "tenant ${ctx.tenant_id} is not permitted by contract",
+        }
+    }
+}
+
+/// Pins `query.filter.tenant_id` to `ctx.tenant_id` so agents cannot cross tenant boundaries.
+pub fn AgentContract.enforce_query_rls(
+    c: AgentContract,
+    ctx: RequestContext,
+    mut query: agenticdb.query.HybridQuery,
+) fails { agenticdb.error.DbError } {
+    c.validate_tenant(ctx)?
+    if query.filter.tenant_id is .Some(requested) {
+        if requested != ctx.tenant_id && !ctx.admin_override {
+            fail agenticdb.error.DbError.Codec {
+                msg: "RLS violation: tenant ${ctx.tenant_id} cannot query tenant ${requested}",
+            }
+        }
+    }
+    query.filter.tenant_id = .Some(ctx.tenant_id)
+    if query.max_tokens is .None {
+        query.max_tokens = .Some(c.max_tokens_default)
+    }
+}
+
+/// Pins `filter.tenant_id` to `ctx.tenant_id` for live CDC subscriptions.
+pub fn AgentContract.enforce_subscription_rls(
+    c: AgentContract,
+    ctx: RequestContext,
+    mut filter: agenticdb.realtime.SubscriptionFilter,
+) fails { agenticdb.error.DbError } {
+    c.validate_tenant(ctx)?
+    if filter.tenant_id is .Some(requested) {
+        if requested != ctx.tenant_id && !ctx.admin_override {
+            fail agenticdb.error.DbError.Codec {
+                msg: "RLS violation: tenant ${ctx.tenant_id} cannot subscribe to tenant ${requested}",
+            }
+        }
+    }
+    filter.tenant_id = .Some(ctx.tenant_id)
+}
+
+fn join_u64_list(v: Vec<u64>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < v.len() {
+        if i > 0u64 { buf.push_str(", ") }
+        buf.push_str("${v[i]}")
+        i = i + 1u64
+    }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+fn join_u32_list(v: Vec<u32>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < v.len() {
+        if i > 0u64 { buf.push_str(", ") }
+        buf.push_str("${v[i]}")
+        i = i + 1u64
+    }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+/// Serializes this contract to deterministic, human- and agent-readable `contract.json`.
+pub fn AgentContract.to_json(c: AgentContract) -> str {
+    let protected = join_u64_list(c.protected_branches)
+    let tenants = join_u32_list(c.allowed_tenants)
+    let allow_dest = if c.allow_destructive_by_default { "true" } else { "false" }
+    "{\n  \"schema_version\": ${c.schema_version},\n  \"vector_dim\": ${c.vector_dim},\n  \"default_branch_id\": ${c.default_branch_id},\n  \"protected_branches\": [${protected}],\n  \"allowed_tenants\": [${tenants}],\n  \"max_tokens_default\": ${c.max_tokens_default},\n  \"allow_destructive_by_default\": ${allow_dest}\n}"
+}
+
+// ============================================================================
+// Unified AgenticDbService (Storage + Hybrid Query + CDC Pub/Sub + RLS)
+// ============================================================================
+
+pub struct AgenticDbService {
+    pub collection: agenticdb.query.HybridCollection,
+    pub broker: agenticdb.realtime.SubscriptionBroker,
+    pub contract: AgentContract,
+}
+
+pub fn AgenticDbService.open(
+    root: str,
+    shard_id: u16,
+    move contract: AgentContract,
+    cdc_ring_capacity: u64,
+) -> AgenticDbService needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let flags: u32 = 0u32
+    if contains_u64(contract.protected_branches, agenticdb.record.MAIN_BRANCH_ID) {
+        flags = flags | agenticdb.record.FLAG_PROTECTED_PROD
+    }
+    if contract.allow_destructive_by_default {
+        flags = flags | agenticdb.record.FLAG_ALLOW_DESTRUCTIVE
+    }
+    let main_policy = agenticdb.record.BranchPolicy {
+        branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        fork_lsn: 0u64,
+        created_at_ns: std.sys.Clock.now(),
+        expires_at_ns: 0u64,
+        tombstone_retention_ns: 86400000000000u64,
+        flags,
+    }
+    let vec_dim = contract.vector_dim
+    let collection = agenticdb.query.HybridCollection.open(root, shard_id, main_policy, vec_dim)?
+    AgenticDbService {
+        collection: move collection,
+        broker: agenticdb.realtime.SubscriptionBroker.new(cdc_ring_capacity),
+        contract: move contract,
+    }
+}
+
+pub fn AgenticDbService.contract_json(svc: AgenticDbService) -> str {
+    svc.contract.to_json()
+}
+
+/// Durably inserts `record` on `branch_id` under RLS and emits a WAL-coupled CDC event.
+pub fn AgenticDbService.put(
+    mut svc: AgenticDbService,
+    ctx: RequestContext,
+    branch_id: u64,
+    move record: agenticdb.record.Record,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    svc.contract.validate_tenant(ctx)?
+    if record.tenant_id != ctx.tenant_id && !ctx.admin_override {
+        fail agenticdb.error.DbError.Codec {
+            msg: "RLS violation: tenant ${ctx.tenant_id} cannot write record for tenant ${record.tenant_id}",
+        }
+    }
+    let ts_ns = std.sys.Clock.now()
+    let rec_for_cdc = record.clone()
+    let lsn = svc.collection.put(branch_id, move record)?
+    rec_for_cdc.lsn = lsn
+    svc.broker.publish_put(branch_id, ts_ns, rec_for_cdc)
+    lsn
+}
+
+/// Durably writes an MVCC delete tombstone and publishes a CDC delete event.
+pub fn AgenticDbService.delete(
+    mut svc: AgenticDbService,
+    ctx: RequestContext,
+    branch_id: u64,
+    record_id: u64,
+    session_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    svc.contract.validate_tenant(ctx)?
+    let ts_ns = std.sys.Clock.now()
+    let lsn = svc.collection.delete(branch_id, record_id)?
+    svc.broker.publish_delete(branch_id, lsn, ts_ns, record_id, ctx.tenant_id, ctx.agent_id, session_id)
+    lsn
+}
+
+/// Executes a tenant-isolated 5-stage hybrid query.
+pub fn AgenticDbService.query(
+    svc: AgenticDbService,
+    ctx: RequestContext,
+    move query: agenticdb.query.HybridQuery,
+) -> agenticdb.query.HybridQueryResponse needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let q = move query
+    svc.contract.enforce_query_rls(ctx, mut q)?
+    svc.collection.query(q)?
+}
+
+/// Creates an instant O(1) zero-copy MVCC branch and emits a `BranchFork` CDC event.
+pub fn AgenticDbService.create_branch(
+    mut svc: AgenticDbService,
+    parent_branch_id: u64,
+    expires_at_ns: u64,
+    protected_prod: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let ts_ns = std.sys.Clock.now()
+    let bid = svc.collection.create_branch(parent_branch_id, expires_at_ns, 0u64, protected_prod)?
+    let fork_lsn = svc.collection.shard.durable_lsn(parent_branch_id)?
+    svc.broker.publish_event(agenticdb.realtime.CdcEvent.from_branch_fork(bid, parent_branch_id, fork_lsn, ts_ns))
+    bid
+}
+
+/// Flushes `branch_id`'s active memtable into an immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`).
+pub fn AgenticDbService.flush(
+    mut svc: AgenticDbService,
+    branch_id: u64,
+) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    svc.collection.shard.flush_branch_to_segment(branch_id, 0u8)?
+}
+
+/// Registers a tenant-isolated resumable CDC subscription.
+pub fn AgenticDbService.subscribe(
+    mut svc: AgenticDbService,
+    ctx: RequestContext,
+    move filter: agenticdb.realtime.SubscriptionFilter,
+    from_lsn: u64,
+) -> u64 fails { agenticdb.error.DbError } {
+    let f = move filter
+    svc.contract.enforce_subscription_rls(ctx, mut f)?
+    svc.broker.subscribe(move f, from_lsn)
+}
+
+pub fn AgenticDbService.poll_subscription(
+    mut svc: AgenticDbService,
+    sub_id: u64,
+    max_events: u64,
+) -> Option<agenticdb.realtime.PollBatch> {
+    svc.broker.poll(sub_id, max_events)
+}
+
+/// Polls a subscription and encodes events as newline-delimited WebSocket / gRPC-JSON streaming frames.
+pub fn AgenticDbService.poll_ws_frames(
+    mut svc: AgenticDbService,
+    sub_id: u64,
+    max_events: u64,
+) -> Vec<str> {
+    let frames: Vec<str> = Vec.new()
+    if svc.broker.poll(sub_id, max_events) is .Some(batch) {
+        let i: u64 = 0u64
+        while i < batch.events.len() {
+            frames.push(batch.events[i].to_json_frame())
+            i = i + 1u64
+        }
+    }
+    frames
+}
+
+// ============================================================================
+// CLI Dispatcher (`contract`, `demo`, `usage`)
+// ============================================================================
+
+pub fn run_cli_demo() -> str needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let contract = AgentContract.new(4u64)
+    let svc = AgenticDbService.open("/demo", 0u16, move contract, 64u64)?
+    let ctx = RequestContext { tenant_id: 1u32, agent_id: 7u32, admin_override: false }
+    let sub = svc.subscribe(ctx, agenticdb.realtime.SubscriptionFilter.empty(), 0u64)?
+
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 1u32,
+        val: agenticdb.record.AttrVal.Str("architecture"),
+    })
+    let vec: Vec<f32> = Vec.new()
+    vec.push(1.0f32)
+    vec.push(0.0f32)
+    vec.push(0.0f32)
+    vec.push(0.0f32)
+    let rec = agenticdb.record.Record {
+        id: 1u64,
+        lsn: 0u64,
+        tenant_id: 1u32,
+        agent_id: 7u32,
+        session_id: 1u64,
+        created_at_ns: std.sys.Clock.now(),
+        expires_at_ns: 0u64,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some("AgenticDB zero-copy MVCC branching and hybrid search"),
+        vector: .Some(move vec),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+    let lsn = svc.put(ctx, agenticdb.record.MAIN_BRANCH_ID, move rec)?
+    let scratch = svc.create_branch(agenticdb.record.MAIN_BRANCH_ID, 0u64, false)?
+
+    let q = agenticdb.query.HybridQuery.new(scratch, 5u64)
+    q.text_query = .Some("MVCC hybrid search")
+    let vq: Vec<f32> = Vec.new()
+    vq.push(1.0f32)
+    vq.push(0.0f32)
+    vq.push(0.0f32)
+    vq.push(0.0f32)
+    q.vector_query = .Some(move vq)
+    q.max_tokens = .Some(128u64)
+
+    let resp = svc.query(ctx, move q)?
+    let frames = svc.poll_ws_frames(sub, 10u64)
+    let seg_id = svc.flush(agenticdb.record.MAIN_BRANCH_ID)?
+    let ctx_str = match resp.compact_context {
+        .Some(s) => s,
+        .None => "",
+    }
+    "agenticdb-blood demo ok\n  committed_lsn : ${lsn}\n  forked_branch : ${scratch}\n  hybrid_hits   : ${resp.hits.len()}\n  cdc_frames    : ${frames.len()}\n  flushed_seg   : ${seg_id}\n\n${ctx_str}"
+}
+
+pub fn cli_dispatch(cmd: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    if cmd == "contract" {
+        AgentContract.new(1536u64).to_json()
+    } else if cmd == "demo" {
+        run_cli_demo()?
+    } else {
+        "agenticdb-blood\nUsage:\n  contract   Print default contract.json\n  demo       Run end-to-end storage + hybrid + CDC + flush demo"
+    }
+}

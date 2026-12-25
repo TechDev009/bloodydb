@@ -1,0 +1,17 @@
+[package]
+name = "db-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Networked gRPC, Apache Arrow Flight, and WebSocket server for AgenticDB."
+
+[dependencies]
+db-core = { path = "../db-core" }
+db-query = { path = "../db-query" }
+db-realtime = { path = "../db-realtime" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,692 @@
+namespace agenticdb.primitives;
+
+/// Aligns `offset` up to the nearest multiple of `align` (`align > 0`).
+pub fn align_up(offset: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return offset
+    }
+    let rem = offset % align
+    if rem == 0u64 {
+        offset
+    } else {
+        offset + (align - rem)
+    }
+}
+
+/// Bounds-checked little-endian `u16` reader (zero unsafe).
+pub fn read_u16_le(bytes: [u8], off: u64) -> Option<u16> {
+    if off > bytes.len() || bytes.len() - off < 2u64 {
+        return .None
+    }
+    let b0 = bytes[off].to_u16()
+    let b1 = bytes[off + 1u64].to_u16()
+    .Some(b0 | (b1 << 8u16))
+}
+
+/// Bounds-checked little-endian `u32` reader (zero unsafe).
+pub fn read_u32_le(bytes: [u8], off: u64) -> Option<u32> {
+    if off > bytes.len() || bytes.len() - off < 4u64 {
+        return .None
+    }
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32()
+    let b2 = bytes[off + 2u64].to_u32()
+    let b3 = bytes[off + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+/// Bounds-checked little-endian `u64` reader (zero unsafe).
+pub fn read_u64_le(bytes: [u8], off: u64) -> Option<u64> {
+    if off > bytes.len() || bytes.len() - off < 8u64 {
+        return .None
+    }
+    let lo = read_u32_le(bytes, off) ?? 0u32
+    let hi = read_u32_le(bytes, off + 4u64) ?? 0u32
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+/// Computes IEEE 802.3 CRC32 (matches Rust `crc32fast::hash` / `db_primitives::checksum_crc32`).
+@overflow(wrap)
+pub fn checksum_crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        crc = crc ^ bytes[i].to_u32()
+        let bit: u32 = 0u32
+        while bit < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            bit = bit + 1u32
+        }
+        i = i + 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Lowercased 64-bit FNV-1a hash matching Rust `db_primitives::fnv1a_64_lower`.
+@overflow(wrap)
+pub fn fnv1a_64_lower(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        h = h ^ lb.to_u64()
+        h = h * 0x00000100000001b3u64
+        i = i + 1u64
+    }
+    h
+}
+
+/// Pure-Blood BLAKE3 256-bit hash (100% byte-compatible with Rust `blake3::hash`).
+/// Does NOT rely on Blood's unaudited std crypto.
+@overflow(wrap)
+fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+fn blake3_g(mut state: [u32; 16], a: u64, b: u64, c: u64, d: u64, mx: u32, my: u32) {
+    state[a] = state[a] + state[b] + mx
+    state[d] = rotr32(state[d] ^ state[a], 16u32)
+    state[c] = state[c] + state[d]
+    state[b] = rotr32(state[b] ^ state[c], 12u32)
+    state[a] = state[a] + state[b] + my
+    state[d] = rotr32(state[d] ^ state[a], 8u32)
+    state[c] = state[c] + state[d]
+    state[b] = rotr32(state[b] ^ state[c], 7u32)
+}
+
+@overflow(wrap)
+fn blake3_round(mut state: [u32; 16], m: [u32; 16]) {
+    // Columns
+    blake3_g(mut state, 0u64, 4u64, 8u64, 12u64, m[0], m[1])
+    blake3_g(mut state, 1u64, 5u64, 9u64, 13u64, m[2], m[3])
+    blake3_g(mut state, 2u64, 6u64, 10u64, 14u64, m[4], m[5])
+    blake3_g(mut state, 3u64, 7u64, 11u64, 15u64, m[6], m[7])
+    // Diagonals
+    blake3_g(mut state, 0u64, 5u64, 10u64, 15u64, m[8], m[9])
+    blake3_g(mut state, 1u64, 6u64, 11u64, 12u64, m[10], m[11])
+    blake3_g(mut state, 2u64, 7u64, 8u64, 13u64, m[12], m[13])
+    blake3_g(mut state, 3u64, 4u64, 9u64, 14u64, m[14], m[15])
+}
+
+@overflow(wrap)
+fn blake3_permute(m: [u32; 16]) -> [u32; 16] {
+    [
+        m[2], m[6], m[3], m[10],
+        m[7], m[0], m[4], m[13],
+        m[1], m[11], m[12], m[5],
+        m[9], m[14], m[15], m[8],
+    ]
+}
+
+@overflow(wrap)
+fn blake3_compress(
+    cv: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let state: [u32; 16] = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+        (counter & 0xFFFFFFFFu64).to_u32(),
+        (counter >> 32u64).to_u32(),
+        block_len,
+        flags,
+    ]
+    let m = block_words
+    blake3_round(mut state, m)
+    m = blake3_permute(m)
+    blake3_round(mut state, m)
+    m = blake3_permute(m)
+    blake3_round(mut state, m)
+    m = blake3_permute(m)
+    blake3_round(mut state, m)
+    m = blake3_permute(m)
+    blake3_round(mut state, m)
+    m = blake3_permute(m)
+    blake3_round(mut state, m)
+    m = blake3_permute(m)
+    blake3_round(mut state, m)
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        state[i] = state[i] ^ state[i + 8u64]
+        state[i + 8u64] = state[i + 8u64] ^ cv[i]
+        i = i + 1u64
+    }
+    state
+}
+
+fn first_8_words(s: [u32; 16]) -> [u32; 8] {
+    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
+}
+
+fn words_from_block(bytes: [u8], start: u64, len: u64) -> [u32; 16] {
+    let block: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < len {
+        block[i] = bytes[start + i]
+        i = i + 1u64
+    }
+    let words: [u32; 16] = [0u32; 16]
+    let w: u64 = 0u64
+    while w < 16u64 {
+        let o = w * 4u64
+        words[w] = block[o].to_u32()
+            | (block[o + 1u64].to_u32() << 8u32)
+            | (block[o + 2u64].to_u32() << 16u32)
+            | (block[o + 3u64].to_u32() << 24u32)
+        w = w + 1u64
+    }
+    words
+}
+
+fn parent_block_words(left: [u32; 8], right: [u32; 8]) -> [u32; 16] {
+    [
+        left[0], left[1], left[2], left[3],
+        left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3],
+        right[4], right[5], right[6], right[7],
+    ]
+}
+
+fn words_to_hash32(s: [u32; 16]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let w: u64 = 0u64
+    while w < 8u64 {
+        let v = s[w]
+        let o = w * 4u64
+        out[o] = (v & 0xFFu32).to_u8()
+        out[o + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+        out[o + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+        out[o + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+        w = w + 1u64
+    }
+    out
+}
+
+/// Computes the standard 32-byte BLAKE3 hash of `input`.
+pub fn blake3_hash(input: [u8]) -> [u8; 32] {
+    let iv: [u32; 8] = [
+        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+        0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+    ]
+    let chunk_start_flag: u32 = 1u32
+    let chunk_end_flag: u32 = 2u32
+    let parent_flag: u32 = 4u32
+    let root_flag: u32 = 8u32
+
+    // Fast path: input fits in a single chunk (<= 1024 bytes).
+    if input.len() <= 1024u64 {
+        let cv = iv
+        let pos: u64 = 0u64
+        if input.len() == 0u64 {
+            let empty_words: [u32; 16] = [0u32; 16]
+            let out_state = blake3_compress(
+                cv,
+                empty_words,
+                0u64,
+                0u32,
+                chunk_start_flag | chunk_end_flag | root_flag,
+            )
+            return words_to_hash32(out_state)
+        }
+        let block_idx: u64 = 0u64
+        while pos < input.len() {
+            let rem = input.len() - pos
+            let take = if rem > 64u64 { 64u64 } else { rem }
+            let is_first = block_idx == 0u64
+            let is_last = pos + take == input.len()
+            let flags: u32 = 0u32
+            if is_first { flags = flags | chunk_start_flag }
+            if is_last { flags = flags | chunk_end_flag | root_flag }
+            let words = words_from_block(input, pos, take)
+            let state = blake3_compress(cv, words, 0u64, take.to_u32(), flags)
+            if is_last {
+                return words_to_hash32(state)
+            }
+            cv = first_8_words(state)
+            pos = pos + take
+            block_idx = block_idx + 1u64
+        }
+    }
+
+    // Multi-chunk Merkle tree path.
+    let stack: Vec<[u32; 8]> = Vec.new()
+    let chunk_counter: u64 = 0u64
+    let offset: u64 = 0u64
+
+    while offset < input.len() {
+        let rem_total = input.len() - offset
+        let chunk_len = if rem_total > 1024u64 { 1024u64 } else { rem_total }
+        let cv = iv
+        let cpos: u64 = 0u64
+        let bidx: u64 = 0u64
+        while cpos < chunk_len {
+            let crem = chunk_len - cpos
+            let take = if crem > 64u64 { 64u64 } else { crem }
+            let flags: u32 = 0u32
+            if bidx == 0u64 { flags = flags | chunk_start_flag }
+            if cpos + take == chunk_len { flags = flags | chunk_end_flag }
+            let words = words_from_block(input, offset + cpos, take)
+            cv = first_8_words(blake3_compress(cv, words, chunk_counter, take.to_u32(), flags))
+            cpos = cpos + take
+            bidx = bidx + 1u64
+        }
+
+        chunk_counter = chunk_counter + 1u64
+        offset = offset + chunk_len
+
+        // Merge completed subtrees unless this is the very last chunk (handled at root).
+        if offset < input.len() {
+            let total_chunks = chunk_counter
+            let new_cv = cv
+            while (total_chunks & 1u64) == 0u64 {
+                let left = stack.pop() ?? iv
+                let pwords = parent_block_words(left, new_cv)
+                new_cv = first_8_words(blake3_compress(iv, pwords, 0u64, 64u32, parent_flag))
+                total_chunks = total_chunks >> 1u64
+            }
+            stack.push(new_cv)
+        } else {
+            // Final chunk: fold remaining stack entries into root.
+            let right_cv = cv
+            while stack.len() > 1u64 {
+                let left = stack.pop() ?? iv
+                let pwords = parent_block_words(left, right_cv)
+                right_cv = first_8_words(blake3_compress(iv, pwords, 0u64, 64u32, parent_flag))
+            }
+            let left_root = stack.pop() ?? iv
+            let root_words = parent_block_words(left_root, right_cv)
+            let root_state = blake3_compress(iv, root_words, 0u64, 64u32, parent_flag | root_flag)
+            return words_to_hash32(root_state)
+        }
+    }
+
+    [0u8; 32]
+}
+
+// ============================================================================
+// Portable RoaringBitmap (100% byte-compatible with RoaringFormatSpec / Rust roaring)
+// ============================================================================
+
+const ROARING_SERIAL_COOKIE_NO_RUN: u32 = 12346u32
+const ROARING_SERIAL_COOKIE: u32 = 12347u32
+const ROARING_ARRAY_MAX_SIZE: u64 = 4096u64
+
+@derive(Eq)
+pub struct RoaringContainer {
+    pub key: u16,
+    pub values: Vec<u16>,
+}
+
+/// Portable 32-bit RoaringBitmap with RoaringFormatSpec serialization.
+@derive(Eq)
+pub struct RoaringBitmap {
+    pub containers: Vec<RoaringContainer>,
+}
+
+pub fn RoaringBitmap.new() -> RoaringBitmap {
+    RoaringBitmap { containers: Vec.new() }
+}
+
+pub fn RoaringBitmap.is_empty(b: RoaringBitmap) -> bool {
+    b.containers.len() == 0u64
+}
+
+pub fn RoaringBitmap.len(b: RoaringBitmap) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.containers.len() {
+        total = total + b.containers[i].values.len()
+        i = i + 1u64
+    }
+    total
+}
+
+fn find_u16_sorted(vs: Vec<u16>, target: u16) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = vs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = vs[mid]
+        if v == target {
+            return (true, mid)
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+fn find_container(cs: Vec<RoaringContainer>, key: u16) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = cs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = cs[mid].key
+        if k == key {
+            return (true, mid)
+        }
+        if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+fn insert_u16_at(mut vs: Vec<u16>, idx: u64, val: u16) {
+    vs.push(val)
+    let i = vs.len() - 1u64
+    while i > idx {
+        vs[i] = vs[i - 1u64]
+        i = i - 1u64
+    }
+    vs[idx] = val
+}
+
+pub fn RoaringBitmap.insert(mut b: RoaringBitmap, value: u32) -> bool {
+    let hi: u16 = ((value >> 16u32) & 0xFFFFu32).to_u16()
+    let lo: u16 = (value & 0xFFFFu32).to_u16()
+    let found = find_container(b.containers, hi)
+    if found.0 {
+        let cidx = found.1
+        let vfound = find_u16_sorted(b.containers[cidx].values, lo)
+        if vfound.0 {
+            return false
+        }
+        insert_u16_at(mut b.containers[cidx].values, vfound.1, lo)
+        true
+    } else {
+        let vals: Vec<u16> = Vec.new()
+        vals.push(lo)
+        let new_c = RoaringContainer { key: hi, values: move vals }
+        let idx = found.1
+        b.containers.push(move new_c)
+        let i = b.containers.len() - 1u64
+        while i > idx {
+            let prev = b.containers[i - 1u64].clone()
+            let cur = b.containers[i].clone()
+            b.containers[i] = move prev
+            b.containers[i - 1u64] = move cur
+            i = i - 1u64
+        }
+        true
+    }
+}
+
+pub fn RoaringBitmap.contains(b: RoaringBitmap, value: u32) -> bool {
+    let hi: u16 = ((value >> 16u32) & 0xFFFFu32).to_u16()
+    let lo: u16 = (value & 0xFFFFu32).to_u16()
+    let found = find_container(b.containers, hi)
+    if !found.0 {
+        return false
+    }
+    let vfound = find_u16_sorted(b.containers[found.1].values, lo)
+    vfound.0
+}
+
+pub fn RoaringBitmap.and_with(a: RoaringBitmap, b: RoaringBitmap) -> RoaringBitmap {
+    let out = RoaringBitmap.new()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < a.containers.len() && ib < b.containers.len() {
+        let ka = a.containers[ia].key
+        let kb = b.containers[ib].key
+        if ka == kb {
+            let va = a.containers[ia].values.clone()
+            let vb = b.containers[ib].values.clone()
+            let merged: Vec<u16> = Vec.new()
+            let ja: u64 = 0u64
+            let jb: u64 = 0u64
+            while ja < va.len() && jb < vb.len() {
+                if va[ja] == vb[jb] {
+                    merged.push(va[ja])
+                    ja = ja + 1u64
+                    jb = jb + 1u64
+                } else if va[ja] < vb[jb] {
+                    ja = ja + 1u64
+                } else {
+                    jb = jb + 1u64
+                }
+            }
+            if merged.len() > 0u64 {
+                out.containers.push(RoaringContainer { key: ka, values: move merged })
+            }
+            ia = ia + 1u64
+            ib = ib + 1u64
+        } else if ka < kb {
+            ia = ia + 1u64
+        } else {
+            ib = ib + 1u64
+        }
+    }
+    out
+}
+
+pub fn RoaringBitmap.to_vec(b: RoaringBitmap) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.containers.len() {
+        let hi = b.containers[i].key.to_u32() << 16u32
+        let j: u64 = 0u64
+        while j < b.containers[i].values.len() {
+            out.push(hi | b.containers[i].values[j].to_u32())
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Serializes in standard portable RoaringFormatSpec (byte-compatible with Rust `roaring`).
+pub fn RoaringBitmap.serialize_into(b: RoaringBitmap, mut out: std.bytes.Bytes) {
+    let num_c = b.containers.len().to_u32()
+    out.push_u32_le(ROARING_SERIAL_COOKIE_NO_RUN)
+    out.push_u32_le(num_c)
+
+    // Descriptive header: (key: u16, cardinality - 1: u16) per container
+    let i: u64 = 0u64
+    while i < b.containers.len() {
+        let card = b.containers[i].values.len()
+        out.push_u16_le(b.containers[i].key)
+        out.push_u16_le((card - 1u64).to_u16())
+        i = i + 1u64
+    }
+
+    // Offset header: byte offset of each container's data from start of this bitmap
+    let data_offset: u32 = (8u64 + b.containers.len() * 8u64).to_u32()
+    i = 0u64
+    while i < b.containers.len() {
+        out.push_u32_le(data_offset)
+        let card = b.containers[i].values.len()
+        if card <= ROARING_ARRAY_MAX_SIZE {
+            data_offset = data_offset + (card * 2u64).to_u32()
+        } else {
+            data_offset = data_offset + 8192u32
+        }
+        i = i + 1u64
+    }
+
+    // Container payloads
+    i = 0u64
+    while i < b.containers.len() {
+        let card = b.containers[i].values.len()
+        if card <= ROARING_ARRAY_MAX_SIZE {
+            let j: u64 = 0u64
+            while j < card {
+                out.push_u16_le(b.containers[i].values[j])
+                j = j + 1u64
+            }
+        } else {
+            let words: [u64; 1024] = [0u64; 1024]
+            let j: u64 = 0u64
+            while j < card {
+                let v = b.containers[i].values[j].to_u64()
+                words[v / 64u64] = words[v / 64u64] | (1u64 << (v % 64u64))
+                j = j + 1u64
+            }
+            let w: u64 = 0u64
+            while w < 1024u64 {
+                out.push_u64_le(words[w])
+                w = w + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Deserializes portable RoaringFormatSpec bytes (supports NO_RUN array & bitset containers).
+pub fn RoaringBitmap.deserialize(bytes: [u8]) -> Option<RoaringBitmap> {
+    if bytes.len() < 4u64 {
+        return .None
+    }
+    let cookie_word = read_u32_le(bytes, 0u64) ?? 0u32
+    let cookie_lo = cookie_word & 0xFFFFu32
+    if cookie_lo == ROARING_SERIAL_COOKIE_NO_RUN {
+        if bytes.len() < 8u64 {
+            return .None
+        }
+        let num_c = (read_u32_le(bytes, 4u64) ?? 0u32).to_u64()
+        let desc_off: u64 = 8u64
+        let off_hdr: u64 = desc_off + num_c * 4u64
+        let data_start: u64 = off_hdr + num_c * 4u64
+        if data_start > bytes.len() {
+            return .None
+        }
+        let out = RoaringBitmap.new()
+        let i: u64 = 0u64
+        while i < num_c {
+            let key = read_u16_le(bytes, desc_off + i * 4u64)?
+            let card_m1 = read_u16_le(bytes, desc_off + i * 4u64 + 2u64)?
+            let card = card_m1.to_u64() + 1u64
+            let coff = (read_u32_le(bytes, off_hdr + i * 4u64)?).to_u64()
+            let vals: Vec<u16> = Vec.new()
+            if card <= ROARING_ARRAY_MAX_SIZE {
+                if coff + card * 2u64 > bytes.len() {
+                    return .None
+                }
+                let j: u64 = 0u64
+                while j < card {
+                    let v = read_u16_le(bytes, coff + j * 2u64)?
+                    vals.push(v)
+                    j = j + 1u64
+                }
+            } else {
+                if coff + 8192u64 > bytes.len() {
+                    return .None
+                }
+                let w: u64 = 0u64
+                while w < 1024u64 {
+                    let word = read_u64_le(bytes, coff + w * 8u64)?
+                    if word != 0u64 {
+                        let bit: u64 = 0u64
+                        while bit < 64u64 {
+                            if ((word >> bit) & 1u64) != 0u64 {
+                                vals.push((w * 64u64 + bit).to_u16())
+                            }
+                            bit = bit + 1u64
+                        }
+                    }
+                    w = w + 1u64
+                }
+            }
+            out.containers.push(RoaringContainer { key, values: move vals })
+            i = i + 1u64
+        }
+        .Some(move out)
+    } else if cookie_lo == ROARING_SERIAL_COOKIE {
+        let num_c = ((cookie_word >> 16u32) + 1u32).to_u64()
+        let run_bitset_bytes = (num_c + 7u64) / 8u64
+        let desc_off = 4u64 + run_bitset_bytes
+        let after_desc = desc_off + num_c * 4u64
+        if after_desc > bytes.len() {
+            return .None
+        }
+        let has_offsets = num_c >= 4u64
+        let cursor = if has_offsets { after_desc + num_c * 4u64 } else { after_desc }
+        if cursor > bytes.len() {
+            return .None
+        }
+        let out = RoaringBitmap.new()
+        let i: u64 = 0u64
+        while i < num_c {
+            let key = read_u16_le(bytes, desc_off + i * 4u64)?
+            let card_m1 = read_u16_le(bytes, desc_off + i * 4u64 + 2u64)?
+            let card = card_m1.to_u64() + 1u64
+            let is_run = ((bytes[4u64 + i / 8u64] >> (i % 8u64).to_u8()) & 1u8) != 0u8
+            let coff = if has_offsets {
+                (read_u32_le(bytes, after_desc + i * 4u64)?).to_u64()
+            } else {
+                cursor
+            }
+            let vals: Vec<u16> = Vec.new()
+            if is_run {
+                let nruns = (read_u16_le(bytes, coff)?).to_u64()
+                let rpos = coff + 2u64
+                if rpos + nruns * 4u64 > bytes.len() {
+                    return .None
+                }
+                let r: u64 = 0u64
+                while r < nruns {
+                    let start = (read_u16_le(bytes, rpos + r * 4u64)?).to_u64()
+                    let rlen = (read_u16_le(bytes, rpos + r * 4u64 + 2u64)?).to_u64()
+                    let k: u64 = 0u64
+                    while k <= rlen {
+                        vals.push((start + k).to_u16())
+                        k = k + 1u64
+                    }
+                    r = r + 1u64
+                }
+                cursor = rpos + nruns * 4u64
+            } else if card <= ROARING_ARRAY_MAX_SIZE {
+                if coff + card * 2u64 > bytes.len() {
+                    return .None
+                }
+                let j: u64 = 0u64
+                while j < card {
+                    vals.push(read_u16_le(bytes, coff + j * 2u64)?)
+                    j = j + 1u64
+                }
+                cursor = coff + card * 2u64
+            } else {
+                if coff + 8192u64 > bytes.len() {
+                    return .None
+                }
+                let w: u64 = 0u64
+                while w < 1024u64 {
+                    let word = read_u64_le(bytes, coff + w * 8u64)?
+                    if word != 0u64 {
+                        let bit: u64 = 0u64
+                        while bit < 64u64 {
+                            if ((word >> bit) & 1u64) != 0u64 {
+                                vals.push((w * 64u64 + bit).to_u16())
+                            }
+                            bit = bit + 1u64
+                        }
+                    }
+                    w = w + 1u64
+                }
+                cursor = coff + 8192u64
+            }
+            out.containers.push(RoaringContainer { key, values: move vals })
+            i = i + 1u64
+        }
+        .Some(move out)
+    } else {
+        .None
+    }
+}

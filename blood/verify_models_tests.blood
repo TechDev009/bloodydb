@@ -1,0 +1,433 @@
+namespace agenticdb.verify_models;
+
+// ============================================================================
+// Model 1: Union-Based Segment GC Safety
+// Invariant: No live (non-expired) branch or `main` ever loses a referenced segment.
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+struct GcState {
+    // Bitmask of segments currently existing on disk (bits 0..3)
+    disk_segs: u8,
+    // Bitmask of segments referenced by main
+    main_refs: u8,
+    // Bitmask of segments referenced by child branch 1
+    b1_refs: u8,
+    b1_alive: bool,
+    // Bitmask of segments referenced by child branch 2
+    b2_refs: u8,
+    b2_alive: bool,
+}
+
+@derive(Copy, Eq)
+enum GcAction {
+    FlushSeg(u8),
+    ForkB1,
+    ForkB2,
+    DropMainSeg(u8),
+    ExpireB1,
+    ExpireB2,
+    RunUnionGc,
+}
+
+struct UnionGcModel {}
+
+impl verify.Model<GcState, GcAction> for UnionGcModel {
+    fn init(_m: UnionGcModel, mut out: Vec<GcState>) {
+        out.push(GcState {
+            disk_segs: 1u8,
+            main_refs: 1u8,
+            b1_refs: 0u8,
+            b1_alive: false,
+            b2_refs: 0u8,
+            b2_alive: false,
+        })
+    }
+
+    fn actions(_m: UnionGcModel, s: GcState, mut out: Vec<GcAction>) {
+        if (s.disk_segs & 2u8) == 0u8 { out.push(.FlushSeg(1u8)) }
+        if (s.disk_segs & 4u8) == 0u8 { out.push(.FlushSeg(2u8)) }
+        if !s.b1_alive { out.push(.ForkB1) }
+        if !s.b2_alive { out.push(.ForkB2) }
+        if (s.main_refs & 1u8) != 0u8 { out.push(.DropMainSeg(0u8)) }
+        if (s.main_refs & 2u8) != 0u8 { out.push(.DropMainSeg(1u8)) }
+        if s.b1_alive { out.push(.ExpireB1) }
+        if s.b2_alive { out.push(.ExpireB2) }
+        out.push(.RunUnionGc)
+    }
+
+    fn step(_m: UnionGcModel, s: GcState, a: GcAction) -> Option<GcState> {
+        let next = s
+        match a {
+            .FlushSeg(idx) => {
+                let bit = 1u8 << idx
+                next.disk_segs = next.disk_segs | bit
+                next.main_refs = next.main_refs | bit
+            },
+            .ForkB1 => {
+                next.b1_alive = true
+                next.b1_refs = next.main_refs
+            },
+            .ForkB2 => {
+                next.b2_alive = true
+                next.b2_refs = next.main_refs
+            },
+            .DropMainSeg(idx) => {
+                let bit = 1u8 << idx
+                next.main_refs = next.main_refs & (255u8 ^ bit)
+            },
+            .ExpireB1 => {
+                next.b1_alive = false
+                next.b1_refs = 0u8
+            },
+            .ExpireB2 => {
+                next.b2_alive = false
+                next.b2_refs = 0u8
+            },
+            .RunUnionGc => {
+                // Union of all live references: main | (b1 if alive) | (b2 if alive)
+                let live_union = next.main_refs
+                    | (if next.b1_alive { next.b1_refs } else { 0u8 })
+                    | (if next.b2_alive { next.b2_refs } else { 0u8 })
+                // Only unlink segments NOT in live_union
+                next.disk_segs = next.disk_segs & live_union
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: UnionGcModel, s: GcState, mut broken: Vec<verify.FailureId>) {
+        // Every segment referenced by main MUST exist on disk
+        if (s.main_refs & s.disk_segs) != s.main_refs {
+            broken.push(verify.FailureId.invariant("gc", verify.FailureKind.Custom("main_lost_segment")))
+        }
+        // Every segment referenced by live child branches MUST exist on disk
+        if s.b1_alive && (s.b1_refs & s.disk_segs) != s.b1_refs {
+            broken.push(verify.FailureId.invariant("gc", verify.FailureKind.Custom("b1_lost_segment")))
+        }
+        if s.b2_alive && (s.b2_refs & s.disk_segs) != s.b2_refs {
+            broken.push(verify.FailureId.invariant("gc", verify.FailureKind.Custom("b2_lost_segment")))
+        }
+    }
+}
+
+test "verify: union-based segment GC never drops a referenced segment" {
+    let sp = verify.spec<UnionGcModel, GcState, GcAction>(UnionGcModel {})
+    let report = sp.try_explore(verify.ExploreOptions { name: "union_gc" })
+    report.verdict.assert_proved()
+}
+
+// ============================================================================
+// Model 2: Tombstone Purge Safety
+// Invariant: No tombstone visible to an active child branch (or within
+//            tombstone_retention_ns) is ever purged.
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+struct TombState {
+    now_tick: u8,
+    tomb_exists: bool,
+    tomb_lsn: u8,
+    tomb_created_tick: u8,
+    retention_ticks: u8,
+    child_active: bool,
+    child_fork_lsn: u8,
+}
+
+@derive(Copy, Eq)
+enum TombAction {
+    WriteTombstone,
+    ForkChild,
+    ExpireChild,
+    Tick,
+    SafePurgeTombstone,
+}
+
+struct TombstonePurgeModel {}
+
+impl verify.Model<TombState, TombAction> for TombstonePurgeModel {
+    fn init(_m: TombstonePurgeModel, mut out: Vec<TombState>) {
+        out.push(TombState {
+            now_tick: 0u8,
+            tomb_exists: false,
+            tomb_lsn: 0u8,
+            tomb_created_tick: 0u8,
+            retention_ticks: 2u8,
+            child_active: false,
+            child_fork_lsn: 0u8,
+        })
+    }
+
+    fn actions(_m: TombstonePurgeModel, s: TombState, mut out: Vec<TombAction>) {
+        if !s.tomb_exists { out.push(.WriteTombstone) }
+        if !s.child_active && s.tomb_exists { out.push(.ForkChild) }
+        if s.child_active { out.push(.ExpireChild) }
+        if s.now_tick < 4u8 { out.push(.Tick) }
+        if s.tomb_exists { out.push(.SafePurgeTombstone) }
+    }
+
+    fn step(_m: TombstonePurgeModel, s: TombState, a: TombAction) -> Option<TombState> {
+        let next = s
+        match a {
+            .WriteTombstone => {
+                next.tomb_exists = true
+                next.tomb_lsn = 2u8
+                next.tomb_created_tick = next.now_tick
+            },
+            .ForkChild => {
+                next.child_active = true
+                next.child_fork_lsn = next.tomb_lsn
+            },
+            .ExpireChild => {
+                next.child_active = false
+            },
+            .Tick => {
+                next.now_tick = next.now_tick + 1u8
+            },
+            .SafePurgeTombstone => {
+                let visible_to_child = next.child_active && next.tomb_lsn <= next.child_fork_lsn
+                let within_retention = next.now_tick < next.tomb_created_tick + next.retention_ticks
+                if !visible_to_child && !within_retention {
+                    next.tomb_exists = false
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: TombstonePurgeModel, s: TombState, mut broken: Vec<verify.FailureId>) {
+        // If an active child forked at or after tomb_lsn, the tombstone MUST still exist
+        if s.child_active && s.tomb_lsn > 0u8 && s.tomb_lsn <= s.child_fork_lsn && !s.tomb_exists {
+            broken.push(verify.FailureId.invariant(
+                "tombstone_purge",
+                verify.FailureKind.Custom("purged_tombstone_visible_to_active_child"),
+            ))
+        }
+        // If within retention window after creation, tombstone MUST NOT be purged
+        if s.tomb_lsn > 0u8 && s.now_tick < s.tomb_created_tick + s.retention_ticks && !s.tomb_exists {
+            broken.push(verify.FailureId.invariant(
+                "tombstone_purge",
+                verify.FailureKind.Custom("purged_tombstone_within_retention"),
+            ))
+        }
+    }
+}
+
+test "verify: tombstone purge never removes tombstones visible to active child or within retention" {
+    let sp = verify.spec<TombstonePurgeModel, TombState, TombAction>(TombstonePurgeModel {})
+    let report = sp.try_explore(verify.ExploreOptions { name: "tombstone_purge" })
+    report.verdict.assert_proved()
+}
+
+// ============================================================================
+// Model 3: Destructive-Guard Enforcement on Protected Branches
+// Invariant: On any branch with PROTECTED_PROD != 0 && ALLOW_DESTRUCTIVE == 0,
+//            destructive ops are ALWAYS rejected and never mutate live records.
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+struct GuardState {
+    flags: u32,
+    live_records: u8,
+    illegal_mutation: bool,
+}
+
+@derive(Copy, Eq)
+enum GuardAction {
+    PutRecord,
+    TryDropNamespace,
+    TryTruncate,
+    TryForceCompactPurge,
+    TryShortenTtl,
+}
+
+struct DestructiveGuardModel {}
+
+impl verify.Model<GuardState, GuardAction> for DestructiveGuardModel {
+    fn init(_m: DestructiveGuardModel, mut out: Vec<GuardState>) {
+        // Start with both protected prod branch and unprotected dev branch
+        out.push(GuardState {
+            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+            live_records: 2u8,
+            illegal_mutation: false,
+        })
+        out.push(GuardState {
+            flags: agenticdb.record.FLAG_PROTECTED_PROD | agenticdb.record.FLAG_READ_ONLY,
+            live_records: 2u8,
+            illegal_mutation: false,
+        })
+        out.push(GuardState {
+            flags: agenticdb.record.FLAG_ALLOW_DESTRUCTIVE,
+            live_records: 2u8,
+            illegal_mutation: false,
+        })
+    }
+
+    fn actions(_m: DestructiveGuardModel, s: GuardState, mut out: Vec<GuardAction>) {
+        if s.live_records < 3u8 { out.push(.PutRecord) }
+        out.push(.TryDropNamespace)
+        out.push(.TryTruncate)
+        out.push(.TryForceCompactPurge)
+        out.push(.TryShortenTtl)
+    }
+
+    fn step(_m: DestructiveGuardModel, s: GuardState, a: GuardAction) -> Option<GuardState> {
+        let next = s
+        let pol = agenticdb.record.BranchPolicy {
+            branch_id: 0u64,
+            parent_branch_id: 0u64,
+            fork_lsn: 0u64,
+            created_at_ns: 0u64,
+            expires_at_ns: 0u64,
+            tombstone_retention_ns: 0u64,
+            flags: s.flags,
+        }
+        match a {
+            .PutRecord => {
+                if !pol.is_read_only() {
+                    next.live_records = next.live_records + 1u8
+                }
+            },
+            .TryDropNamespace | .TryTruncate | .TryForceCompactPurge | .TryShortenTtl => {
+                let op = match a {
+                    .TryDropNamespace => agenticdb.shard.DestructiveOp.DropNamespace,
+                    .TryTruncate => agenticdb.shard.DestructiveOp.Truncate,
+                    .TryForceCompactPurge => agenticdb.shard.DestructiveOp.ForceCompactPurge,
+                    _ => agenticdb.shard.DestructiveOp.ShortenTtl,
+                }
+                let allowed = try {
+                    agenticdb.shard.check_destructive_guard(pol, op, false)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if allowed {
+                    if pol.blocks_destructive() || pol.is_read_only() {
+                        next.illegal_mutation = true
+                    } else {
+                        next.live_records = 0u8
+                    }
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: DestructiveGuardModel, s: GuardState, mut broken: Vec<verify.FailureId>) {
+        if s.illegal_mutation {
+            broken.push(verify.FailureId.invariant(
+                "destructive_guard",
+                verify.FailureKind.Custom("destructive_op_bypassed_guard"),
+            ))
+        }
+        let is_protected = (s.flags & agenticdb.record.FLAG_PROTECTED_PROD) != 0u32
+            && (s.flags & agenticdb.record.FLAG_ALLOW_DESTRUCTIVE) == 0u32
+        if is_protected && s.live_records < 2u8 {
+            broken.push(verify.FailureId.invariant(
+                "destructive_guard",
+                verify.FailureKind.Custom("protected_branch_lost_records"),
+            ))
+        }
+    }
+}
+
+test "verify: destructive guard always blocks destructive ops on protected branches" {
+    let sp = verify.spec<DestructiveGuardModel, GuardState, GuardAction>(DestructiveGuardModel {})
+    let report = sp.try_explore(verify.ExploreOptions { name: "destructive_guard" })
+    report.verdict.assert_proved()
+}
+
+// ============================================================================
+// Model 4: Crash Recovery Durability
+// Invariant: Crash recovery NEVER loses an acknowledged (fsynced) write,
+//            even with arbitrary un-fsynced staging or torn tails.
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+struct CrashState {
+    acked_lsn: u8,
+    staged_lsn: u8,
+    disk_valid_lsn: u8,
+    has_torn_tail: bool,
+    last_recovered_lsn: u8,
+    just_recovered: bool,
+}
+
+@derive(Copy, Eq)
+enum CrashAction {
+    StageWrite,
+    FsyncCommit,
+    WriteTornTail,
+    CrashAndRecover,
+}
+
+struct CrashRecoveryModel {}
+
+impl verify.Model<CrashState, CrashAction> for CrashRecoveryModel {
+    fn init(_m: CrashRecoveryModel, mut out: Vec<CrashState>) {
+        out.push(CrashState {
+            acked_lsn: 0u8,
+            staged_lsn: 0u8,
+            disk_valid_lsn: 0u8,
+            has_torn_tail: false,
+            last_recovered_lsn: 0u8,
+            just_recovered: false,
+        })
+    }
+
+    fn actions(_m: CrashRecoveryModel, s: CrashState, mut out: Vec<CrashAction>) {
+        if s.staged_lsn < 5u8 { out.push(.StageWrite) }
+        if s.staged_lsn > s.acked_lsn { out.push(.FsyncCommit) }
+        if !s.has_torn_tail { out.push(.WriteTornTail) }
+        out.push(.CrashAndRecover)
+    }
+
+    fn step(_m: CrashRecoveryModel, s: CrashState, a: CrashAction) -> Option<CrashState> {
+        let next = s
+        next.just_recovered = false
+        match a {
+            .StageWrite => {
+                next.staged_lsn = next.staged_lsn + 1u8
+            },
+            .FsyncCommit => {
+                // Group commit writes all staged frames + fsync, then acknowledges
+                next.disk_valid_lsn = next.staged_lsn
+                next.acked_lsn = next.staged_lsn
+                next.has_torn_tail = false
+            },
+            .WriteTornTail => {
+                // Partial/unflushed write leaves torn bytes past disk_valid_lsn
+                next.has_torn_tail = true
+            },
+            .CrashAndRecover => {
+                // Recovery truncates torn tail to disk_valid_lsn, drops un-acked staged writes
+                next.has_torn_tail = false
+                next.last_recovered_lsn = next.disk_valid_lsn
+                next.staged_lsn = next.disk_valid_lsn
+                next.just_recovered = true
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: CrashRecoveryModel, s: CrashState, mut broken: Vec<verify.FailureId>) {
+        if s.disk_valid_lsn < s.acked_lsn {
+            broken.push(verify.FailureId.invariant(
+                "crash_recovery",
+                verify.FailureKind.Custom("acked_write_missing_from_disk"),
+            ))
+        }
+        if s.just_recovered && s.last_recovered_lsn < s.acked_lsn {
+            broken.push(verify.FailureId.invariant(
+                "crash_recovery",
+                verify.FailureKind.Custom("recovery_lost_acknowledged_write"),
+            ))
+        }
+    }
+}
+
+test "verify: crash recovery never loses an acknowledged write" {
+    let sp = verify.spec<CrashRecoveryModel, CrashState, CrashAction>(CrashRecoveryModel {})
+    let report = sp.try_explore(verify.ExploreOptions { name: "crash_recovery" })
+    report.verdict.assert_proved()
+}

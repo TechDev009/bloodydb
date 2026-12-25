@@ -1,0 +1,17 @@
+[package]
+name = "db-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core storage engine: abstracted I/O, CRC-checked group-commit WAL, MVCC records, and branching."
+
+[dependencies]
+db-primitives = { path = "../db-primitives" }
+postcard.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

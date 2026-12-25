@@ -1,0 +1,242 @@
+namespace agenticdb.memtable;
+
+pub enum MemEntry {
+    Put(agenticdb.record.Record),
+    Tombstone { record_id: u64, lsn: u64, created_at_ns: u64 },
+}
+
+pub fn MemEntry.lsn(e: MemEntry) -> u64 {
+    match e {
+        .Put(r) => r.lsn,
+        .Tombstone { lsn, .. } => lsn,
+    }
+}
+
+pub fn MemEntry.record_id(e: MemEntry) -> u64 {
+    match e {
+        .Put(r) => r.id,
+        .Tombstone { record_id, .. } => record_id,
+    }
+}
+
+pub struct MemFilter {
+    pub tenant_id: Option<u32> = .None,
+    pub agent_id: Option<u32> = .None,
+    pub session_id: Option<u64> = .None,
+    pub attrs: Vec<agenticdb.record.AttrEntry> = [],
+    pub min_created_at_ns: Option<u64> = .None,
+}
+
+pub fn MemFilter.empty() -> MemFilter {
+    MemFilter {
+        tenant_id: .None,
+        agent_id: .None,
+        session_id: .None,
+        attrs: Vec.new(),
+        min_created_at_ns: .None,
+    }
+}
+
+pub fn is_expired(rec: agenticdb.record.Record, now_ns: u64) -> bool {
+    rec.expires_at_ns != 0u64 && now_ns >= rec.expires_at_ns
+}
+
+/// Result of looking up `record_id` in a single branch memtable at `(snapshot_lsn, now_ns)`.
+/// - `NotFound`: record has no entry <= snapshot_lsn in this memtable (caller may walk parent).
+/// - `Deleted`: shadowed by a tombstone or expired TTL (caller must NOT walk parent).
+/// - `Found(Record)`: visible live record.
+pub enum MemLookup {
+    NotFound,
+    Deleted,
+    Found(agenticdb.record.Record),
+}
+
+/// Shard-local MVCC memtable with live `RoaringBitmap` deltas and native TTL filtering.
+pub struct Memtable {
+    pub entries: Vec<MemEntry>,
+    pub versions: Map<u64, Vec<u32>>,
+    pub put_rows: agenticdb.primitives.RoaringBitmap,
+    pub by_tenant: Map<u32, agenticdb.primitives.RoaringBitmap>,
+    pub by_agent: Map<u32, agenticdb.primitives.RoaringBitmap>,
+    pub by_session: Map<u64, agenticdb.primitives.RoaringBitmap>,
+    pub by_attr: Map<u64, agenticdb.primitives.RoaringBitmap>,
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+}
+
+pub fn Memtable.new() -> Memtable {
+    Memtable {
+        entries: Vec.new(),
+        versions: Map.new(),
+        put_rows: agenticdb.primitives.RoaringBitmap.new(),
+        by_tenant: Map.new(),
+        by_agent: Map.new(),
+        by_session: Map.new(),
+        by_attr: Map.new(),
+        min_lsn: 0u64,
+        max_lsn: 0u64,
+    }
+}
+
+fn insert_bitmap_u32(mut m: Map<u32, agenticdb.primitives.RoaringBitmap>, key: u32, row_idx: u32) {
+    let bm = match m.remove(key) {
+        .Some(existing) => existing,
+        .None => agenticdb.primitives.RoaringBitmap.new(),
+    }
+    let _ = bm.insert(row_idx)
+    m.insert(key, move bm)
+}
+
+fn insert_bitmap_u64(mut m: Map<u64, agenticdb.primitives.RoaringBitmap>, key: u64, row_idx: u32) {
+    let bm = match m.remove(key) {
+        .Some(existing) => existing,
+        .None => agenticdb.primitives.RoaringBitmap.new(),
+    }
+    let _ = bm.insert(row_idx)
+    m.insert(key, move bm)
+}
+
+pub fn Memtable.put(mut t: Memtable, move rec: agenticdb.record.Record) -> u32 {
+    let row_idx = t.entries.len().to_u32()
+    let lsn = rec.lsn
+    let rec_id = rec.id
+
+    if t.min_lsn == 0u64 || lsn < t.min_lsn {
+        t.min_lsn = lsn
+    }
+    if lsn > t.max_lsn {
+        t.max_lsn = lsn
+    }
+
+    let _ = t.put_rows.insert(row_idx)
+    insert_bitmap_u32(mut t.by_tenant, rec.tenant_id, row_idx)
+    insert_bitmap_u32(mut t.by_agent, rec.agent_id, row_idx)
+    insert_bitmap_u64(mut t.by_session, rec.session_id, row_idx)
+
+    let i: u64 = 0u64
+    while i < rec.attrs.len() {
+        let h = agenticdb.record.hash_attr(rec.attrs[i].key_id, rec.attrs[i].val)
+        insert_bitmap_u64(mut t.by_attr, h, row_idx)
+        i = i + 1u64
+    }
+
+    t.entries.push(MemEntry.Put(move rec))
+    let vs = match t.versions.remove(rec_id) {
+        .Some(existing) => existing,
+        .None => Vec.new(),
+    }
+    vs.push(row_idx)
+    t.versions.insert(rec_id, move vs)
+    row_idx
+}
+
+pub fn Memtable.delete(mut t: Memtable, record_id: u64, lsn: u64, created_at_ns: u64) -> u32 {
+    let row_idx = t.entries.len().to_u32()
+    if t.min_lsn == 0u64 || lsn < t.min_lsn {
+        t.min_lsn = lsn
+    }
+    if lsn > t.max_lsn {
+        t.max_lsn = lsn
+    }
+    t.entries.push(MemEntry.Tombstone { record_id, lsn, created_at_ns })
+    let vs = match t.versions.remove(record_id) {
+        .Some(existing) => existing,
+        .None => Vec.new(),
+    }
+    vs.push(row_idx)
+    t.versions.insert(record_id, move vs)
+    row_idx
+}
+
+pub fn Memtable.get(t: Memtable, record_id: u64, snapshot_lsn: u64, now_ns: u64) -> MemLookup {
+    let vs_opt = t.versions.get_view(record_id)
+    let .Some(vs) = vs_opt else { return .NotFound }
+    let i = vs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let row_idx = vs[i].to_u64()
+        let entry_lsn = t.entries[row_idx].lsn()
+        if entry_lsn <= snapshot_lsn {
+            match t.entries[row_idx] {
+                .Put(rec) => {
+                    if is_expired(rec, now_ns) {
+                        return .Deleted
+                    }
+                    return .Found(rec.clone())
+                },
+                .Tombstone { .. } => {
+                    return .Deleted
+                },
+            }
+        }
+    }
+    .NotFound
+}
+
+pub fn Memtable.filter_visible_rows(
+    t: Memtable,
+    filter: MemFilter,
+    snapshot_lsn: u64,
+    now_ns: u64,
+) -> Vec<u32> {
+    let cand = t.put_rows.clone()
+
+    if filter.tenant_id is .Some(tid) {
+        match t.by_tenant.get_view(tid) {
+            .Some(bm) => { cand = cand.and_with(bm.clone()) },
+            .None => return Vec.new(),
+        }
+    }
+    if filter.agent_id is .Some(aid) {
+        match t.by_agent.get_view(aid) {
+            .Some(bm) => { cand = cand.and_with(bm.clone()) },
+            .None => return Vec.new(),
+        }
+    }
+    if filter.session_id is .Some(sid) {
+        match t.by_session.get_view(sid) {
+            .Some(bm) => { cand = cand.and_with(bm.clone()) },
+            .None => return Vec.new(),
+        }
+    }
+    let a: u64 = 0u64
+    while a < filter.attrs.len() {
+        let h = agenticdb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
+        match t.by_attr.get_view(h) {
+            .Some(bm) => { cand = cand.and_with(bm.clone()) },
+            .None => return Vec.new(),
+        }
+        a = a + 1u64
+    }
+
+    let rows = cand.to_vec()
+    let visible: Vec<u32> = Vec.new()
+    let r: u64 = 0u64
+    while r < rows.len() {
+        let row_idx = rows[r]
+        match t.entries[row_idx.to_u64()] {
+            .Put(rec) => {
+                if rec.lsn <= snapshot_lsn && !is_expired(rec, now_ns) {
+                    let ok_ts = match filter.min_created_at_ns {
+                        .Some(min_ts) => rec.created_at_ns >= min_ts,
+                        .None => true,
+                    }
+                    if ok_ts {
+                        // Ensure this row is the latest visible version of rec.id in this memtable
+                        match t.get(rec.id, snapshot_lsn, now_ns) {
+                            .Found(latest) => {
+                                if latest.lsn == rec.lsn {
+                                    visible.push(row_idx)
+                                }
+                            },
+                            .NotFound | .Deleted => {},
+                        }
+                    }
+                }
+            },
+            .Tombstone { .. } => {},
+        }
+        r = r + 1u64
+    }
+    visible
+}

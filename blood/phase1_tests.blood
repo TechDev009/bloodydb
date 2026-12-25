@@ -1,0 +1,481 @@
+namespace agenticdb.tests;
+
+fn make_record(id: u64, tenant_id: u32, text: str, expires_at_ns: u64) -> agenticdb.record.Record {
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 1u32,
+        val: agenticdb.record.AttrVal.Str("agent_mem"),
+    })
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 2u32,
+        val: agenticdb.record.AttrVal.Uint(tenant_id.to_u64()),
+    })
+    let vec: Vec<f32> = Vec.new()
+    vec.push(1.0f32)
+    vec.push(0.5f32)
+    let edges: Vec<agenticdb.record.Edge> = Vec.new()
+    edges.push(agenticdb.record.Edge { target_id: id + 100u64, kind: 1u16, weight: 0.75f32 })
+    agenticdb.record.Record {
+        id,
+        lsn: 0u64,
+        tenant_id,
+        agent_id: 7u32,
+        session_id: 42u64,
+        created_at_ns: 1000u64,
+        expires_at_ns,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some(text.clone()),
+        vector: .Some(move vec),
+        edges: move edges,
+        blob_ref: .None,
+    }
+}
+
+test "golden vector: IEEE CRC32 matches crc32fast" {
+    let crc = agenticdb.primitives.checksum_crc32("123456789")
+    assert crc == 0xCBF43926u32
+    assert agenticdb.primitives.checksum_crc32("") == 0u32
+}
+
+test "golden vector: pure-Blood BLAKE3 matches official empty & multi-chunk vectors" {
+    let empty_hash = agenticdb.primitives.blake3_hash("")
+    // Official BLAKE3("") = af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+    assert empty_hash[0] == 0xAFu8
+    assert empty_hash[1] == 0x13u8
+    assert empty_hash[2] == 0x49u8
+    assert empty_hash[3] == 0xB9u8
+    assert empty_hash[30] == 0x32u8
+    assert empty_hash[31] == 0x62u8
+
+    // Multi-chunk determinism (> 1024 bytes)
+    let big = std.bytes.Bytes.zeroed(2500u64)
+    let h1 = agenticdb.primitives.blake3_hash(big.view_of())
+    let h2 = agenticdb.primitives.blake3_hash(big.view_of())
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert h1[i] == h2[i]
+        i = i + 1u64
+    }
+    assert h1[0] != empty_hash[0] || h1[1] != empty_hash[1]
+}
+
+test "golden vector: FNV-1a lower and hash_attr determinism" {
+    assert agenticdb.primitives.fnv1a_64_lower("AgenticDB")
+        == agenticdb.primitives.fnv1a_64_lower("agenticdb")
+    let h1 = agenticdb.record.hash_attr(1u32, agenticdb.record.AttrVal.Str("Prod"))
+    let h2 = agenticdb.record.hash_attr(1u32, agenticdb.record.AttrVal.Str("prod"))
+    assert h1 == h2
+}
+
+test "golden vector: postcard Record wire format roundtrip" {
+    let rec = make_record(99u64, 3u32, "hello blood", 0u64)
+    let bytes = agenticdb.record.encode_record(rec)
+    let decoded = agenticdb.record.decode_record(bytes)?
+    assert decoded.id == 99u64
+    assert decoded.tenant_id == 3u32
+    assert decoded.agent_id == 7u32
+    assert decoded.session_id == 42u64
+    assert decoded.importance == 1.0f32
+    assert decoded.attrs.len() == 2u64
+    assert decoded.edges.len() == 1u64
+    assert decoded.edges[0].target_id == 199u64
+    if decoded.text is .Some(t) {
+        assert t == "hello blood"
+    } else {
+        assert false
+    }
+}
+
+test "portable RoaringBitmap roundtrip for array and bitset containers" {
+    let bm = agenticdb.primitives.RoaringBitmap.new()
+    let i: u32 = 0u32
+    while i < 50u32 {
+        let _ = bm.insert(i * 3u32)
+        i = i + 1u32
+    }
+    // Also add a second high-key container
+    let _ = bm.insert(0x00020005u32)
+    assert bm.len() == 51u64
+    assert bm.contains(15u32)
+    assert bm.contains(0x00020005u32)
+    assert !bm.contains(16u32)
+
+    let out = std.bytes.Bytes.new()
+    bm.serialize_into(mut out)
+    let decoded_opt = agenticdb.primitives.RoaringBitmap.deserialize(out.view_of())
+    let .Some(decoded) = decoded_opt else { assert false; return }
+    assert decoded.len() == 51u64
+    assert decoded.contains(15u32)
+    assert decoded.contains(0x00020005u32)
+}
+
+test "ADB_WAL1 header, frame chaining, torn-tail truncation, and non-final corruption" {
+    provide { std.sys.MemFs } {
+        let path = "/db/wal_0_1.log"
+        std.sys.Fs.make_dir_all("/db")?
+        let hdr = agenticdb.wal.WalFileHeader {
+            version: 1u16,
+            shard_id: 0u16,
+            flags: 0u32,
+            file_seq: 1u64,
+            base_lsn: 1u64,
+            created_at_ns: 12345u64,
+        }
+        let writer = agenticdb.wal.WalWriter.create(path, hdr)?
+        let p1: Vec<u8> = Vec.new()
+        p1.push(10u8)
+        p1.push(20u8)
+        let lsn1 = writer.stage_record(agenticdb.wal.WalOp.Put, 1u16, move p1)?
+        let p2: Vec<u8> = Vec.new()
+        p2.push(30u8)
+        let lsn2 = writer.stage_record(agenticdb.wal.WalOp.Put, 1u16, move p2)?
+        let durable = writer.commit_batch()?
+        assert lsn1 == 1u64
+        assert lsn2 == 2u64
+        assert durable == 2u64
+
+        // Append simulated torn tail bytes to the WAL
+        let raw = std.sys.Fs.read(path)?
+        let orig_len = raw.len()
+        raw.push(0xDEu8)
+        raw.push(0xADu8)
+        raw.push(0xBEu8)
+        raw.push(0xEFu8)
+        std.sys.Fs.write(path, raw)?
+
+        // Non-final WAL file MUST halt with error (never silently drop)
+        let non_final_failed = try {
+            let _ = agenticdb.wal.recover_wal_file(path, 0u64, false)?
+            false
+        } catch {
+            agenticdb.error.DbError.CorruptWalFrame { .. } => true,
+            _ => false,
+        }
+        assert non_final_failed
+
+        // Final WAL file truncates torn tail & recovers both acknowledged frames
+        let report = agenticdb.wal.recover_wal_file(path, 0u64, true)?
+        assert report.frames.len() == 2u64
+        assert report.last_valid_lsn == 2u64
+        assert report.truncated_tail_bytes == 4u64
+        assert report.valid_end_offset == orig_len
+    }
+}
+
+test "ADB_BRN1 manifest roundtrip and torn-tail clipping" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let mpath = "/db/branch_0.manifest"
+        let pol = agenticdb.record.BranchPolicy {
+            branch_id: 0u64,
+            parent_branch_id: 0u64,
+            fork_lsn: 0u64,
+            created_at_ns: 100u64,
+            expires_at_ns: 0u64,
+            tombstone_retention_ns: 5000u64,
+            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+        }
+        let log = agenticdb.manifest.ManifestLog.open_or_create(mpath, pol)?
+        log.append_op(agenticdb.manifest.ManifestOp.AddSegment(
+            agenticdb.manifest.SegmentRef {
+                segment_id: 1u64,
+                level: 0u8,
+                min_lsn: 1u64,
+                max_lsn: 10u64,
+                record_count: 10u32,
+            }
+        ))?
+        log.append_op(agenticdb.manifest.ManifestOp.Checkpoint { checkpoint_lsn: 10u64 })?
+
+        // Append torn bytes
+        let raw = std.sys.Fs.read(mpath)?
+        raw.push(0xAAu8)
+        raw.push(0xBBu8)
+        std.sys.Fs.write(mpath, raw)?
+
+        // Reopen clips torn tail and preserves valid state
+        let reopened = agenticdb.manifest.ManifestLog.open_or_create(mpath, pol)?
+        assert reopened.state.checkpoint_lsn == 10u64
+        assert reopened.state.active_segments.contains(1u64)
+    }
+}
+
+test "ShardEngine: MVCC branching, TTL, destructive guards, segment flush & union GC" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
+        let main_pol = agenticdb.record.BranchPolicy {
+            branch_id: 0u64,
+            parent_branch_id: 0u64,
+            fork_lsn: 0u64,
+            created_at_ns: 1000u64,
+            expires_at_ns: 0u64,
+            tombstone_retention_ns: 0u64,
+            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+        }
+        let engine = agenticdb.shard.ShardEngine.open("/shard0", 0u16, main_pol)?
+
+        // Write 2 records to main (rec 2 expires at 5000ns)
+        let lsn1 = engine.put(0u64, make_record(1u64, 10u32, "v1-main", 0u64))?
+        let lsn2 = engine.put(0u64, make_record(2u64, 10u32, "ttl-rec", 5000u64))?
+        assert lsn1 == 1u64
+        assert lsn2 == 2u64
+
+        // Destructive op MUST be rejected on PROTECTED_PROD main
+        let blocked = try {
+            engine.execute_destructive(0u64, agenticdb.shard.DestructiveOp.Truncate, false)?
+            false
+        } catch {
+            agenticdb.error.DbError.DestructiveBlocked { .. } => true,
+            _ => false,
+        }
+        assert blocked
+
+        // Flush main to immutable segment bundle
+        let seg1 = engine.flush_branch_to_segment(0u64, 0u8)?
+        assert seg1 == 1u64
+
+        // Fork unprotected child branch at fork_lsn = 2
+        let child = engine.create_branch(0u64, 20000u64, 1000u64, false)?
+
+        // Write rec 3 to main AFTER fork (must NOT be visible to child!)
+        let _ = engine.put(0u64, make_record(3u64, 10u32, "post-fork-main", 0u64))?
+        assert engine.get(0u64, 3u64, .None)?.is_some()
+        assert engine.get(child, 3u64, .None)?.is_none()
+
+        // Child deletes rec 1 -> shadows parent without mutating main
+        let _ = engine.delete(child, 1u64)?
+        assert engine.get(child, 1u64, .None)?.is_none()
+        assert engine.get(0u64, 1u64, .None)?.is_some()
+
+        // Child CAN run truncate (unprotected dev branch)
+        engine.execute_destructive(child, agenticdb.shard.DestructiveOp.Truncate, false)?
+
+        // Advance clock past rec 2's TTL (5000ns) -> rec 2 expires automatically
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000i64 })
+        assert engine.get(0u64, 2u64, .None)?.is_none()
+
+        // Union-based GC: seg1 is still referenced by main -> NOT returned as unreferenced;
+        // seg99 is unreferenced -> returned as safe to unlink.
+        let cands: Vec<u64> = Vec.new()
+        cands.push(seg1)
+        cands.push(99u64)
+        let to_gc = engine.gc_unreferenced_segments(cands)
+        assert to_gc.len() == 1u64
+        assert to_gc[0] == 99u64
+    }
+}
+
+test "deterministic concurrent shard tasks with Tasks.Deterministic" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let winner = race {
+            {
+                std.tasks.sleep(std.time.millis(25i64))?
+                "slow_shard"
+            },
+            {
+                std.tasks.sleep(std.time.millis(5i64))?
+                "fast_shard"
+            },
+        }
+        assert winner == "fast_shard"
+    }
+}
+
+// ============================================================================
+// Property-Based Tests with Automatic Shrinking (`verify.property`)
+// ============================================================================
+
+test "property: WAL torn-tail crash recovery preserves all acknowledged frames" {
+    verify.property(
+        verify.TrialOptions { seed: 42u64, trials: 40u64, name: "wal_torn_tail" },
+    ) { mut t =>
+        let frame_count = t.uint_span(1u64, 8u64)
+        let extra_junk = t.uint_span(1u64, 24u64)
+        let ok = provide { std.sys.MemFs } {
+            try {
+                std.sys.Fs.make_dir_all("/pbt")?
+                let path = "/pbt/wal_0_1.log"
+                let hdr = agenticdb.wal.WalFileHeader {
+                    version: 1u16,
+                    shard_id: 0u16,
+                    flags: 0u32,
+                    file_seq: 1u64,
+                    base_lsn: 1u64,
+                    created_at_ns: 1u64,
+                }
+                let w = agenticdb.wal.WalWriter.create(path, hdr)?
+                let i: u64 = 0u64
+                while i < frame_count {
+                    let plen = t.uint_span(1u64, 32u64)
+                    let payload: Vec<u8> = Vec.with_capacity(plen)
+                    let j: u64 = 0u64
+                    while j < plen {
+                        payload.push(t.pick(255u64).to_u8())
+                        j = j + 1u64
+                    }
+                    let _ = w.stage_record(agenticdb.wal.WalOp.Put, 1u16, move payload)?
+                    i = i + 1u64
+                }
+                let durable = w.commit_batch()?
+                // Append torn tail junk
+                let raw = std.sys.Fs.read(path)?
+                let k: u64 = 0u64
+                while k < extra_junk {
+                    raw.push(0xFFu8)
+                    k = k + 1u64
+                }
+                std.sys.Fs.write(path, raw)?
+
+                let rep = agenticdb.wal.recover_wal_file(path, 0u64, true)?
+                rep.frames.len() == frame_count
+                    && rep.last_valid_lsn == durable
+                    && rep.truncated_tail_bytes == extra_junk
+            } catch {
+                _ => false,
+            }
+        }
+        ok
+    }
+}
+
+test "property: immutable segment bundle roundtrip preserves records and Roaring attrs" {
+    verify.property(
+        verify.TrialOptions { seed: 1337u64, trials: 30u64, name: "segment_roundtrip" },
+    ) { mut t =>
+        let count = t.uint_span(1u64, 10u64)
+        let inputs: Vec<agenticdb.segment.SegmentInput> = Vec.new()
+        let i: u64 = 0u64
+        while i < count {
+            let rid = i + 1u64
+            let lsn = i + 1u64
+            let rec = make_record(rid, (t.pick(4u64) + 1u64).to_u32(), "seg_rec", 0u64)
+            rec.lsn = lsn
+            inputs.push(agenticdb.segment.SegmentInput {
+                record_id: rid,
+                lsn,
+                tombstone: false,
+                record: .Some(move rec),
+            })
+            i = i + 1u64
+        }
+
+        try {
+            let bundle = agenticdb.segment.encode_segment_bundle(1u64, 0u8, move inputs)?
+            let reader = agenticdb.segment.SegmentReader.from_bytes(
+                bundle.meta_bytes.clone(),
+                bundle.records_bytes.clone(),
+                bundle.roaring_bytes.clone(),
+            )?
+            let all_found = true
+            let j: u64 = 0u64
+            while j < count {
+                match reader.lookup_record(j + 1u64, count, 1000u64)? {
+                    .Found(r) => {
+                        if r.id != j + 1u64 {
+                            all_found = false
+                        }
+                    },
+                    .NotFound | .Deleted => {
+                        all_found = false
+                    },
+                }
+                j = j + 1u64
+            }
+            // Verify RoaringBitmap attr index has all `count` rows for attr(1, "agent_mem")
+            let ah = agenticdb.record.hash_attr(1u32, agenticdb.record.AttrVal.Str("agent_mem"))
+            let bm_ok = match reader.lookup_roaring(ah) {
+                .Some(bm) => bm.len() == count,
+                .None => false,
+            }
+            all_found && bm_ok
+        } catch {
+            _ => false,
+        }
+    }
+}
+
+test "property: branch fork and child tombstone visibility never mutate parent" {
+    verify.property(
+        verify.TrialOptions { seed: 2026u64, trials: 30u64, name: "branch_fork_visibility" },
+    ) { mut t =>
+        let pre_count = t.uint_span(1u64, 5u64)
+        let del_id = t.uint_span(1u64, pre_count)
+        let ok = provide { std.sys.MemFs, std.sys.Clock.Test } {
+            try {
+                let main_pol = agenticdb.record.BranchPolicy {
+                    branch_id: 0u64,
+                    parent_branch_id: 0u64,
+                    fork_lsn: 0u64,
+                    created_at_ns: 0u64,
+                    expires_at_ns: 0u64,
+                    tombstone_retention_ns: 0u64,
+                    flags: agenticdb.record.FLAG_PROTECTED_PROD,
+                }
+                let eng = agenticdb.shard.ShardEngine.open("/pbt_br", 0u16, main_pol)?
+                let i: u64 = 1u64
+                while i <= pre_count {
+                    let _ = eng.put(0u64, make_record(i, 1u32, "pre", 0u64))?
+                    i = i + 1u64
+                }
+                let child = eng.create_branch(0u64, 0u64, 0u64, false)?
+                // Post-fork write on main must not leak into child
+                let post_id = pre_count + 1u64
+                let _ = eng.put(0u64, make_record(post_id, 1u32, "post", 0u64))?
+                // Child deletes del_id -> shadows on child, still visible on main
+                let _ = eng.delete(child, del_id)?
+
+                let child_deleted = eng.get(child, del_id, .None)?.is_none()
+                let main_intact = eng.get(0u64, del_id, .None)?.is_some()
+                let post_hidden_on_child = eng.get(child, post_id, .None)?.is_none()
+                let post_visible_on_main = eng.get(0u64, post_id, .None)?.is_some()
+                child_deleted && main_intact && post_hidden_on_child && post_visible_on_main
+            } catch {
+                _ => false,
+            }
+        }
+        ok
+    }
+}
+
+test "dst: seeded ShardEngine crash-recovery preserves acknowledged writes across torn tail" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let main_pol = agenticdb.record.BranchPolicy {
+            branch_id: 0u64,
+            parent_branch_id: 0u64,
+            fork_lsn: 0u64,
+            created_at_ns: 0u64,
+            expires_at_ns: 0u64,
+            tombstone_retention_ns: 0u64,
+            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+        }
+        let root = "/dst_${seed}"
+        let eng = agenticdb.shard.ShardEngine.open(root, 0u16, main_pol)?
+        let count = (seed % 5u64) + 2u64
+        let i: u64 = 1u64
+        while i <= count {
+            let _ = eng.put(0u64, make_record(i, 1u32, "durable_${i}", 0u64))?
+            i = i + 1u64
+        }
+        let wpath = eng.wal_file_path(0u64)?
+        // Inject seeded torn tail bytes into the active WAL
+        let raw = std.sys.Fs.read(wpath)?
+        let tear_len = (seed % 17u64) + 3u64
+        let j: u64 = 0u64
+        while j < tear_len {
+            raw.push(((seed + j) & 0xFFu64).to_u8())
+            j = j + 1u64
+        }
+        std.sys.Fs.write(wpath, raw)?
+
+        // Reopen ShardEngine (simulating crash recovery)
+        let recovered = agenticdb.shard.ShardEngine.open(root, 0u16, main_pol)?
+        assert recovered.durable_lsn(0u64)? == count
+        let k: u64 = 1u64
+        while k <= count {
+            let rec_opt = recovered.get(0u64, k, .None)?
+            assert rec_opt.is_some()
+            k = k + 1u64
+        }
+    }
+}

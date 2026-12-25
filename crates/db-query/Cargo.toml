@@ -1,0 +1,15 @@
+[package]
+name = "db-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hybrid query planner: Roaring pre-filtering, RRF + recency decay fusion, and token-budgeted output."
+
+[dependencies]
+db-core = { path = "../db-core" }
+db-index = { path = "../db-index" }
+db-primitives = { path = "../db-primitives" }
+
+[lints]
+workspace = true

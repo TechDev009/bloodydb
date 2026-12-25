@@ -1,0 +1,13 @@
+[package]
+name = "db-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Filtered HNSW/DiskANN vector indexing, SIMD int8/1-bit quantization, and BM25/CSR segments."
+
+[dependencies]
+db-primitives = { path = "../db-primitives" }
+
+[lints]
+workspace = true

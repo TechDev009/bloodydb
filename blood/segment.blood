@@ -1,0 +1,894 @@
+namespace agenticdb.segment;
+
+pub const SEG_META_HEADER_LEN: u64 = 72u64
+pub const SEG_FILE_ENTRY_LEN: u64 = 48u64
+pub const RECORDS_HEADER_LEN: u64 = 64u64
+pub const ID_INDEX_ENTRY_LEN: u64 = 16u64
+pub const ROW_META_LEN: u64 = 48u64
+pub const ROARING_HEADER_LEN: u64 = 16u64
+pub const ROARING_DIR_ENTRY_LEN: u64 = 16u64
+
+pub const FILE_KIND_RECORDS: u8 = 1u8
+pub const FILE_KIND_ROARING: u8 = 2u8
+pub const FILE_KIND_BM25: u8 = 3u8
+pub const FILE_KIND_VEC: u8 = 4u8
+pub const FILE_KIND_CSR: u8 = 5u8
+
+@derive(Eq)
+pub struct SegmentFileEntry {
+    pub file_kind: u8,
+    pub byte_len: u64,
+    pub blake3: [u8; 32],
+}
+
+@derive(Eq)
+pub struct SegmentMeta {
+    pub segment_id: u64,
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+    pub min_ts_ns: u64,
+    pub max_ts_ns: u64,
+    pub record_count: u32,
+    pub level: u8,
+    pub live_bytes: u64,
+    pub files: Vec<SegmentFileEntry>,
+}
+
+pub struct SegmentInput {
+    pub record_id: u64,
+    pub lsn: u64,
+    pub tombstone: bool,
+    pub record: Option<agenticdb.record.Record>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RowMeta {
+    pub record_id: u64,
+    pub lsn: u64,
+    pub created_at_ns: u64,
+    pub expires_at_ns: u64,
+    pub tenant_id: u32,
+    pub agent_id: u32,
+    pub payload_off: u32,
+    pub payload_len: u32,
+}
+
+pub struct EncodedSegmentBundle {
+    pub meta: SegmentMeta,
+    pub meta_bytes: Vec<u8>,
+    pub records_bytes: Vec<u8>,
+    pub roaring_bytes: Vec<u8>,
+    pub bm25_bytes: Option<Vec<u8>>,
+    pub vec_bytes: Option<Vec<u8>>,
+    pub csr_bytes: Option<Vec<u8>>,
+}
+
+fn has_magic8(bytes: [u8], m0: u8, m1: u8, m2: u8, m3: u8, m4: u8, m5: u8, m6: u8, m7: u8) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    bytes[0] == m0
+        && bytes[1] == m1
+        && bytes[2] == m2
+        && bytes[3] == m3
+        && bytes[4] == m4
+        && bytes[5] == m5
+        && bytes[6] == m6
+        && bytes[7] == m7
+}
+
+fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Encodes `segment.meta` (`ADB_SEG1`) byte-for-byte compatible with Rust `encode_segment_meta`.
+pub fn encode_segment_meta(meta: SegmentMeta) -> Vec<u8> fails { agenticdb.error.DbError } {
+    if meta.files.len() > 255u64 {
+        fail agenticdb.error.DbError.Codec { msg: "segment file_count overflows u8" }
+    }
+    let file_count = meta.files.len().to_u8()
+    let out = std.bytes.Bytes.with_capacity(
+        SEG_META_HEADER_LEN + meta.files.len() * SEG_FILE_ENTRY_LEN + 4u64
+    )
+    out.push_str("ADB_SEG1")
+    out.push_u64_le(meta.segment_id)
+    out.push_u64_le(meta.min_lsn)
+    out.push_u64_le(meta.max_lsn)
+    out.push_u64_le(meta.min_ts_ns)
+    out.push_u64_le(meta.max_ts_ns)
+    out.push_u32_le(meta.record_count)
+    out.push_byte(meta.level)
+    out.push_byte(file_count)
+    out.push_u16_le(0u16) // _pad
+    out.push_u64_le(meta.live_bytes)
+    out.push_u64_le(0u64) // _reserved
+
+    let i: u64 = 0u64
+    while i < meta.files.len() {
+        out.push_byte(meta.files[i].file_kind)
+        let p: u64 = 0u64
+        while p < 7u64 {
+            out.push_byte(0u8)
+            p = p + 1u64
+        }
+        out.push_u64_le(meta.files[i].byte_len)
+        out.push_bytes(meta.files[i].blake3)
+        i = i + 1u64
+    }
+    let crc = agenticdb.primitives.checksum_crc32(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and CRC-verifies `segment.meta` (`ADB_SEG1`).
+pub fn decode_segment_meta(bytes: [u8]) -> SegmentMeta fails { agenticdb.error.DbError } {
+    if bytes.len() < SEG_META_HEADER_LEN + 4u64 {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "segment.meta too short" }
+    }
+    if !has_magic8(bytes, 65u8, 68u8, 66u8, 95u8, 83u8, 69u8, 71u8, 49u8) {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "invalid segment.meta magic" }
+    }
+    let file_count = bytes[53].to_u64()
+    let expected_len = SEG_META_HEADER_LEN + file_count * SEG_FILE_ENTRY_LEN + 4u64
+    if bytes.len() != expected_len {
+        fail agenticdb.error.DbError.InvalidSegment {
+            msg: "segment.meta size mismatch: got ${bytes.len()}, expected $expected_len",
+        }
+    }
+    let stored_crc = agenticdb.primitives.read_u32_le(bytes, bytes.len() - 4u64) ?? 0u32
+    let computed_crc = agenticdb.primitives.checksum_crc32(bytes[0u64..bytes.len() - 4u64])
+    if stored_crc != computed_crc {
+        fail agenticdb.error.DbError.InvalidSegment {
+            msg: "segment.meta crc mismatch: stored $stored_crc != computed $computed_crc",
+        }
+    }
+
+    let files: Vec<SegmentFileEntry> = Vec.with_capacity(file_count)
+    let i: u64 = 0u64
+    while i < file_count {
+        let off = SEG_META_HEADER_LEN + i * SEG_FILE_ENTRY_LEN
+        let file_kind = bytes[off]
+        let byte_len = agenticdb.primitives.read_u64_le(bytes, off + 8u64) ?? 0u64
+        let hash: [u8; 32] = [0u8; 32]
+        let k: u64 = 0u64
+        while k < 32u64 {
+            hash[k] = bytes[off + 16u64 + k]
+            k = k + 1u64
+        }
+        files.push(SegmentFileEntry { file_kind, byte_len, blake3: hash })
+        i = i + 1u64
+    }
+
+    SegmentMeta {
+        segment_id: agenticdb.primitives.read_u64_le(bytes, 8u64) ?? 0u64,
+        min_lsn: agenticdb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
+        max_lsn: agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
+        min_ts_ns: agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
+        max_ts_ns: agenticdb.primitives.read_u64_le(bytes, 40u64) ?? 0u64,
+        record_count: agenticdb.primitives.read_u32_le(bytes, 48u64) ?? 0u32,
+        level: bytes[52],
+        live_bytes: agenticdb.primitives.read_u64_le(bytes, 56u64) ?? 0u64,
+        files: move files,
+    }
+}
+
+/// Builds `records.dat` (`ADB_REC1`), `meta.roar` (`ADB_ROR1`), and `segment.meta` (`ADB_SEG1`).
+pub fn encode_segment_bundle(
+    segment_id: u64,
+    level: u8,
+    move entries: Vec<SegmentInput>,
+) -> EncodedSegmentBundle fails { agenticdb.error.DbError } {
+    encode_segment_bundle_with_hnsw(segment_id, level, move entries, false)?
+}
+
+/// Builds a full Segment Bundle, optionally embedding a frozen CSR HNSW graph tail in `vec.idx`.
+pub fn encode_segment_bundle_with_hnsw(
+    segment_id: u64,
+    level: u8,
+    move entries: Vec<SegmentInput>,
+    build_hnsw: bool,
+) -> EncodedSegmentBundle fails { agenticdb.error.DbError } {
+    // Sort by (record_id ASC, lsn DESC) matching Rust reference
+    entries.sort_by { (a: SegmentInput, b: SegmentInput) -> Ordering =>
+        if a.record_id < b.record_id {
+            Ordering.Less
+        } else if a.record_id > b.record_id {
+            Ordering.Greater
+        } else if a.lsn > b.lsn {
+            Ordering.Less
+        } else if a.lsn < b.lsn {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let record_count = entries.len()
+    let record_count_u32 = record_count.to_u32()
+
+    let min_lsn: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let max_lsn: u64 = 0u64
+    let min_ts_ns: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let max_ts_ns: u64 = 0u64
+
+    let id_index = std.bytes.Bytes.with_capacity(record_count * ID_INDEX_ENTRY_LEN)
+    let row_metas = std.bytes.Bytes.with_capacity(record_count * ROW_META_LEN)
+    let arena = std.bytes.Bytes.new()
+    let roar_map: Map<u64, agenticdb.primitives.RoaringBitmap> = Map.new()
+
+    let idx: u64 = 0u64
+    while idx < record_count {
+        let row_idx = idx.to_u32()
+        let entry_id = entries[idx].record_id
+        let entry_lsn = entries[idx].lsn
+        let is_tomb = entries[idx].tombstone
+
+        if entry_lsn < min_lsn { min_lsn = entry_lsn }
+        if entry_lsn > max_lsn { max_lsn = entry_lsn }
+
+        let flags: u32 = if is_tomb { 1u32 } else { 0u32 }
+        id_index.push_u64_le(entry_id)
+        id_index.push_u32_le(row_idx)
+        id_index.push_u32_le(flags)
+
+        let created_at_ns: u64 = 0u64
+        let expires_at_ns: u64 = 0u64
+        let tenant_id: u32 = 0u32
+        let agent_id: u32 = 0u32
+        let payload_off: u32 = 0u32
+        let payload_len: u32 = 0u32
+
+        if entries[idx].record is .Some(rec) {
+            created_at_ns = rec.created_at_ns
+            expires_at_ns = rec.expires_at_ns
+            tenant_id = rec.tenant_id
+            agent_id = rec.agent_id
+            if created_at_ns < min_ts_ns { min_ts_ns = created_at_ns }
+            if created_at_ns > max_ts_ns { max_ts_ns = created_at_ns }
+
+            let a: u64 = 0u64
+            while a < rec.attrs.len() {
+                let h = agenticdb.record.hash_attr(rec.attrs[a].key_id, rec.attrs[a].val)
+                let bm = match roar_map.remove(h) {
+                    .Some(existing) => existing,
+                    .None => agenticdb.primitives.RoaringBitmap.new(),
+                }
+                let _ = bm.insert(row_idx)
+                roar_map.insert(h, move bm)
+                a = a + 1u64
+            }
+
+            let aligned = agenticdb.primitives.align_up(arena.len(), 8u64)
+            arena.resize(aligned, 0u8)
+            payload_off = aligned.to_u32()
+            let encoded = agenticdb.record.encode_record(rec)
+            payload_len = encoded.len().to_u32()
+            arena.push_bytes(encoded)
+        }
+
+        row_metas.push_u64_le(entry_id)
+        row_metas.push_u64_le(entry_lsn)
+        row_metas.push_u64_le(created_at_ns)
+        row_metas.push_u64_le(expires_at_ns)
+        row_metas.push_u32_le(tenant_id)
+        row_metas.push_u32_le(agent_id)
+        row_metas.push_u32_le(payload_off)
+        row_metas.push_u32_le(payload_len)
+
+        idx = idx + 1u64
+    }
+
+    if record_count == 0u64 {
+        min_lsn = 0u64
+        min_ts_ns = 0u64
+    } else if min_ts_ns == 0xFFFFFFFFFFFFFFFFu64 {
+        min_ts_ns = 0u64
+    }
+
+    let arena_aligned = agenticdb.primitives.align_up(arena.len(), 8u64)
+    arena.resize(arena_aligned, 0u8)
+
+    // Assemble records.dat (`ADB_REC1`)
+    let id_index_off = RECORDS_HEADER_LEN
+    let row_meta_off = id_index_off + id_index.len()
+    let arena_off = row_meta_off + row_metas.len()
+    let arena_len = arena.len()
+
+    let rec_buf = std.bytes.Bytes.with_capacity(
+        RECORDS_HEADER_LEN + id_index.len() + row_metas.len() + arena.len() + 4u64
+    )
+    rec_buf.push_str("ADB_REC1")
+    rec_buf.push_u32_le(record_count_u32)
+    rec_buf.push_u32_le(0u32) // _pad
+    rec_buf.push_u64_le(id_index_off)
+    rec_buf.push_u64_le(row_meta_off)
+    rec_buf.push_u64_le(arena_off)
+    rec_buf.push_u64_le(arena_len)
+    // 16 bytes _reserved
+    rec_buf.push_u64_le(0u64)
+    rec_buf.push_u64_le(0u64)
+    rec_buf.push_bytes(id_index.view_of())
+    rec_buf.push_bytes(row_metas.view_of())
+    rec_buf.push_bytes(arena.view_of())
+    let rec_crc = agenticdb.primitives.checksum_crc32(rec_buf.view_of())
+    rec_buf.push_u32_le(rec_crc)
+    let records_bytes = std.bytes.Bytes.into_vec(move rec_buf)
+
+    // Assemble meta.roar (`ADB_ROR1`) with sorted directory by attr_hash64
+    let sorted_keys: Vec<u64> = Vec.with_capacity(roar_map.len())
+    let raw_keys = roar_map.keys_view()
+    let ki: u64 = 0u64
+    while ki < raw_keys.len() {
+        sorted_keys.push(raw_keys[ki])
+        ki = ki + 1u64
+    }
+    sorted_keys.sort()
+
+    let key_count = sorted_keys.len()
+    let payloads_base = ROARING_HEADER_LEN + key_count * ROARING_DIR_ENTRY_LEN
+    let dir_bytes = std.bytes.Bytes.with_capacity(key_count * ROARING_DIR_ENTRY_LEN)
+    let blob_bytes = std.bytes.Bytes.new()
+
+    let di: u64 = 0u64
+    while di < key_count {
+        let h = sorted_keys[di]
+        let rel_off = payloads_base + blob_bytes.len()
+        let before = blob_bytes.len()
+        if roar_map.get_view(h) is .Some(bm) {
+            bm.serialize_into(mut blob_bytes)
+        }
+        let blob_len = blob_bytes.len() - before
+        dir_bytes.push_u64_le(h)
+        dir_bytes.push_u32_le(rel_off.to_u32())
+        dir_bytes.push_u32_le(blob_len.to_u32())
+        di = di + 1u64
+    }
+
+    let roar_buf = std.bytes.Bytes.with_capacity(payloads_base + blob_bytes.len())
+    roar_buf.push_str("ADB_ROR1")
+    roar_buf.push_u32_le(record_count_u32)
+    roar_buf.push_u32_le(key_count.to_u32())
+    roar_buf.push_bytes(dir_bytes.view_of())
+    roar_buf.push_bytes(blob_bytes.view_of())
+    let roaring_bytes = std.bytes.Bytes.into_vec(move roar_buf)
+
+    // Assemble optional companion indexes (`text.bm25`, `vec.idx`, `graph.csr`) matching Rust reference
+    let has_text = false
+    let vec_dim: u64 = 0u64
+    let has_edges = false
+    let ci: u64 = 0u64
+    while ci < record_count {
+        if entries[ci].record is .Some(rec) {
+            if rec.text is .Some(_) { has_text = true }
+            if vec_dim == 0u64 {
+                if rec.vector is .Some(v) {
+                    if !v.is_empty() { vec_dim = v.len() }
+                }
+            }
+            if !rec.edges.is_empty() { has_edges = true }
+        }
+        ci = ci + 1u64
+    }
+
+    let bm25_bytes: Option<Vec<u8>> = if has_text {
+        let doc_lens: Vec<u16> = Vec.with_capacity(record_count)
+        let postings_map: Map<u64, Vec<agenticdb.companions.Bm25Posting>> = Map.new()
+        let r: u64 = 0u64
+        while r < record_count {
+            let dl: u16 = 0u16
+            if entries[r].record is .Some(rec) {
+                if rec.text is .Some(txt) {
+                    let toks = agenticdb.companions.tokenize_text(txt)
+                    dl = if toks.len() > 65535u64 { 65535u16 } else { toks.len().to_u16() }
+                    let tf_map: Map<u64, u16> = Map.new()
+                    let ti: u64 = 0u64
+                    while ti < toks.len() {
+                        let h = agenticdb.primitives.fnv1a_64_lower(toks[ti])
+                        let prev = tf_map.lookup(h) ?? 0u16
+                        let next_tf = if prev < 65535u16 { prev + 1u16 } else { 65535u16 }
+                        tf_map.insert(h, next_tf)
+                        ti = ti + 1u64
+                    }
+                    let tkeys = tf_map.keys_view()
+                    let ki: u64 = 0u64
+                    while ki < tkeys.len() {
+                        let th = tkeys[ki]
+                        let tf = tf_map.lookup(th) ?? 1u16
+                        let plist = match postings_map.remove(th) {
+                            .Some(existing) => existing,
+                            .None => Vec.new(),
+                        }
+                        plist.push(agenticdb.companions.Bm25Posting { row_idx: r.to_u32(), tf })
+                        postings_map.insert(th, move plist)
+                        ki = ki + 1u64
+                    }
+                }
+            }
+            doc_lens.push(dl)
+            r = r + 1u64
+        }
+        .Some(agenticdb.companions.encode_bm25_file(doc_lens, postings_map)?)
+    } else {
+        .None
+    }
+
+    let vec_bytes: Option<Vec<u8>> = if vec_dim > 0u64 {
+        if build_hnsw {
+            let vidx = agenticdb.hnsw.VectorIndex.new(vec_dim)
+            let r: u64 = 0u64
+            while r < record_count {
+                let vec_in: Vec<f32> = Vec.with_capacity(vec_dim)
+                let copied = false
+                if entries[r].record is .Some(rec) {
+                    if rec.vector is .Some(v) {
+                        if v.len() == vec_dim {
+                            let vi: u64 = 0u64
+                            while vi < vec_dim {
+                                vec_in.push(v[vi])
+                                vi = vi + 1u64
+                            }
+                            copied = true
+                        }
+                    }
+                }
+                if !copied {
+                    let z: u64 = 0u64
+                    while z < vec_dim {
+                        vec_in.push(0.0f32)
+                        z = z + 1u64
+                    }
+                }
+                let _ = vidx.insert(vec_in)?
+                r = r + 1u64
+            }
+            .Some(vidx.export_frozen_vec_idx()?)
+        } else {
+            let vrows: Vec<agenticdb.companions.VecRowInput> = Vec.with_capacity(record_count)
+            let r: u64 = 0u64
+            while r < record_count {
+                let opt_v: Option<Vec<f32>> = match entries[r].record {
+                    .Some(rec) => rec.vector,
+                    .None => .None,
+                }
+                vrows.push(agenticdb.companions.VecRowInput.from_f32_slice(opt_v, vec_dim))
+                r = r + 1u64
+            }
+            .Some(agenticdb.companions.encode_vec_file(vec_dim.to_u16(), vrows)?)
+        }
+    } else {
+        .None
+    }
+
+    let csr_bytes: Option<Vec<u8>> = if has_edges {
+        let id_to_row: Map<u64, u64> = Map.new()
+        let r: u64 = 0u64
+        while r < record_count {
+            if id_to_row.lookup(entries[r].record_id) is .None {
+                id_to_row.insert(entries[r].record_id, r)
+            }
+            r = r + 1u64
+        }
+        let fwd: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.with_capacity(record_count)
+        let rev: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.with_capacity(record_count)
+        let z: u64 = 0u64
+        while z < record_count {
+            fwd.push(Vec.new())
+            rev.push(Vec.new())
+            z = z + 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < record_count {
+            if entries[ei].record is .Some(rec) {
+                let ej: u64 = 0u64
+                while ej < rec.edges.len() {
+                    let edge = rec.edges[ej]
+                    fwd[ei].push(agenticdb.companions.CsrEdge {
+                        target_record_id: edge.target_id,
+                        edge_kind: edge.kind,
+                        flags: 0u16,
+                        weight: edge.weight,
+                    })
+                    if id_to_row.lookup(edge.target_id) is .Some(target_row) {
+                        rev[target_row].push(agenticdb.companions.CsrEdge {
+                            target_record_id: rec.id,
+                            edge_kind: edge.kind,
+                            flags: 1u16,
+                            weight: edge.weight,
+                        })
+                    }
+                    ej = ej + 1u64
+                }
+            }
+            ei = ei + 1u64
+        }
+        .Some(agenticdb.companions.encode_csr_file(fwd, rev)?)
+    } else {
+        .None
+    }
+
+    // Build segment.meta (`ADB_SEG1`) with BLAKE3 hashes
+    let rec_hash = agenticdb.primitives.blake3_hash(records_bytes)
+    let roar_hash = agenticdb.primitives.blake3_hash(roaring_bytes)
+    let files: Vec<SegmentFileEntry> = Vec.new()
+    files.push(SegmentFileEntry {
+        file_kind: FILE_KIND_RECORDS,
+        byte_len: records_bytes.len(),
+        blake3: rec_hash,
+    })
+    files.push(SegmentFileEntry {
+        file_kind: FILE_KIND_ROARING,
+        byte_len: roaring_bytes.len(),
+        blake3: roar_hash,
+    })
+    if bm25_bytes is .Some(b) {
+        files.push(SegmentFileEntry {
+            file_kind: FILE_KIND_BM25,
+            byte_len: b.len(),
+            blake3: agenticdb.primitives.blake3_hash(b),
+        })
+    }
+    if vec_bytes is .Some(b) {
+        files.push(SegmentFileEntry {
+            file_kind: FILE_KIND_VEC,
+            byte_len: b.len(),
+            blake3: agenticdb.primitives.blake3_hash(b),
+        })
+    }
+    if csr_bytes is .Some(b) {
+        files.push(SegmentFileEntry {
+            file_kind: FILE_KIND_CSR,
+            byte_len: b.len(),
+            blake3: agenticdb.primitives.blake3_hash(b),
+        })
+    }
+
+    let meta = SegmentMeta {
+        segment_id,
+        min_lsn,
+        max_lsn,
+        min_ts_ns,
+        max_ts_ns,
+        record_count: record_count_u32,
+        level,
+        live_bytes: arena_len,
+        files: move files,
+    }
+    let meta_bytes = encode_segment_meta(meta)?
+
+    EncodedSegmentBundle {
+        meta: move meta,
+        meta_bytes: move meta_bytes,
+        records_bytes: move records_bytes,
+        roaring_bytes: move roaring_bytes,
+        bm25_bytes: move bm25_bytes,
+        vec_bytes: move vec_bytes,
+        csr_bytes: move csr_bytes,
+    }
+}
+
+fn write_file_and_sync(path: str, data: [u8]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    }
+    try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+}
+
+/// Atomically publishes a segment bundle: writes to `<seg_dir>.tmp/`, fsyncs every file,
+/// writes `segment.meta` last, fsyncs, and atomically renames to `seg_dir`.
+pub fn write_segment_bundle(
+    seg_dir: str,
+    bundle: EncodedSegmentBundle,
+) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let tmp_dir = "${seg_dir}.tmp"
+    try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        e => fail agenticdb.error.from_io(tmp_dir, e),
+    }
+    write_file_and_sync(std.path.join(tmp_dir, "records.dat"), bundle.records_bytes)?
+    write_file_and_sync(std.path.join(tmp_dir, "meta.roar"), bundle.roaring_bytes)?
+    if bundle.bm25_bytes is .Some(b) {
+        write_file_and_sync(std.path.join(tmp_dir, "text.bm25"), b)?
+    }
+    if bundle.vec_bytes is .Some(b) {
+        write_file_and_sync(std.path.join(tmp_dir, "vec.idx"), b)?
+    }
+    if bundle.csr_bytes is .Some(b) {
+        write_file_and_sync(std.path.join(tmp_dir, "graph.csr"), b)?
+    }
+    // segment.meta written last
+    write_file_and_sync(std.path.join(tmp_dir, "segment.meta"), bundle.meta_bytes)?
+
+    try {
+        std.sys.Fs.rename(tmp_dir, seg_dir)?
+    } catch {
+        e => fail agenticdb.error.from_io(seg_dir, e),
+    }
+}
+
+/// Verified immutable segment reader (`ADB_SEG1` + `ADB_REC1` + `ADB_ROR1` + optional companions).
+pub struct SegmentReader {
+    pub meta: SegmentMeta,
+    pub records_bytes: Vec<u8>,
+    pub roaring_bytes: Vec<u8>,
+    pub id_index_off: u64,
+    pub row_meta_off: u64,
+    pub arena_off: u64,
+    pub arena_len: u64,
+    pub bm25: Option<agenticdb.companions.Bm25SegmentReader>,
+    pub vec_index: Option<agenticdb.companions.VecSegmentReader>,
+    pub csr: Option<agenticdb.companions.CsrSegmentReader>,
+}
+
+pub fn SegmentReader.from_bytes(
+    move meta_bytes: Vec<u8>,
+    move records_bytes: Vec<u8>,
+    move roaring_bytes: Vec<u8>,
+) -> SegmentReader fails { agenticdb.error.DbError } {
+    let meta = decode_segment_meta(meta_bytes)?
+
+    // Verify BLAKE3 hashes for companion files
+    let fi: u64 = 0u64
+    while fi < meta.files.len() {
+        let f = meta.files[fi]
+        if f.file_kind == FILE_KIND_RECORDS {
+            if records_bytes.len() != f.byte_len {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat size mismatch" }
+            }
+            let h = agenticdb.primitives.blake3_hash(records_bytes)
+            if !bytes32_eq(h, f.blake3) {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat blake3 mismatch" }
+            }
+        } else if f.file_kind == FILE_KIND_ROARING {
+            if roaring_bytes.len() != f.byte_len {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "meta.roar size mismatch" }
+            }
+            let h = agenticdb.primitives.blake3_hash(roaring_bytes)
+            if !bytes32_eq(h, f.blake3) {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "meta.roar blake3 mismatch" }
+            }
+        }
+        fi = fi + 1u64
+    }
+
+    // Verify records.dat header & trailing CRC32
+    if records_bytes.len() < RECORDS_HEADER_LEN + 4u64 {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat too short" }
+    }
+    if !has_magic8(records_bytes, 65u8, 68u8, 66u8, 95u8, 82u8, 69u8, 67u8, 49u8) {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "invalid records.dat magic" }
+    }
+    let stored_rec_crc = agenticdb.primitives.read_u32_le(records_bytes, records_bytes.len() - 4u64) ?? 0u32
+    let comp_rec_crc = agenticdb.primitives.checksum_crc32(records_bytes[0u64..records_bytes.len() - 4u64])
+    if stored_rec_crc != comp_rec_crc {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat crc mismatch" }
+    }
+
+    // Verify meta.roar header
+    if roaring_bytes.len() < ROARING_HEADER_LEN {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "meta.roar too short" }
+    }
+    if !has_magic8(roaring_bytes, 65u8, 68u8, 66u8, 95u8, 82u8, 79u8, 82u8, 49u8) {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "invalid meta.roar magic" }
+    }
+
+    let id_index_off = agenticdb.primitives.read_u64_le(records_bytes, 16u64) ?? 0u64
+    let row_meta_off = agenticdb.primitives.read_u64_le(records_bytes, 24u64) ?? 0u64
+    let arena_off = agenticdb.primitives.read_u64_le(records_bytes, 32u64) ?? 0u64
+    let arena_len = agenticdb.primitives.read_u64_le(records_bytes, 40u64) ?? 0u64
+
+    SegmentReader {
+        meta: move meta,
+        records_bytes: move records_bytes,
+        roaring_bytes: move roaring_bytes,
+        id_index_off,
+        row_meta_off,
+        arena_off,
+        arena_len,
+        bm25: .None,
+        vec_index: .None,
+        csr: .None,
+    }
+}
+
+pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let mpath = std.path.join(seg_dir, "segment.meta")
+    let rpath = std.path.join(seg_dir, "records.dat")
+    let bpath = std.path.join(seg_dir, "meta.roar")
+    let meta_bytes = try { std.sys.Fs.read(mpath)? } catch { e => fail agenticdb.error.from_io(mpath, e) }
+    let records_bytes = try { std.sys.Fs.read(rpath)? } catch { e => fail agenticdb.error.from_io(rpath, e) }
+    let roaring_bytes = try { std.sys.Fs.read(bpath)? } catch { e => fail agenticdb.error.from_io(bpath, e) }
+    let reader = SegmentReader.from_bytes(move meta_bytes, move records_bytes, move roaring_bytes)?
+
+    // Load and BLAKE3-verify optional companion indexes (`text.bm25`, `vec.idx`, `graph.csr`)
+    let fi: u64 = 0u64
+    while fi < reader.meta.files.len() {
+        let f = reader.meta.files[fi]
+        if f.file_kind == FILE_KIND_BM25 {
+            let p = std.path.join(seg_dir, "text.bm25")
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail agenticdb.error.from_io(p, e) }
+            if bytes.len() != f.byte_len || !bytes32_eq(agenticdb.primitives.blake3_hash(bytes), f.blake3) {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "text.bm25 blake3/size mismatch" }
+            }
+            reader.bm25 = .Some(agenticdb.companions.Bm25SegmentReader.from_bytes(move bytes)?)
+        } else if f.file_kind == FILE_KIND_VEC {
+            let p = std.path.join(seg_dir, "vec.idx")
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail agenticdb.error.from_io(p, e) }
+            if bytes.len() != f.byte_len || !bytes32_eq(agenticdb.primitives.blake3_hash(bytes), f.blake3) {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "vec.idx blake3/size mismatch" }
+            }
+            reader.vec_index = .Some(agenticdb.companions.VecSegmentReader.from_bytes(move bytes)?)
+        } else if f.file_kind == FILE_KIND_CSR {
+            let p = std.path.join(seg_dir, "graph.csr")
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail agenticdb.error.from_io(p, e) }
+            if bytes.len() != f.byte_len || !bytes32_eq(agenticdb.primitives.blake3_hash(bytes), f.blake3) {
+                fail agenticdb.error.DbError.InvalidSegment { msg: "graph.csr blake3/size mismatch" }
+            }
+            reader.csr = .Some(agenticdb.companions.CsrSegmentReader.from_bytes(move bytes)?)
+        }
+        fi = fi + 1u64
+    }
+    reader
+}
+
+pub fn SegmentReader.row_meta(r: SegmentReader, row_idx: u32) -> Option<RowMeta> {
+    if row_idx >= r.meta.record_count {
+        return .None
+    }
+    let off = r.row_meta_off + row_idx.to_u64() * ROW_META_LEN
+    .Some(RowMeta {
+        record_id: agenticdb.primitives.read_u64_le(r.records_bytes, off)?,
+        lsn: agenticdb.primitives.read_u64_le(r.records_bytes, off + 8u64)?,
+        created_at_ns: agenticdb.primitives.read_u64_le(r.records_bytes, off + 16u64)?,
+        expires_at_ns: agenticdb.primitives.read_u64_le(r.records_bytes, off + 24u64)?,
+        tenant_id: agenticdb.primitives.read_u32_le(r.records_bytes, off + 32u64)?,
+        agent_id: agenticdb.primitives.read_u32_le(r.records_bytes, off + 36u64)?,
+        payload_off: agenticdb.primitives.read_u32_le(r.records_bytes, off + 40u64)?,
+        payload_len: agenticdb.primitives.read_u32_le(r.records_bytes, off + 44u64)?,
+    })
+}
+
+pub fn SegmentReader.read_record_row(
+    r: SegmentReader,
+    row_idx: u32,
+) -> Option<agenticdb.record.Record> fails { agenticdb.error.DbError } {
+    let rm_opt = r.row_meta(row_idx)
+    let .Some(rm) = rm_opt else { return .None }
+    if rm.payload_len == 0u32 {
+        return .None
+    }
+    let start = r.arena_off + rm.payload_off.to_u64()
+    let end = start + rm.payload_len.to_u64()
+    if end > r.records_bytes.len() {
+        fail agenticdb.error.DbError.InvalidSegment { msg: "payload slice out of bounds" }
+    }
+    .Some(agenticdb.record.decode_record(r.records_bytes[start..end])?)
+}
+
+/// Binary searches `IdIndex` for `record_id` and returns the highest-LSN entry `<= snapshot_lsn`.
+pub fn SegmentReader.lookup_record(
+    r: SegmentReader,
+    record_id: u64,
+    snapshot_lsn: u64,
+    now_ns: u64,
+) -> agenticdb.memtable.MemLookup fails { agenticdb.error.DbError } {
+    let n = r.meta.record_count.to_u64()
+    if n == 0u64 {
+        return .NotFound
+    }
+    // Lower bound binary search for record_id
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rid = agenticdb.primitives.read_u64_le(
+            r.records_bytes,
+            r.id_index_off + mid * ID_INDEX_ENTRY_LEN,
+        ) ?? 0u64
+        if rid < record_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+
+    // Entries for the same record_id are sorted by lsn DESC
+    let idx = lo
+    while idx < n {
+        let entry_off = r.id_index_off + idx * ID_INDEX_ENTRY_LEN
+        let rid = agenticdb.primitives.read_u64_le(r.records_bytes, entry_off) ?? 0u64
+        if rid != record_id {
+            break
+        }
+        let row_idx = agenticdb.primitives.read_u32_le(r.records_bytes, entry_off + 8u64) ?? 0u32
+        let flags = agenticdb.primitives.read_u32_le(r.records_bytes, entry_off + 12u64) ?? 0u32
+        if r.row_meta(row_idx) is .Some(rm) {
+            if rm.lsn <= snapshot_lsn {
+                if (flags & 1u32) != 0u32 {
+                    return .Deleted
+                }
+                if rm.expires_at_ns != 0u64 && now_ns >= rm.expires_at_ns {
+                    return .Deleted
+                }
+                match r.read_record_row(row_idx)? {
+                    .Some(rec) => return .Found(move rec),
+                    .None => return .Deleted,
+                }
+            }
+        }
+        idx = idx + 1u64
+    }
+    .NotFound
+}
+
+/// Binary searches `IdIndex` for `record_id` and returns its first (highest-LSN) `row_idx`.
+pub fn SegmentReader.lookup_row_idx(r: SegmentReader, record_id: u64) -> Option<u32> {
+    let n = r.meta.record_count.to_u64()
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rid = agenticdb.primitives.read_u64_le(
+            r.records_bytes,
+            r.id_index_off + mid * ID_INDEX_ENTRY_LEN,
+        ) ?? 0u64
+        if rid < record_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n {
+        let entry_off = r.id_index_off + lo * ID_INDEX_ENTRY_LEN
+        let rid = agenticdb.primitives.read_u64_le(r.records_bytes, entry_off) ?? 0u64
+        if rid == record_id {
+            return agenticdb.primitives.read_u32_le(r.records_bytes, entry_off + 8u64)
+        }
+    }
+    .None
+}
+
+/// Binary searches `meta.roar` directory for `attr_hash64` and deserializes its RoaringBitmap.
+pub fn SegmentReader.lookup_roaring(r: SegmentReader, attr_hash64: u64) -> Option<agenticdb.primitives.RoaringBitmap> {
+    let key_count = (agenticdb.primitives.read_u32_le(r.roaring_bytes, 12u64) ?? 0u32).to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = key_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let doff = ROARING_HEADER_LEN + mid * ROARING_DIR_ENTRY_LEN
+        let h = agenticdb.primitives.read_u64_le(r.roaring_bytes, doff) ?? 0u64
+        if h == attr_hash64 {
+            let boff = (agenticdb.primitives.read_u32_le(r.roaring_bytes, doff + 8u64)?).to_u64()
+            let blen = (agenticdb.primitives.read_u32_le(r.roaring_bytes, doff + 12u64)?).to_u64()
+            if boff + blen > r.roaring_bytes.len() {
+                return .None
+            }
+            return agenticdb.primitives.RoaringBitmap.deserialize(r.roaring_bytes[boff..boff + blen])
+        } else if h < attr_hash64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}

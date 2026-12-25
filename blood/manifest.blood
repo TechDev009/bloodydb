@@ -1,0 +1,307 @@
+namespace agenticdb.manifest;
+
+pub const BRANCH_MANIFEST_HEADER_LEN: u64 = 80u64
+
+@derive(Copy, Eq, Show)
+pub struct SegmentRef {
+    pub segment_id: u64,
+    pub level: u8,
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+    pub record_count: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManifestOp {
+    AddSegment(SegmentRef),
+    DropSegment { segment_id: u64 },
+    Checkpoint { checkpoint_lsn: u64 },
+}
+
+pub struct ManifestState {
+    pub policy: agenticdb.record.BranchPolicy,
+    pub active_segments: Map<u64, SegmentRef>,
+    pub checkpoint_lsn: u64,
+}
+
+pub fn ManifestState.new(policy: agenticdb.record.BranchPolicy) -> ManifestState {
+    ManifestState {
+        policy,
+        active_segments: Map.new(),
+        checkpoint_lsn: policy.fork_lsn,
+    }
+}
+
+pub fn ManifestState.apply(mut s: ManifestState, op: ManifestOp) {
+    match op {
+        .AddSegment(seg) => {
+            if seg.max_lsn > s.checkpoint_lsn {
+                s.checkpoint_lsn = seg.max_lsn
+            }
+            s.active_segments.insert(seg.segment_id, seg)
+        },
+        .DropSegment { segment_id } => {
+            let _ = s.active_segments.remove(segment_id)
+        },
+        .Checkpoint { checkpoint_lsn } => {
+            if checkpoint_lsn > s.checkpoint_lsn {
+                s.checkpoint_lsn = checkpoint_lsn
+            }
+        },
+    }
+}
+
+/// Union-based GC: returns the set of all segment IDs referenced by `main` or any active branch.
+pub fn union_referenced_segments(states: Vec<ManifestState>) -> Set<u64> {
+    let referenced: Set<u64> = Set.new()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let keys = states[i].active_segments.keys_view()
+        let j: u64 = 0u64
+        while j < keys.len() {
+            let _ = referenced.insert(keys[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    referenced
+}
+
+fn has_branch_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    bytes[0] == 65u8
+        && bytes[1] == 68u8
+        && bytes[2] == 66u8
+        && bytes[3] == 95u8
+        && bytes[4] == 66u8
+        && bytes[5] == 82u8
+        && bytes[6] == 78u8
+        && bytes[7] == 49u8
+}
+
+/// Encodes the 80-byte `ADB_BRN1` branch manifest header (little-endian + CRC32 over 0..76).
+pub fn encode_branch_header(policy: agenticdb.record.BranchPolicy) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(BRANCH_MANIFEST_HEADER_LEN)
+    buf.push_str("ADB_BRN1")
+    buf.push_u64_le(policy.branch_id)
+    buf.push_u64_le(policy.parent_branch_id)
+    buf.push_u64_le(policy.fork_lsn)
+    buf.push_u64_le(policy.created_at_ns)
+    buf.push_u64_le(policy.expires_at_ns)
+    buf.push_u64_le(policy.tombstone_retention_ns)
+    buf.push_u32_le(policy.flags)
+    // 16 bytes reserved (60..76)
+    let r: u64 = 0u64
+    while r < 16u64 {
+        buf.push_byte(0u8)
+        r = r + 1u64
+    }
+    let crc = agenticdb.primitives.checksum_crc32(buf.view_of())
+    buf.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn decode_branch_header(bytes: [u8]) -> agenticdb.record.BranchPolicy fails { agenticdb.error.DbError } {
+    if bytes.len() < BRANCH_MANIFEST_HEADER_LEN {
+        fail agenticdb.error.DbError.CorruptManifest {
+            msg: "manifest shorter than 80-byte header (${bytes.len()} bytes)",
+        }
+    }
+    if !has_branch_magic(bytes) {
+        fail agenticdb.error.DbError.CorruptManifest { msg: "invalid branch manifest magic" }
+    }
+    let stored_crc = match agenticdb.primitives.read_u32_le(bytes, 76u64) {
+        .Some(v) => v,
+        .None => fail agenticdb.error.DbError.CorruptManifest { msg: "missing header crc" },
+    }
+    let computed_crc = agenticdb.primitives.checksum_crc32(bytes[0u64..76u64])
+    if stored_crc != computed_crc {
+        fail agenticdb.error.DbError.CorruptManifest {
+            msg: "header crc mismatch: stored $stored_crc != computed $computed_crc",
+        }
+    }
+    agenticdb.record.BranchPolicy {
+        branch_id: agenticdb.primitives.read_u64_le(bytes, 8u64) ?? 0u64,
+        parent_branch_id: agenticdb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
+        fork_lsn: agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
+        created_at_ns: agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
+        expires_at_ns: agenticdb.primitives.read_u64_le(bytes, 40u64) ?? 0u64,
+        tombstone_retention_ns: agenticdb.primitives.read_u64_le(bytes, 48u64) ?? 0u64,
+        flags: agenticdb.primitives.read_u32_le(bytes, 56u64) ?? 0u32,
+    }
+}
+
+/// 8-byte aligned CRC32-framed manifest delta op:
+/// `[crc32: u32][payload_len: u32][op_tag: u8][payload...][0..7 pad]`
+pub fn encode_manifest_frame(op: ManifestOp) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(32u64)
+    match op {
+        .AddSegment(seg) => {
+            payload.push_byte(1u8)
+            payload.push_u64_le(seg.segment_id)
+            payload.push_byte(seg.level)
+            payload.push_u64_le(seg.min_lsn)
+            payload.push_u64_le(seg.max_lsn)
+            payload.push_u32_le(seg.record_count)
+        },
+        .DropSegment { segment_id } => {
+            payload.push_byte(2u8)
+            payload.push_u64_le(segment_id)
+        },
+        .Checkpoint { checkpoint_lsn } => {
+            payload.push_byte(3u8)
+            payload.push_u64_le(checkpoint_lsn)
+        },
+    }
+
+    let raw_len = 8u64 + payload.len()
+    let aligned_len = agenticdb.primitives.align_up(raw_len, 8u64)
+    let frame = std.bytes.Bytes.with_capacity(aligned_len)
+    frame.push_u32_le(0u32)
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_bytes(payload.view_of())
+
+    let crc = agenticdb.primitives.checksum_crc32(frame.view_of()[4u64..raw_len])
+    frame.put_u32_le(0u64, crc)
+    frame.resize(aligned_len, 0u8)
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+pub fn decode_manifest_frame(bytes: [u8], offset: u64) -> Option<(ManifestOp, u64)> {
+    if offset > bytes.len() || bytes.len() - offset < 8u64 {
+        return .None
+    }
+    let stored_crc = agenticdb.primitives.read_u32_le(bytes, offset)?
+    let payload_len = (agenticdb.primitives.read_u32_le(bytes, offset + 4u64)?).to_u64()
+    if payload_len == 0u64 {
+        return .None
+    }
+    let raw_end = offset + 8u64 + payload_len
+    let next_off = agenticdb.primitives.align_up(raw_end, 8u64)
+    if next_off > bytes.len() {
+        return .None
+    }
+    let computed = agenticdb.primitives.checksum_crc32(bytes[offset + 4u64..raw_end])
+    if stored_crc != computed {
+        return .None
+    }
+    let p_off = offset + 8u64
+    let tag = bytes[p_off]
+    if tag == 1u8 && payload_len == 30u64 {
+        let seg = SegmentRef {
+            segment_id: agenticdb.primitives.read_u64_le(bytes, p_off + 1u64)?,
+            level: bytes[p_off + 9u64],
+            min_lsn: agenticdb.primitives.read_u64_le(bytes, p_off + 10u64)?,
+            max_lsn: agenticdb.primitives.read_u64_le(bytes, p_off + 18u64)?,
+            record_count: agenticdb.primitives.read_u32_le(bytes, p_off + 26u64)?,
+        }
+        .Some((ManifestOp.AddSegment(seg), next_off))
+    } else if tag == 2u8 && payload_len == 9u64 {
+        let segment_id = agenticdb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        .Some((ManifestOp.DropSegment { segment_id }, next_off))
+    } else if tag == 3u8 && payload_len == 9u64 {
+        let checkpoint_lsn = agenticdb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        .Some((ManifestOp.Checkpoint { checkpoint_lsn }, next_off))
+    } else {
+        .None
+    }
+}
+
+fn manifest_write_at_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    }
+    try {
+        let _ = std.sys.Fs.write_at(fd, offset, data)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+}
+
+fn manifest_truncate_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    }
+    try {
+        std.sys.Fs.truncate(fd, new_len)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+}
+
+/// Durable append-only `ADB_BRN1` manifest log.
+pub struct ManifestLog {
+    pub path: str,
+    pub write_offset: u64,
+    pub state: ManifestState,
+}
+
+pub fn ManifestLog.open_or_create(
+    path: str,
+    default_policy: agenticdb.record.BranchPolicy,
+) -> ManifestLog needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    if !exists {
+        let hdr = encode_branch_header(default_policy)
+        manifest_write_at_sync(path, 0u64, hdr)?
+        return ManifestLog {
+            path: path.clone(),
+            write_offset: BRANCH_MANIFEST_HEADER_LEN,
+            state: ManifestState.new(default_policy),
+        }
+    }
+
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail agenticdb.error.from_io(path, e),
+    }
+    let policy = decode_branch_header(bytes)?
+    let state = ManifestState.new(policy)
+    let offset = BRANCH_MANIFEST_HEADER_LEN
+
+    while offset < bytes.len() {
+        match decode_manifest_frame(bytes, offset) {
+            .Some(pair) => {
+                state.apply(pair.0)
+                offset = pair.1
+            },
+            .None => {
+                manifest_truncate_sync(path, offset)?
+                break
+            },
+        }
+    }
+
+    ManifestLog {
+        path: path.clone(),
+        write_offset: offset,
+        state: move state,
+    }
+}
+
+pub fn ManifestLog.append_op(mut m: ManifestLog, op: ManifestOp) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let frame = encode_manifest_frame(op)
+    let flen = frame.len()
+    manifest_write_at_sync(m.path, m.write_offset, frame)?
+    m.write_offset = m.write_offset + flen
+    m.state.apply(op)
+}

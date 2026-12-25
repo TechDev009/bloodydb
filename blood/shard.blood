@@ -1,0 +1,1331 @@
+namespace agenticdb.shard;
+
+/// Destructive operations guarded at WAL ingress on protected branches.
+@derive(Copy, Eq, Show)
+pub enum DestructiveOp {
+    DropNamespace,
+    Truncate,
+    ForceCompactPurge,
+    ShortenTtl,
+}
+
+pub fn DestructiveOp.name(op: DestructiveOp) -> str {
+    match op {
+        .DropNamespace => "drop_namespace",
+        .Truncate => "truncate_branch",
+        .ForceCompactPurge => "force_compact_purge",
+        .ShortenTtl => "shorten_ttl",
+    }
+}
+
+pub struct BranchRuntime {
+    pub manifest: agenticdb.manifest.ManifestLog,
+    pub wal: agenticdb.wal.WalWriter,
+    pub wal_file_seq: u64,
+    pub memtable: agenticdb.memtable.Memtable,
+    pub segments: Vec<agenticdb.segment.SegmentReader>,
+}
+
+/// Thread-per-core shard-local storage engine using Blood's `std.sys.Fs` and `std.sys.Clock` effects.
+pub struct ShardEngine {
+    pub root: str,
+    pub shard_id: u16,
+    pub branches: Map<u64, BranchRuntime>,
+    pub next_branch_id: u64,
+    pub next_segment_id: u64,
+}
+
+fn manifest_path(root: str, shard_id: u16, branch_id: u64) -> str {
+    std.path.join(root, "shard_${shard_id}_branch_${branch_id}.manifest")
+}
+
+fn wal_path(root: str, shard_id: u16, branch_id: u64, file_seq: u64) -> str {
+    std.path.join(root, "wal_${shard_id}_b${branch_id}_${file_seq}.log")
+}
+
+pub fn segment_dir_path(root: str, gen: u64, min_lsn: u64, max_lsn: u64) -> str {
+    std.path.join(root, "seg_${gen}_${min_lsn}_${max_lsn}")
+}
+
+fn open_branch_runtime(
+    root: str,
+    shard_id: u16,
+    default_policy: agenticdb.record.BranchPolicy,
+) -> BranchRuntime needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(root)?
+    } catch {
+        e => fail agenticdb.error.from_io(root, e),
+    }
+
+    let mpath = manifest_path(root, shard_id, default_policy.branch_id)
+    let manifest = agenticdb.manifest.ManifestLog.open_or_create(mpath, default_policy)?
+    let policy = manifest.state.policy
+    let checkpoint_lsn = manifest.state.checkpoint_lsn
+
+    // Load immutable segments referenced by this branch manifest (newest first)
+    let segments: Vec<agenticdb.segment.SegmentReader> = Vec.new()
+    let seg_keys = manifest.state.active_segments.keys_view()
+    let sorted_seg_ids: Vec<u64> = Vec.with_capacity(seg_keys.len())
+    let si: u64 = 0u64
+    while si < seg_keys.len() {
+        sorted_seg_ids.push(seg_keys[si])
+        si = si + 1u64
+    }
+    sorted_seg_ids.sort()
+    let ri = sorted_seg_ids.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        let sid = sorted_seg_ids[ri]
+        if manifest.state.active_segments.get_view(sid) is .Some(sref) {
+            let sdir = segment_dir_path(root, sref.segment_id, sref.min_lsn, sref.max_lsn)
+            let sdir_exists = try { std.sys.Fs.exists(sdir)? } catch { _ => false }
+            if sdir_exists {
+                segments.push(agenticdb.segment.SegmentReader.open(sdir)?)
+            }
+        }
+    }
+
+    let memtable = agenticdb.memtable.Memtable.new()
+
+    // Discover sequential rotated WAL files (wal_<shard>_b<branch>_1.log, _2.log, ...)
+    let wal_paths: Vec<str> = Vec.new()
+    let probe_seq: u64 = 1u64
+    while true {
+        let p = wal_path(root, shard_id, policy.branch_id, probe_seq)
+        let exists = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            e => fail agenticdb.error.from_io(p, e),
+        }
+        if !exists {
+            break
+        }
+        wal_paths.push(move p)
+        probe_seq = probe_seq + 1u64
+    }
+
+    let active_wal_seq: u64 = if wal_paths.len() > 0u64 { wal_paths.len() } else { 1u64 }
+    let wal = if wal_paths.len() > 0u64 {
+        let report = agenticdb.wal.recover_wal_sequence(wal_paths, policy.fork_lsn)?
+        let fi: u64 = 0u64
+        while fi < report.frames.len() {
+            let f_lsn = report.frames[fi].lsn
+            if f_lsn > checkpoint_lsn {
+                match report.frames[fi].op {
+                    .Put => {
+                        match agenticdb.record.decode_wal_payload(report.frames[fi].payload)? {
+                            .Put(rec) => {
+                                let mut_rec = rec
+                                mut_rec.lsn = f_lsn
+                                let _ = memtable.put(move mut_rec)
+                            },
+                            .Delete { .. } => {
+                                fail agenticdb.error.DbError.Codec { msg: "wal op/payload mismatch (Put)" }
+                            },
+                        }
+                    },
+                    .Delete => {
+                        match agenticdb.record.decode_wal_payload(report.frames[fi].payload)? {
+                            .Delete { record_id, created_at_ns } => {
+                                let _ = memtable.delete(record_id, f_lsn, created_at_ns)
+                            },
+                            .Put(_) => {
+                                fail agenticdb.error.DbError.Codec { msg: "wal op/payload mismatch (Delete)" }
+                            },
+                        }
+                    },
+                    .BatchCommit | .Checkpoint | .SegCommit => {},
+                }
+            }
+            fi = fi + 1u64
+        }
+        agenticdb.wal.WalWriter.open_at(report.final_path, report.final_valid_end_offset, report.last_valid_lsn)
+    } else {
+        let wpath = wal_path(root, shard_id, policy.branch_id, 1u64)
+        let hdr = agenticdb.wal.WalFileHeader {
+            version: agenticdb.wal.WAL_VERSION,
+            shard_id,
+            flags: 0u32,
+            file_seq: 1u64,
+            base_lsn: policy.fork_lsn + 1u64,
+            created_at_ns: std.sys.Clock.now(),
+        }
+        agenticdb.wal.WalWriter.create(wpath, hdr)?
+    }
+
+    BranchRuntime {
+        manifest: move manifest,
+        wal: move wal,
+        wal_file_seq: active_wal_seq,
+        memtable: move memtable,
+        segments: move segments,
+    }
+}
+
+pub fn ShardEngine.open(
+    root: str,
+    shard_id: u16,
+    main_policy: agenticdb.record.BranchPolicy,
+) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let main_rt = open_branch_runtime(root, shard_id, main_policy)?
+    let branches: Map<u64, BranchRuntime> = Map.new()
+    branches.insert(agenticdb.record.MAIN_BRANCH_ID, move main_rt)
+    ShardEngine {
+        root: root.clone(),
+        shard_id,
+        branches: move branches,
+        next_branch_id: 1u64,
+        next_segment_id: 1u64,
+    }
+}
+
+fn ensure_writable(policy: agenticdb.record.BranchPolicy) fails { agenticdb.error.DbError } {
+    if policy.is_read_only() {
+        fail agenticdb.error.DbError.ReadOnlyBranch { branch_id: policy.branch_id }
+    }
+}
+
+/// Checks non-destructive guardrails at WAL ingress.
+pub fn check_destructive_guard(
+    policy: agenticdb.record.BranchPolicy,
+    op: DestructiveOp,
+    admin_override: bool,
+) fails { agenticdb.error.DbError } {
+    ensure_writable(policy)?
+    if policy.blocks_destructive() && !admin_override {
+        fail agenticdb.error.DbError.DestructiveBlocked {
+            branch_id: policy.branch_id,
+            op: op.name(),
+        }
+    }
+}
+
+pub fn ShardEngine.durable_lsn(e: ShardEngine, branch_id: u64) -> u64 fails { agenticdb.error.DbError } {
+    match e.branches.get_view(branch_id) {
+        .Some(b) => b.wal.last_lsn,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+}
+
+pub fn ShardEngine.wal_file_path(e: ShardEngine, branch_id: u64) -> str fails { agenticdb.error.DbError } {
+    match e.branches.get_view(branch_id) {
+        .Some(b) => b.wal.path.clone(),
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+}
+
+/// Rotates `branch_id` to a new 4KB-header WAL file (`file_seq + 1`, `base_lsn = last_lsn + 1`),
+/// returning the new `file_seq`.
+pub fn ShardEngine.rotate_wal(
+    mut e: ShardEngine,
+    branch_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let branch = match e.branches.remove(branch_id) {
+        .Some(b) => b,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+    let next_seq = branch.wal_file_seq + 1u64
+    let next_path = wal_path(e.root, e.shard_id, branch_id, next_seq)
+    let hdr = agenticdb.wal.WalFileHeader {
+        version: agenticdb.wal.WAL_VERSION,
+        shard_id: e.shard_id,
+        flags: 0u32,
+        file_seq: next_seq,
+        base_lsn: branch.wal.last_lsn + 1u64,
+        created_at_ns: std.sys.Clock.now(),
+    }
+    let new_wal = try {
+        agenticdb.wal.WalWriter.create(next_path, hdr)?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+    branch.wal = move new_wal
+    branch.wal_file_seq = next_seq
+    e.branches.insert(branch_id, move branch)
+    next_seq
+}
+
+/// Durable single-record write to `branch_id`, returning its assigned LSN.
+pub fn ShardEngine.put(
+    mut e: ShardEngine,
+    branch_id: u64,
+    move rec: agenticdb.record.Record,
+) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let batch: Vec<agenticdb.record.Record> = Vec.new()
+    batch.push(move rec)
+    e.put_batch(branch_id, move batch)?
+}
+
+/// Group-committed batch write to `branch_id` (single WAL write + sync).
+pub fn ShardEngine.put_batch(
+    mut e: ShardEngine,
+    branch_id: u64,
+    move records: Vec<agenticdb.record.Record>,
+) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let branch = match e.branches.remove(branch_id) {
+        .Some(b) => b,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+    let policy = branch.manifest.state.policy
+    if policy.is_read_only() {
+        e.branches.insert(branch_id, move branch)
+        fail agenticdb.error.DbError.ReadOnlyBranch { branch_id }
+    }
+    if records.len() == 0u64 {
+        let lsn = branch.wal.last_lsn
+        e.branches.insert(branch_id, move branch)
+        return lsn
+    }
+
+    let staged: Vec<agenticdb.record.Record> = Vec.with_capacity(records.len())
+    let last_idx = records.len() - 1u64
+    let i: u64 = 0u64
+    for rec in move records {
+        let flags: u16 = if i == last_idx { 1u16 } else { 0u16 }
+        let encoded = agenticdb.record.encode_wal_payload(agenticdb.record.WalPayload.Put(rec.clone()))
+        let lsn = try {
+            branch.wal.stage_record(agenticdb.wal.WalOp.Put, flags, move encoded)?
+        } catch {
+            err => {
+                e.branches.insert(branch_id, move branch)
+                fail err
+            },
+        }
+        let r = rec
+        r.lsn = lsn
+        staged.push(move r)
+        i = i + 1u64
+    }
+
+    let durable_lsn = try {
+        branch.wal.commit_batch()?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+
+    for rec in move staged {
+        let _ = branch.memtable.put(move rec)
+    }
+
+    e.branches.insert(branch_id, move branch)
+    durable_lsn
+}
+
+/// Durable MVCC soft-delete tombstone on `branch_id`.
+pub fn ShardEngine.delete(
+    mut e: ShardEngine,
+    branch_id: u64,
+    record_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let now_ns = std.sys.Clock.now()
+    let branch = match e.branches.remove(branch_id) {
+        .Some(b) => b,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+    if branch.manifest.state.policy.is_read_only() {
+        e.branches.insert(branch_id, move branch)
+        fail agenticdb.error.DbError.ReadOnlyBranch { branch_id }
+    }
+
+    let encoded = agenticdb.record.encode_wal_payload(
+        agenticdb.record.WalPayload.Delete { record_id, created_at_ns: now_ns }
+    )
+    let lsn = try {
+        let s_lsn = branch.wal.stage_record(agenticdb.wal.WalOp.Delete, 1u16, move encoded)?
+        let _ = branch.wal.commit_batch()?
+        s_lsn
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+    let _ = branch.memtable.delete(record_id, lsn, now_ns)
+    e.branches.insert(branch_id, move branch)
+    lsn
+}
+
+/// Executes a guarded destructive operation (`DropNamespace`, `Truncate`, `ForceCompactPurge`, `ShortenTtl`).
+/// Rejected at WAL ingress on any branch where `PROTECTED_PROD != 0 && ALLOW_DESTRUCTIVE == 0`.
+pub fn ShardEngine.execute_destructive(
+    mut e: ShardEngine,
+    branch_id: u64,
+    op: DestructiveOp,
+    admin_override: bool,
+) fails { agenticdb.error.DbError } {
+    let branch = match e.branches.remove(branch_id) {
+        .Some(b) => b,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+    let policy = branch.manifest.state.policy
+    let guard_res = try {
+        check_destructive_guard(policy, op, admin_override)?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+    let _ = guard_res
+    match op {
+        .Truncate | .DropNamespace => {
+            branch.memtable = agenticdb.memtable.Memtable.new()
+        },
+        .ForceCompactPurge | .ShortenTtl => {},
+    }
+    e.branches.insert(branch_id, move branch)
+}
+
+/// Instant O(1) zero-copy MVCC branch fork at `parent.durable_lsn()`.
+pub fn ShardEngine.create_branch(
+    mut e: ShardEngine,
+    parent_branch_id: u64,
+    expires_at_ns: u64,
+    tombstone_retention_ns: u64,
+    protected_prod: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let fork_lsn = e.durable_lsn(parent_branch_id)?
+    let branch_id = e.next_branch_id
+    e.next_branch_id = e.next_branch_id + 1u64
+
+    let flags = if protected_prod {
+        agenticdb.record.FLAG_PROTECTED_PROD
+    } else {
+        agenticdb.record.FLAG_ALLOW_DESTRUCTIVE
+    }
+    let policy = agenticdb.record.BranchPolicy {
+        branch_id,
+        parent_branch_id,
+        fork_lsn,
+        created_at_ns: std.sys.Clock.now(),
+        expires_at_ns,
+        tombstone_retention_ns,
+        flags,
+    }
+    let rt = open_branch_runtime(e.root, e.shard_id, policy)?
+    e.branches.insert(branch_id, move rt)
+    branch_id
+}
+
+/// Flushes a branch's memtable to an immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`)
+/// and records it durably in the branch's `ADB_BRN1` manifest.
+pub fn ShardEngine.flush_branch_to_segment(
+    mut e: ShardEngine,
+    branch_id: u64,
+    level: u8,
+) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    let branch = match e.branches.remove(branch_id) {
+        .Some(b) => b,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+    let seg_id = e.next_segment_id
+    e.next_segment_id = e.next_segment_id + 1u64
+
+    let inputs: Vec<agenticdb.segment.SegmentInput> = Vec.with_capacity(branch.memtable.entries.len())
+    let i: u64 = 0u64
+    while i < branch.memtable.entries.len() {
+        match branch.memtable.entries[i] {
+            .Put(rec) => {
+                inputs.push(agenticdb.segment.SegmentInput {
+                    record_id: rec.id,
+                    lsn: rec.lsn,
+                    tombstone: false,
+                    record: .Some(rec.clone()),
+                })
+            },
+            .Tombstone { record_id, lsn, .. } => {
+                inputs.push(agenticdb.segment.SegmentInput {
+                    record_id,
+                    lsn,
+                    tombstone: true,
+                    record: .None,
+                })
+            },
+        }
+        i = i + 1u64
+    }
+
+    let bundle = try {
+        agenticdb.segment.encode_segment_bundle(seg_id, level, move inputs)?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+
+    let sdir = segment_dir_path(e.root, seg_id, bundle.meta.min_lsn, bundle.meta.max_lsn)
+    let write_res = try {
+        agenticdb.segment.write_segment_bundle(sdir, bundle)?
+        let sref = agenticdb.manifest.SegmentRef {
+            segment_id: seg_id,
+            level,
+            min_lsn: bundle.meta.min_lsn,
+            max_lsn: bundle.meta.max_lsn,
+            record_count: bundle.meta.record_count,
+        }
+        branch.manifest.append_op(agenticdb.manifest.ManifestOp.AddSegment(sref))?
+        agenticdb.segment.SegmentReader.open(sdir)?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+
+    // Prepend newest segment to front (segments checked newest-first)
+    let new_segs: Vec<agenticdb.segment.SegmentReader> = Vec.new()
+    new_segs.push(move write_res)
+    for existing in move branch.segments {
+        new_segs.push(move existing)
+    }
+    branch.segments = move new_segs
+    branch.memtable = agenticdb.memtable.Memtable.new()
+    e.branches.insert(branch_id, move branch)
+    seg_id
+}
+
+/// Layered MVCC point lookup walking `branch_id -> parent_branch_id` up to `main`.
+/// Checks branch memtable -> branch segments -> parent chain (clamped by `fork_lsn`).
+pub fn ShardEngine.get(
+    e: ShardEngine,
+    branch_id: u64,
+    record_id: u64,
+    snapshot_lsn: Option<u64>,
+) -> Option<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let now_ns = std.sys.Clock.now()
+    let cur_id = branch_id
+    let effective_lsn = snapshot_lsn
+
+    while true {
+        let branch_opt = e.branches.get_view(cur_id)
+        let .Some(branch) = branch_opt else {
+            fail agenticdb.error.DbError.BranchNotFound { branch_id: cur_id }
+        }
+        let snap = match effective_lsn {
+            .Some(v) => v,
+            .None => branch.wal.last_lsn,
+        }
+
+        // 1. Check branch memtable first
+        match branch.memtable.get(record_id, snap, now_ns) {
+            .Found(rec) => return .Some(move rec),
+            .Deleted => return .None,
+            .NotFound => {},
+        }
+
+        // 2. Check immutable segments attached to this branch (newest first)
+        let si: u64 = 0u64
+        while si < branch.segments.len() {
+            match branch.segments[si].lookup_record(record_id, snap, now_ns)? {
+                .Found(rec) => return .Some(move rec),
+                .Deleted => return .None,
+                .NotFound => {},
+            }
+            si = si + 1u64
+        }
+
+        // 3. Walk to parent branch clamped by fork_lsn
+        let policy = branch.manifest.state.policy
+        if cur_id == agenticdb.record.MAIN_BRANCH_ID || policy.parent_branch_id == cur_id {
+            return .None
+        }
+        cur_id = policy.parent_branch_id
+        let next_snap = if snap < policy.fork_lsn { snap } else { policy.fork_lsn }
+        effective_lsn = .Some(next_snap)
+    }
+    .None
+}
+
+/// Union-based GC: computes which candidate segment IDs are NOT referenced by `main`
+/// or any non-expired active branch manifest.
+pub fn ShardEngine.gc_unreferenced_segments(
+    e: ShardEngine,
+    candidates: Vec<u64>,
+) -> Vec<u64> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let live_refs: Set<u64> = Set.new()
+    let bkeys = e.branches.keys_view()
+    let bi: u64 = 0u64
+    while bi < bkeys.len() {
+        let bid = bkeys[bi]
+        if e.branches.get_view(bid) is .Some(branch) {
+            let pol = branch.manifest.state.policy
+            let is_live = bid == agenticdb.record.MAIN_BRANCH_ID
+                || pol.expires_at_ns == 0u64
+                || now_ns < pol.expires_at_ns
+            if is_live {
+                let skeys = branch.manifest.state.active_segments.keys_view()
+                let si: u64 = 0u64
+                while si < skeys.len() {
+                    let _ = live_refs.insert(skeys[si])
+                    si = si + 1u64
+                }
+            }
+        }
+        bi = bi + 1u64
+    }
+
+    let safe_to_unlink: Vec<u64> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if !live_refs.contains(candidates[ci]) {
+            safe_to_unlink.push(candidates[ci])
+        }
+        ci = ci + 1u64
+    }
+    safe_to_unlink
+}
+
+fn record_matches_filter(rec: agenticdb.record.Record, filter: agenticdb.memtable.MemFilter) -> bool {
+    if filter.tenant_id is .Some(tid) {
+        if rec.tenant_id != tid { return false }
+    }
+    if filter.agent_id is .Some(aid) {
+        if rec.agent_id != aid { return false }
+    }
+    if filter.session_id is .Some(sid) {
+        if rec.session_id != sid { return false }
+    }
+    if filter.min_created_at_ns is .Some(min_ts) {
+        if rec.created_at_ns < min_ts { return false }
+    }
+    let a: u64 = 0u64
+    while a < filter.attrs.len() {
+        let want_h = agenticdb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
+        let found = false
+        let ra: u64 = 0u64
+        while ra < rec.attrs.len() {
+            if agenticdb.record.hash_attr(rec.attrs[ra].key_id, rec.attrs[ra].val) == want_h {
+                found = true
+                break
+            }
+            ra = ra + 1u64
+        }
+        if !found { return false }
+        a = a + 1u64
+    }
+    true
+}
+
+/// Storage tier holding a visible record returned by Stage 1 metadata pre-filtering.
+@derive(Copy, Eq, Show)
+pub enum RowSource {
+    Memtable { branch_id: u64, row_idx: u32 },
+    Segment { branch_id: u64, seg_idx: u64, row_idx: u32 },
+}
+
+/// Lightweight zero-clone metadata handle returned by Stage 1 without cloning `Record` payloads.
+@derive(Copy, Show)
+pub struct VisibleMeta {
+    pub record_id: u64,
+    pub lsn: u64,
+    pub source_branch_id: u64,
+    pub source: RowSource,
+}
+
+/// Materializes a full `Record` from a Stage-1 `VisibleMeta` handle (used lazily in Stage 4).
+pub fn ShardEngine.materialize_visible(
+    e: ShardEngine,
+    meta: VisibleMeta,
+) -> Option<agenticdb.record.Record> fails { agenticdb.error.DbError } {
+    match meta.source {
+        .Memtable { branch_id, row_idx } => {
+            if e.branches.get_view(branch_id) is .Some(branch) {
+                let idx = row_idx.to_u64()
+                if idx < branch.memtable.entries.len() {
+                    if branch.memtable.entries[idx] is .Put(rec) {
+                        return .Some(rec.clone())
+                    }
+                }
+            }
+            .None
+        },
+        .Segment { branch_id, seg_idx, row_idx } => {
+            if e.branches.get_view(branch_id) is .Some(branch) {
+                if seg_idx < branch.segments.len() {
+                    return branch.segments[seg_idx].read_record_row(row_idx)?
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Zero-clone Stage-1 MVCC + TTL + RoaringBitmap metadata filter across `branch_id -> parent` chain.
+/// Skips O(N) shadow key scans when no older segments or parent branches exist, and defers `Record`
+/// cloning to Stage 4 (`materialize_visible`).
+pub fn ShardEngine.filter_visible_meta(
+    e: ShardEngine,
+    branch_id: u64,
+    filter: agenticdb.memtable.MemFilter,
+    snapshot_lsn: Option<u64>,
+) -> Vec<VisibleMeta> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let now_ns = std.sys.Clock.now()
+    let cur_id = branch_id
+    let effective_lsn = snapshot_lsn
+    let seen_ids: Set<u64> = Set.new()
+    let out: Vec<VisibleMeta> = Vec.new()
+
+    while true {
+        let branch_opt = e.branches.get_view(cur_id)
+        let .Some(branch) = branch_opt else {
+            fail agenticdb.error.DbError.BranchNotFound { branch_id: cur_id }
+        }
+        let policy = branch.manifest.state.policy
+        let has_parent = cur_id != agenticdb.record.MAIN_BRANCH_ID && policy.parent_branch_id != cur_id
+        let has_older_layers = has_parent || branch.segments.len() > 0u64
+        let is_only_layer = cur_id == branch_id && !has_older_layers
+        let snap = match effective_lsn {
+            .Some(v) => v,
+            .None => branch.wal.last_lsn,
+        }
+
+        // 1. Collect matching live rows via RoaringBitmap without cloning Record payloads.
+        let visible_rows = branch.memtable.filter_visible_rows(filter, snap, now_ns)
+        let vr: u64 = 0u64
+        while vr < visible_rows.len() {
+            let row_idx_u32 = visible_rows[vr]
+            let row_idx = row_idx_u32.to_u64()
+            if branch.memtable.entries[row_idx] is .Put(rec) {
+                if is_only_layer {
+                    out.push(VisibleMeta {
+                        record_id: rec.id,
+                        lsn: rec.lsn,
+                        source_branch_id: cur_id,
+                        source: RowSource.Memtable { branch_id: cur_id, row_idx: row_idx_u32 },
+                    })
+                } else if !seen_ids.contains(rec.id) {
+                    let _ = seen_ids.insert(rec.id)
+                    out.push(VisibleMeta {
+                        record_id: rec.id,
+                        lsn: rec.lsn,
+                        source_branch_id: cur_id,
+                        source: RowSource.Memtable { branch_id: cur_id, row_idx: row_idx_u32 },
+                    })
+                }
+            }
+            vr = vr + 1u64
+        }
+
+        // Only mark shadowed memtable keys when older segments or a parent branch actually exist.
+        if has_older_layers {
+            let vkeys = branch.memtable.versions.keys_view()
+            let vk: u64 = 0u64
+            while vk < vkeys.len() {
+                let rid = vkeys[vk]
+                if !seen_ids.contains(rid) {
+                    match branch.memtable.get(rid, snap, now_ns) {
+                        .Found(_) | .Deleted => {
+                            let _ = seen_ids.insert(rid)
+                        },
+                        .NotFound => {},
+                    }
+                }
+                vk = vk + 1u64
+            }
+        }
+
+        // 2. Scan immutable segments attached to this branch (newest first) using zero-decode
+        // RowMeta + meta.roar RoaringBitmap pre-filtering (avoiding full Record decoding in Stage 1).
+        let si: u64 = 0u64
+        while si < branch.segments.len() {
+            let seg = branch.segments[si]
+            let row_count = seg.meta.record_count.to_u64()
+            let need_record_seen = has_parent || (si + 1u64 < branch.segments.len())
+            let need_check_seen = !seen_ids.is_empty()
+
+            // Intersect meta.roar RoaringBitmaps if attribute filters are present.
+            let attr_bm_opt: Option<agenticdb.primitives.RoaringBitmap> = .None
+            let attr_empty = false
+            if !filter.attrs.is_empty() {
+                let a: u64 = 0u64
+                while a < filter.attrs.len() {
+                    let h = agenticdb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
+                    match seg.lookup_roaring(h) {
+                        .Some(bm) => {
+                            attr_bm_opt = match attr_bm_opt {
+                                .Some(prev) => .Some(prev.and_with(bm)),
+                                .None => .Some(move bm),
+                            }
+                        },
+                        .None => {
+                            attr_empty = true
+                            break
+                        },
+                    }
+                    a = a + 1u64
+                }
+                if !attr_empty {
+                    if attr_bm_opt is .Some(bm) {
+                        if bm.is_empty() {
+                            attr_empty = true
+                        }
+                    }
+                }
+            }
+
+            if attr_empty && !need_record_seen {
+                si = si + 1u64
+                continue
+            }
+
+            // Fast path: attribute filter narrowed candidates via meta.roar and no older layers need shadowing.
+            if !filter.attrs.is_empty() && !attr_empty && !need_record_seen {
+                if attr_bm_opt is .Some(bm) {
+                    let cand_rows = bm.to_vec()
+                    let ci: u64 = 0u64
+                    while ci < cand_rows.len() {
+                        let r_u32 = cand_rows[ci]
+                        if seg.row_meta(r_u32) is .Some(rm) {
+                            if rm.lsn <= snap
+                                && rm.payload_len > 0u32
+                                && (rm.expires_at_ns == 0u64 || now_ns < rm.expires_at_ns)
+                                && !(need_check_seen && seen_ids.contains(rm.record_id))
+                            {
+                                let meta_ok = true
+                                if filter.tenant_id is .Some(tid) {
+                                    if rm.tenant_id != tid { meta_ok = false }
+                                }
+                                if meta_ok {
+                                    if filter.agent_id is .Some(aid) {
+                                        if rm.agent_id != aid { meta_ok = false }
+                                    }
+                                }
+                                if meta_ok {
+                                    if filter.min_created_at_ns is .Some(min_ts) {
+                                        if rm.created_at_ns < min_ts { meta_ok = false }
+                                    }
+                                }
+                                // Verify r_u32 is the highest-LSN visible version of rm.record_id in this segment.
+                                if meta_ok && r_u32 > 0u32 {
+                                    let p = r_u32 - 1u32
+                                    while true {
+                                        if seg.row_meta(p) is .Some(prm) {
+                                            if prm.record_id != rm.record_id {
+                                                break
+                                            }
+                                            if prm.lsn <= snap {
+                                                meta_ok = false
+                                                break
+                                            }
+                                        } else {
+                                            break
+                                        }
+                                        if p == 0u32 {
+                                            break
+                                        }
+                                        p = p - 1u32
+                                    }
+                                }
+                                if meta_ok {
+                                    if filter.session_id is .Some(sid) {
+                                        if seg.read_record_row(r_u32)? is .Some(rec) {
+                                            if rec.session_id != sid {
+                                                meta_ok = false
+                                            }
+                                        } else {
+                                            meta_ok = false
+                                        }
+                                    }
+                                }
+                                if meta_ok {
+                                    out.push(VisibleMeta {
+                                        record_id: rm.record_id,
+                                        lsn: rm.lsn,
+                                        source_branch_id: cur_id,
+                                        source: RowSource.Segment {
+                                            branch_id: cur_id,
+                                            seg_idx: si,
+                                            row_idx: r_u32,
+                                        },
+                                    })
+                                }
+                            }
+                        }
+                        ci = ci + 1u64
+                    }
+                }
+                si = si + 1u64
+                continue
+            }
+
+            // Linear RowMeta scan (zero Record decoding unless filter.session_id is set).
+            // Records in a segment are sorted by (record_id ASC, lsn DESC), so prev_rid deduplicates
+            // intra-segment versions in O(1) without touching seen_ids when no older layers exist.
+            let has_prev = false
+            let prev_rid: u64 = 0u64
+            let r: u64 = 0u64
+            while r < row_count {
+                let r_u32 = r.to_u32()
+                if seg.row_meta(r_u32) is .Some(rm) {
+                    if rm.lsn <= snap && !(has_prev && rm.record_id == prev_rid) {
+                        has_prev = true
+                        prev_rid = rm.record_id
+                        let shadowed = need_check_seen && seen_ids.contains(rm.record_id)
+                        if !shadowed {
+                            if need_record_seen {
+                                let _ = seen_ids.insert(rm.record_id)
+                            }
+                            if !attr_empty
+                                && rm.payload_len > 0u32
+                                && (rm.expires_at_ns == 0u64 || now_ns < rm.expires_at_ns)
+                            {
+                                let meta_ok = true
+                                if filter.tenant_id is .Some(tid) {
+                                    if rm.tenant_id != tid { meta_ok = false }
+                                }
+                                if meta_ok {
+                                    if filter.agent_id is .Some(aid) {
+                                        if rm.agent_id != aid { meta_ok = false }
+                                    }
+                                }
+                                if meta_ok {
+                                    if filter.min_created_at_ns is .Some(min_ts) {
+                                        if rm.created_at_ns < min_ts { meta_ok = false }
+                                    }
+                                }
+                                if meta_ok && !filter.attrs.is_empty() {
+                                    if attr_bm_opt is .Some(bm) {
+                                        if !bm.contains(r_u32) {
+                                            meta_ok = false
+                                        }
+                                    }
+                                }
+                                if meta_ok {
+                                    if filter.session_id is .Some(sid) {
+                                        if seg.read_record_row(r_u32)? is .Some(rec) {
+                                            if rec.session_id != sid {
+                                                meta_ok = false
+                                            }
+                                        } else {
+                                            meta_ok = false
+                                        }
+                                    }
+                                }
+                                if meta_ok {
+                                    out.push(VisibleMeta {
+                                        record_id: rm.record_id,
+                                        lsn: rm.lsn,
+                                        source_branch_id: cur_id,
+                                        source: RowSource.Segment {
+                                            branch_id: cur_id,
+                                            seg_idx: si,
+                                            row_idx: r_u32,
+                                        },
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                r = r + 1u64
+            }
+            si = si + 1u64
+        }
+
+        // 3. Walk to parent branch clamped by fork_lsn
+        if !has_parent {
+            break
+        }
+        cur_id = policy.parent_branch_id
+        let next_snap = if snap < policy.fork_lsn { snap } else { policy.fork_lsn }
+        effective_lsn = .Some(next_snap)
+    }
+
+    out
+}
+
+/// Layered MVCC + TTL + RoaringBitmap metadata filter across `branch_id -> parent` chain.
+/// Child updates and tombstones shadow parent records without mutating parent files.
+pub fn ShardEngine.filter_records(
+    e: ShardEngine,
+    branch_id: u64,
+    filter: agenticdb.memtable.MemFilter,
+    snapshot_lsn: Option<u64>,
+) -> Vec<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let metas = e.filter_visible_meta(branch_id, filter, snapshot_lsn)?
+    let out: Vec<agenticdb.record.Record> = Vec.with_capacity(metas.len())
+    let i: u64 = 0u64
+    while i < metas.len() {
+        if e.materialize_visible(metas[i])? is .Some(rec) {
+            out.push(move rec)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Result of an L0 -> L1 compaction pass on a single branch.
+pub struct CompactionReport {
+    pub new_segment_id: Option<u64>,
+    pub compacted_segment_ids: Vec<u64>,
+    pub input_rows: u64,
+    pub output_rows: u64,
+    pub purged_rows: u64,
+}
+
+struct CompactionRow {
+    pub record_id: u64,
+    pub lsn: u64,
+    pub tombstone: bool,
+    pub ts_ns: u64,
+    pub record: Option<agenticdb.record.Record>,
+}
+
+/// Collects all effective `fork_lsn` barriers from live (non-expired) child branches that
+/// descend from `target_branch_id`.
+fn collect_child_fork_barriers(
+    e: ShardEngine,
+    target_branch_id: u64,
+    now_ns: u64,
+) -> Vec<u64> {
+    let barriers: Vec<u64> = Vec.new()
+    let bkeys = e.branches.keys_view()
+    let bi: u64 = 0u64
+    while bi < bkeys.len() {
+        let bid = bkeys[bi]
+        if bid != target_branch_id {
+            if e.branches.get_view(bid) is .Some(b) {
+                let pol = b.manifest.state.policy
+                let is_live = bid == agenticdb.record.MAIN_BRANCH_ID
+                    || pol.expires_at_ns == 0u64
+                    || now_ns < pol.expires_at_ns
+                if is_live {
+                    // Walk parent chain to see if this branch descends from target_branch_id
+                    let cur = bid
+                    let min_fork = pol.fork_lsn
+                    let hops: u64 = 0u64
+                    while hops < 64u64 {
+                        if e.branches.get_view(cur) is .Some(node) {
+                            let np = node.manifest.state.policy
+                            if cur == agenticdb.record.MAIN_BRANCH_ID || np.parent_branch_id == cur {
+                                break
+                            }
+                            if np.fork_lsn < min_fork {
+                                min_fork = np.fork_lsn
+                            }
+                            if np.parent_branch_id == target_branch_id {
+                                barriers.push(min_fork)
+                                break
+                            }
+                            cur = np.parent_branch_id
+                        } else {
+                            break
+                        }
+                        hops = hops + 1u64
+                    }
+                }
+            }
+        }
+        bi = bi + 1u64
+    }
+    barriers
+}
+
+/// Compacts all L0 (`level == 0`) segments on `branch_id` into a single immutable L1 (`level == 1`)
+/// segment while strictly preserving:
+/// 1. MVCC snapshot visibility for all live child branches (`fork_lsn` barriers)
+/// 2. Tombstone retention windows (`tombstone_retention_ns`) and child-branch shadowing tombstones
+/// 3. TTL expiration cleanup when safe w.r.t. active child branches
+///
+/// Old L0 segment IDs are dropped from `branch_id`'s manifest and returned in `compacted_segment_ids`
+/// so callers can pass them to union-based `gc_unreferenced_segments`.
+pub fn ShardEngine.compact_branch(
+    mut e: ShardEngine,
+    branch_id: u64,
+) -> CompactionReport needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    let now_ns = std.sys.Clock.now()
+    let barriers = collect_child_fork_barriers(e, branch_id, now_ns)
+
+    let branch = match e.branches.remove(branch_id) {
+        .Some(b) => b,
+        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+    }
+    let policy = branch.manifest.state.policy
+
+    // Count L0 segments
+    let l0_count: u64 = 0u64
+    let si: u64 = 0u64
+    while si < branch.segments.len() {
+        if branch.segments[si].meta.level == 0u8 {
+            l0_count = l0_count + 1u64
+        }
+        si = si + 1u64
+    }
+    if l0_count < 2u64 {
+        e.branches.insert(branch_id, move branch)
+        return CompactionReport {
+            new_segment_id: .None,
+            compacted_segment_ids: Vec.new(),
+            input_rows: 0u64,
+            output_rows: 0u64,
+            purged_rows: 0u64,
+        }
+    }
+
+    // Gather all rows from L0 segments
+    let rows_by_id: Map<u64, Vec<CompactionRow>> = Map.new()
+    let compacted_ids: Vec<u64> = Vec.with_capacity(l0_count)
+    let input_rows: u64 = 0u64
+
+    let sidx: u64 = 0u64
+    while sidx < branch.segments.len() {
+        if branch.segments[sidx].meta.level == 0u8 {
+            let seg = branch.segments[sidx]
+            compacted_ids.push(seg.meta.segment_id)
+            let rc = seg.meta.record_count.to_u64()
+            let r: u64 = 0u64
+            while r < rc {
+                if seg.row_meta(r.to_u32()) is .Some(rm) {
+                    let flags = agenticdb.primitives.read_u32_le(
+                        seg.records_bytes,
+                        seg.id_index_off + r * agenticdb.segment.ID_INDEX_ENTRY_LEN + 12u64,
+                    ) ?? 0u32
+                    let is_tomb = (flags & 1u32) != 0u32
+                    let rec_opt: Option<agenticdb.record.Record> = if is_tomb {
+                        .None
+                    } else {
+                        try {
+                            seg.read_record_row(r.to_u32())?
+                        } catch {
+                            err => {
+                                e.branches.insert(branch_id, move branch)
+                                fail err
+                            },
+                        }
+                    }
+                    let ts_ns = if rm.created_at_ns > 0u64 {
+                        rm.created_at_ns
+                    } else {
+                        seg.meta.max_ts_ns
+                    }
+                    let list = match rows_by_id.remove(rm.record_id) {
+                        .Some(existing) => existing,
+                        .None => Vec.new(),
+                    }
+                    list.push(CompactionRow {
+                        record_id: rm.record_id,
+                        lsn: rm.lsn,
+                        tombstone: is_tomb,
+                        ts_ns,
+                        record: move rec_opt,
+                    })
+                    rows_by_id.insert(rm.record_id, move list)
+                    input_rows = input_rows + 1u64
+                }
+                r = r + 1u64
+            }
+        }
+        sidx = sidx + 1u64
+    }
+
+    // Check whether older L1+ segments exist on this branch (if so, tombstones cannot be dropped)
+    let has_older_l1_plus = false
+    let l1i: u64 = 0u64
+    while l1i < branch.segments.len() {
+        if branch.segments[l1i].meta.level != 0u8 {
+            has_older_l1_plus = true
+            break
+        }
+        l1i = l1i + 1u64
+    }
+
+    // Apply MVCC + tombstone-retention + TTL pruning per record_id
+    let surviving: Vec<agenticdb.segment.SegmentInput> = Vec.new()
+    let purged_rows: u64 = 0u64
+    let rkeys: Vec<u64> = Vec.with_capacity(rows_by_id.len())
+    let raw_rkeys = rows_by_id.keys_view()
+    let rki: u64 = 0u64
+    while rki < raw_rkeys.len() {
+        rkeys.push(raw_rkeys[rki])
+        rki = rki + 1u64
+    }
+    let ki: u64 = 0u64
+    while ki < rkeys.len() {
+        let rid = rkeys[ki]
+        if rows_by_id.remove(rid) is .Some(versions) {
+            // Sort versions by lsn DESC
+            versions.sort_by { (a: CompactionRow, b: CompactionRow) -> Ordering =>
+                if a.lsn > b.lsn {
+                    Ordering.Less
+                } else if a.lsn < b.lsn {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+
+            // Compute which version indices are pinned by any active child branch fork_lsn
+            let pinned: Set<u64> = Set.new()
+            let has_older_pinned = false
+            let bi: u64 = 0u64
+            while bi < barriers.len() {
+                let barrier = barriers[bi]
+                let vi: u64 = 0u64
+                while vi < versions.len() {
+                    if versions[vi].lsn <= barrier {
+                        let _ = pinned.insert(vi)
+                        if vi > 0u64 {
+                            has_older_pinned = true
+                        }
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+                bi = bi + 1u64
+            }
+
+            let vi: u64 = 0u64
+            for row in move versions {
+                let is_pinned = pinned.contains(vi)
+                let keep = if vi == 0u64 {
+                    if row.tombstone {
+                        let within_retention = policy.tombstone_retention_ns > 0u64
+                            && now_ns < row.ts_ns + policy.tombstone_retention_ns
+                        is_pinned
+                            || has_older_pinned
+                            || has_older_l1_plus
+                            || branch_id != agenticdb.record.MAIN_BRANCH_ID
+                            || within_retention
+                    } else {
+                        let expired = match row.record {
+                            .Some(rec) => agenticdb.memtable.is_expired(rec, now_ns),
+                            .None => false,
+                        }
+                        !expired || is_pinned
+                    }
+                } else {
+                    is_pinned
+                }
+
+                if keep {
+                    surviving.push(agenticdb.segment.SegmentInput {
+                        record_id: row.record_id,
+                        lsn: row.lsn,
+                        tombstone: row.tombstone,
+                        record: move row.record,
+                    })
+                } else {
+                    purged_rows = purged_rows + 1u64
+                }
+                vi = vi + 1u64
+            }
+        }
+        ki = ki + 1u64
+    }
+
+    let output_rows = surviving.len()
+    let new_seg_id = e.next_segment_id
+    e.next_segment_id = e.next_segment_id + 1u64
+
+    let bundle = try {
+        agenticdb.segment.encode_segment_bundle(new_seg_id, 1u8, move surviving)?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+
+    let sdir = segment_dir_path(e.root, new_seg_id, bundle.meta.min_lsn, bundle.meta.max_lsn)
+    let l1_reader = try {
+        agenticdb.segment.write_segment_bundle(sdir, bundle)?
+        let l1_ref = agenticdb.manifest.SegmentRef {
+            segment_id: new_seg_id,
+            level: 1u8,
+            min_lsn: bundle.meta.min_lsn,
+            max_lsn: bundle.meta.max_lsn,
+            record_count: bundle.meta.record_count,
+        }
+        branch.manifest.append_op(agenticdb.manifest.ManifestOp.AddSegment(l1_ref))?
+        let di: u64 = 0u64
+        while di < compacted_ids.len() {
+            branch.manifest.append_op(agenticdb.manifest.ManifestOp.DropSegment {
+                segment_id: compacted_ids[di],
+            })?
+            di = di + 1u64
+        }
+        agenticdb.segment.SegmentReader.open(sdir)?
+    } catch {
+        err => {
+            e.branches.insert(branch_id, move branch)
+            fail err
+        },
+    }
+
+    // Replace compacted L0 readers with the new L1 reader while keeping existing L1+ segments
+    let kept_segs: Vec<agenticdb.segment.SegmentReader> = Vec.new()
+    kept_segs.push(move l1_reader)
+    for existing in move branch.segments {
+        if existing.meta.level != 0u8 {
+            kept_segs.push(move existing)
+        }
+    }
+    branch.segments = move kept_segs
+    e.branches.insert(branch_id, move branch)
+
+    CompactionReport {
+        new_segment_id: .Some(new_seg_id),
+        compacted_segment_ids: move compacted_ids,
+        input_rows,
+        output_rows,
+        purged_rows,
+    }
+}
+
+/// Collects the union of all `blob_ref` hex keys referenced by `main` or any non-expired
+/// active branch (across both memtables and immutable segments) for safe union-based CAS GC.
+pub fn ShardEngine.collect_live_blob_refs(
+    e: ShardEngine,
+    mut live: Set<str>,
+) needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    let now_ns = std.sys.Clock.now()
+    let bkeys = e.branches.keys_view()
+    let bi: u64 = 0u64
+    while bi < bkeys.len() {
+        let bid = bkeys[bi]
+        if e.branches.get_view(bid) is .Some(branch) {
+            let pol = branch.manifest.state.policy
+            let is_live = bid == agenticdb.record.MAIN_BRANCH_ID
+                || pol.expires_at_ns == 0u64
+                || now_ns < pol.expires_at_ns
+            if is_live {
+                // Memtable entries
+                let mi: u64 = 0u64
+                while mi < branch.memtable.entries.len() {
+                    if branch.memtable.entries[mi] is .Put(rec) {
+                        if rec.blob_ref is .Some(h) {
+                            let _ = live.insert(agenticdb.cas.hex_encode_32(h))
+                        }
+                    }
+                    mi = mi + 1u64
+                }
+                // Segment entries
+                let si: u64 = 0u64
+                while si < branch.segments.len() {
+                    let seg = branch.segments[si]
+                    let rc = seg.meta.record_count.to_u64()
+                    let r: u64 = 0u64
+                    while r < rc {
+                        if seg.read_record_row(r.to_u32())? is .Some(rec) {
+                            if rec.blob_ref is .Some(h) {
+                                let _ = live.insert(agenticdb.cas.hex_encode_32(h))
+                            }
+                        }
+                        r = r + 1u64
+                    }
+                    si = si + 1u64
+                }
+            }
+        }
+        bi = bi + 1u64
+    }
+}

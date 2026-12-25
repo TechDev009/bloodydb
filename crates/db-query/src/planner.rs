@@ -1,0 +1,1030 @@
+//! 5-stage Hybrid Query Pipeline:
+//! 1. RoaringBitmap + MVCC + TTL pre-filter
+//! 2. Multi-modal retrieval (3-regime SIMD Vector + Okapi BM25 + 1-hop Graph boost)
+//! 3. Reciprocal Rank Fusion (RRF)
+//! 4. Exponential recency decay + importance weighting
+//! 5. `MAX_TOKENS` compact context serialization via `BudgetedWriter`
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use db_core::{
+    BranchId, BranchPolicy, Clock, MemFilter, Record, Result, RowSource, ShardEngine, StorageIo,
+};
+use db_index::{SearchRegime, SimdKernels, VectorIndex};
+use db_primitives::budget::BudgetedWriter;
+use db_primitives::fnv1a_64_lower;
+use db_primitives::roaring::RoaringBitmap;
+
+use crate::bm25::Bm25Index;
+use crate::rrf_score;
+
+/// Hybrid multi-modal query request.
+#[derive(Debug, Clone)]
+pub struct HybridQuery {
+    pub branch_id: BranchId,
+    pub snapshot_lsn: Option<u64>,
+    pub filter: MemFilter,
+    pub text_query: Option<String>,
+    pub vector_query: Option<Vec<f32>>,
+    pub graph_seed_ids: Vec<u64>,
+    pub top_k: usize,
+    pub ef_base: usize,
+    pub vec_weight: f32,
+    pub bm25_weight: f32,
+    pub graph_weight: f32,
+    pub recency_half_life_ns: Option<u64>,
+    pub max_tokens: Option<usize>,
+}
+
+impl HybridQuery {
+    pub fn new(branch_id: BranchId, top_k: usize) -> Self {
+        Self {
+            branch_id,
+            snapshot_lsn: None,
+            filter: MemFilter::default(),
+            text_query: None,
+            vector_query: None,
+            graph_seed_ids: Vec::new(),
+            top_k,
+            ef_base: 64,
+            vec_weight: 1.0,
+            bm25_weight: 1.0,
+            graph_weight: 0.25,
+            recency_half_life_ns: None,
+            max_tokens: None,
+        }
+    }
+}
+
+/// Ranked result from the 5-stage hybrid query pipeline.
+#[derive(Debug, Clone)]
+pub struct HybridHit {
+    pub record: Record,
+    pub score: f32,
+    pub vec_rank: Option<usize>,
+    pub bm25_rank: Option<usize>,
+    pub graph_boost: f32,
+}
+
+/// Full query response including optional `MAX_TOKENS` budgeted agent context.
+#[derive(Debug, Clone)]
+pub struct HybridQueryResponse {
+    pub hits: Vec<HybridHit>,
+    pub vector_regime: Option<SearchRegime>,
+    pub compact_context: Option<String>,
+}
+
+/// Computes exponential recency decay in `(0.0, 1.0]` given a half-life in nanoseconds.
+#[inline]
+pub fn recency_decay(now_ns: u64, created_at_ns: u64, half_life_ns: u64) -> f32 {
+    if half_life_ns == 0 || now_ns <= created_at_ns {
+        return 1.0;
+    }
+    let age = (now_ns - created_at_ns) as f64;
+    let half_lives = age / (half_life_ns as f64);
+    (0.5f64.powf(half_lives)) as f32
+}
+
+/// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
+/// and 1-hop graph adjacency.
+pub struct HybridCollection<S: StorageIo + Clone, C: Clock> {
+    shard: ShardEngine<S, C>,
+    clock: C,
+    vec_dim: usize,
+    simd: SimdKernels,
+    vector_index: VectorIndex,
+    bm25_index: Bm25Index,
+    /// Maps `(record_id, lsn)` -> dense `row_idx` in `vector_index` and `bm25_index`.
+    version_to_row: HashMap<(u64, u64), u32>,
+    /// Forward/reverse 1-hop graph weights: `source_id -> Vec<(neighbor_id, weight)>`.
+    graph_adj: HashMap<u64, Vec<(u64, f32)>>,
+    next_row_idx: u32,
+}
+
+impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
+    pub fn open(
+        io: S,
+        clock: C,
+        root: PathBuf,
+        shard_id: u16,
+        main_policy: BranchPolicy,
+        vec_dim: usize,
+    ) -> Result<Self> {
+        let shard = ShardEngine::open(io, clock.clone(), root, shard_id, main_policy)?;
+        let mut col = Self {
+            shard,
+            clock,
+            vec_dim,
+            simd: SimdKernels::detect(),
+            vector_index: VectorIndex::new(vec_dim),
+            bm25_index: Bm25Index::new(),
+            version_to_row: HashMap::new(),
+            graph_adj: HashMap::new(),
+            next_row_idx: 0,
+        };
+        // Hydrate ONLY the WAL-replayed active memtables (across `main` and active child branches)
+        // into heap indexes; flushed `mmap` Segment Bundles (`vec.idx`, `text.bm25`, `graph.csr`)
+        // are scored directly off-heap.
+        for branch_id in col.shard.branch_ids() {
+            let existing: Vec<Record> = col
+                .shard
+                .filter_records(branch_id, &MemFilter::default(), None)?
+                .into_iter()
+                .cloned()
+                .collect();
+            for rec in &existing {
+                col.index_record(rec);
+            }
+        }
+        Ok(col)
+    }
+
+    /// Number of active memtable record versions currently hydrated in heap indexes.
+    pub fn heap_indexed_count(&self) -> usize {
+        self.version_to_row.len()
+    }
+
+    pub fn shard(&self) -> &ShardEngine<S, C> {
+        &self.shard
+    }
+
+    pub fn shard_mut(&mut self) -> &mut ShardEngine<S, C> {
+        &mut self.shard
+    }
+
+    fn index_record(&mut self, record: &Record) {
+        if self.version_to_row.contains_key(&(record.id, record.lsn)) {
+            return;
+        }
+        let row_idx = if let Some(vec) = &record.vector {
+            if self.vec_dim > 0 && vec.len() == self.vec_dim {
+                let idx = self.vector_index.insert(vec);
+                self.next_row_idx = self.next_row_idx.max(idx + 1);
+                idx
+            } else {
+                let idx = self.next_row_idx;
+                self.next_row_idx += 1;
+                idx
+            }
+        } else {
+            let idx = self.next_row_idx;
+            self.next_row_idx += 1;
+            idx
+        };
+
+        if let Some(txt) = &record.text {
+            self.bm25_index.insert(row_idx, txt);
+        }
+
+        for edge in &record.edges {
+            self.graph_adj
+                .entry(record.id)
+                .or_default()
+                .push((edge.target_id, edge.weight));
+            self.graph_adj
+                .entry(edge.target_id)
+                .or_default()
+                .push((record.id, edge.weight));
+        }
+
+        self.version_to_row.insert((record.id, record.lsn), row_idx);
+    }
+
+    /// Durably writes `record` to `branch_id` and updates vector, BM25, and graph indexes.
+    pub fn put(&mut self, branch_id: BranchId, mut record: Record) -> Result<u64> {
+        let lsn = self.shard.put(branch_id, record.clone())?;
+        record.lsn = lsn;
+        self.index_record(&record);
+        Ok(lsn)
+    }
+
+    /// Group-committed batch write to `branch_id` (1 WAL write + 1 `fsync`), then updates
+    /// vector, BM25, and graph indexes.
+    pub fn put_batch(&mut self, branch_id: BranchId, mut records: Vec<Record>) -> Result<u64> {
+        if records.is_empty() {
+            return self.shard.durable_lsn(branch_id);
+        }
+        let end_lsn = self.shard.put_batch(branch_id, records.clone())?;
+        let start_lsn = end_lsn + 1 - (records.len() as u64);
+        for (idx, rec) in records.iter_mut().enumerate() {
+            rec.lsn = start_lsn + (idx as u64);
+            self.index_record(rec);
+        }
+        Ok(end_lsn)
+    }
+
+    pub fn set_exact_scan_threshold(&mut self, threshold: u64) {
+        self.vector_index.set_exact_scan_threshold(threshold);
+    }
+
+    /// Executes the full 5-stage hybrid query pipeline.
+    pub fn query(&self, q: &HybridQuery) -> Result<HybridQueryResponse> {
+        if q.top_k == 0 {
+            return Ok(HybridQueryResponse {
+                hits: Vec::new(),
+                vector_regime: None,
+                compact_context: None,
+            });
+        }
+
+        // Stage 1: Metadata-only MVCC + TTL + RoaringBitmap pre-filter (zero payload decoding).
+        let visible_metas = self
+            .shard
+            .filter_visible_meta(q.branch_id, &q.filter, q.snapshot_lsn)?;
+        if visible_metas.is_empty() {
+            return Ok(HybridQueryResponse {
+                hits: Vec::new(),
+                vector_regime: None,
+                compact_context: q.max_tokens.map(|b| {
+                    BudgetedWriter::new("# agenticdb hits (0)", b).finish(None)
+                }),
+            });
+        }
+
+        let mut mem_allowed_mask = RoaringBitmap::new();
+        let mut mem_row_to_pos: HashMap<u32, usize> = HashMap::new();
+        let mut seg_positions: Vec<usize> = Vec::new();
+        let need_graph = !q.graph_seed_ids.is_empty();
+        let mut id_to_pos: HashMap<u64, usize> = if need_graph {
+            HashMap::with_capacity(visible_metas.len())
+        } else {
+            HashMap::new()
+        };
+
+        for (pos, vis) in visible_metas.iter().enumerate() {
+            match vis.source {
+                RowSource::Memtable { .. } => {
+                    if let Some(&row_idx) = self.version_to_row.get(&(vis.record_id, vis.lsn)) {
+                        mem_allowed_mask.insert(row_idx);
+                        mem_row_to_pos.insert(row_idx, pos);
+                    }
+                }
+                RowSource::Segment { .. } => {
+                    seg_positions.push(pos);
+                }
+            }
+            if need_graph {
+                id_to_pos.insert(vis.record_id, pos);
+            }
+        }
+
+        let candidate_k = q.top_k.saturating_mul(4).max(q.top_k);
+
+        // Stage 2a: Vector search across memtable (3-regime SIMD/HNSW/ACORN) + direct `mmap` `vec.idx`.
+        let mut vector_regime: Option<SearchRegime> = None;
+        let mut vec_hits: Vec<(usize, f32)> = Vec::new();
+        if let Some(vq) = &q.vector_query {
+            if self.vec_dim > 0 && vq.len() == self.vec_dim {
+                if !mem_allowed_mask.is_empty() && !self.vector_index.is_empty() {
+                    let res = self.vector_index.search_filtered(
+                        vq,
+                        &mem_allowed_mask,
+                        candidate_k,
+                        q.ef_base,
+                    );
+                    vector_regime = Some(res.regime);
+                    for (row_idx, score) in res.hits {
+                        if let Some(&pos) = mem_row_to_pos.get(&row_idx) {
+                            vec_hits.push((pos, score));
+                        }
+                    }
+                }
+                if !seg_positions.is_empty() {
+                    // Lazily quantize the query once for 3-tier `1-bit POPCNT` -> `int8` -> `f16` funnel on mmap segments.
+                    let mut query_quant: Option<(Vec<i8>, f32, f32, i32)> = None;
+                    let mut query_bin: Option<Vec<u64>> = None;
+                    let rerank_k = candidate_k.saturating_mul(4).max(32);
+                    let bin_k = rerank_k.saturating_mul(4).max(128);
+
+                    // `seg_positions` is grouped in contiguous `(branch_id, segment_id)` runs with ascending `row_idx`.
+                    let mut si = 0usize;
+                    while si < seg_positions.len() {
+                        let RowSource::Segment {
+                            branch_id: b_id,
+                            segment_id: seg_id,
+                            ..
+                        } = visible_metas[seg_positions[si]].source
+                        else {
+                            si += 1;
+                            continue;
+                        };
+                        let mut run_end = si + 1;
+                        while run_end < seg_positions.len() {
+                            if let RowSource::Segment {
+                                branch_id: nb,
+                                segment_id: nseg,
+                                ..
+                            } = visible_metas[seg_positions[run_end]].source
+                            {
+                                if nb == b_id && nseg == seg_id {
+                                    run_end += 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        let run = &seg_positions[si..run_end];
+                        si = run_end;
+
+                        let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
+                            continue;
+                        };
+                        let Some(vec_reader) = seg.vec_index() else {
+                            continue;
+                        };
+                        if vec_reader.dim != vq.len() {
+                            continue;
+                        }
+                        if vec_reader.has_frozen_hnsw()
+                            && run.len() > db_index::EXACT_SIMD_SCAN_THRESHOLD as usize
+                        {
+                            let mut srows: Vec<u32> = Vec::with_capacity(run.len());
+                            for &pos in run {
+                                if let RowSource::Segment { row_idx, .. } =
+                                    visible_metas[pos].source
+                                {
+                                    srows.push(row_idx);
+                                }
+                            }
+                            if vector_regime.is_none() {
+                                let sel = (srows.len() as f64)
+                                    / (vec_reader.row_count.max(1) as f64);
+                                vector_regime = Some(
+                                    if sel >= db_index::ACORN_SELECTIVITY_THRESHOLD {
+                                        SearchRegime::InlineFilteredHnsw
+                                    } else {
+                                        SearchRegime::AcornTwoHopHnsw
+                                    },
+                                );
+                            }
+                            let hnsw_hits = vec_reader.search_frozen_hnsw(
+                                &srows,
+                                vq,
+                                candidate_k,
+                                q.ef_base,
+                                self.simd.dot_i8,
+                            );
+                            for (hit_row, score) in hnsw_hits {
+                                if let Ok(idx) = srows.binary_search(&hit_row) {
+                                    vec_hits.push((run[idx], score));
+                                }
+                            }
+                            continue;
+                        }
+
+                        if vector_regime.is_none() {
+                            vector_regime = Some(SearchRegime::ExactSimdScan);
+                        }
+
+                        if run.len() > rerank_k {
+                            // Stage 2a-0: Zero-copy 1-bit binary `POPCNT` pre-screen on very large segments.
+                            let int8_candidates: Vec<(u32, usize)> = if run.len() > bin_k {
+                                let q_bin = query_bin.get_or_insert_with(|| {
+                                    let mut words = vec![0u64; vq.len().div_ceil(64)];
+                                    for (i, &x) in vq.iter().enumerate() {
+                                        if x >= 0.0 {
+                                            words[i / 64] |= 1u64 << (i % 64);
+                                        }
+                                    }
+                                    words
+                                });
+                                let mut hamming: Vec<(u32, usize, u32)> =
+                                    Vec::with_capacity(run.len());
+                                for &pos in run {
+                                    if let RowSource::Segment { row_idx, .. } =
+                                        visible_metas[pos].source
+                                    {
+                                        if let Some(dist) =
+                                            vec_reader.hamming_distance_bin(row_idx, q_bin)
+                                        {
+                                            hamming.push((row_idx, pos, dist));
+                                        }
+                                    }
+                                }
+                                if hamming.len() > bin_k {
+                                    hamming.select_nth_unstable_by_key(bin_k, |&(_, _, d)| d);
+                                    hamming.truncate(bin_k);
+                                }
+                                hamming.into_iter().map(|(r, p, _)| (r, p)).collect()
+                            } else {
+                                run.iter()
+                                    .filter_map(|&pos| match visible_metas[pos].source {
+                                        RowSource::Segment { row_idx, .. } => Some((row_idx, pos)),
+                                        _ => None,
+                                    })
+                                    .collect()
+                            };
+
+                            let (q_i8, q_scale, q_center, q_sum) =
+                                query_quant.get_or_insert_with(|| {
+                                    let mut min_val = f32::INFINITY;
+                                    let mut max_val = f32::NEG_INFINITY;
+                                    for &x in vq {
+                                        min_val = min_val.min(x);
+                                        max_val = max_val.max(x);
+                                    }
+                                    if !min_val.is_finite() || !max_val.is_finite() {
+                                        min_val = 0.0;
+                                        max_val = 0.0;
+                                    }
+                                    let range = max_val - min_val;
+                                    let scale = if range <= f32::EPSILON {
+                                        1.0
+                                    } else {
+                                        range / 254.0
+                                    };
+                                    let center = min_val + 127.0 * scale;
+                                    let mut q_vec = Vec::with_capacity(vq.len());
+                                    let mut sum = 0i32;
+                                    for &x in vq {
+                                        let q = ((x - min_val) / scale - 127.0)
+                                            .round()
+                                            .clamp(-127.0, 127.0)
+                                            as i8;
+                                        q_vec.push(q);
+                                        sum += i32::from(q);
+                                    }
+                                    (q_vec, scale, center, sum)
+                                });
+                            // Stage 2a-i: Fast zero-copy SIMD `int8` screening over `POPCNT` survivors.
+                            let mut screened: Vec<(u32, usize, f32)> =
+                                Vec::with_capacity(int8_candidates.len());
+                            for (row_idx, pos) in int8_candidates {
+                                if let Some(approx) = vec_reader.approx_dot_int8(
+                                    row_idx,
+                                    q_i8,
+                                    *q_scale,
+                                    *q_center,
+                                    *q_sum,
+                                    self.simd.dot_i8,
+                                ) {
+                                    screened.push((row_idx, pos, approx));
+                                }
+                            }
+                            if screened.len() > rerank_k {
+                                screened.select_nth_unstable_by(rerank_k, |a, b| {
+                                    b.2.total_cmp(&a.2)
+                                });
+                                screened.truncate(rerank_k);
+                            }
+                            // Stage 2a-ii: Exact `f16` rerank on top-`rerank_k` screened candidates.
+                            for (row_idx, pos, _) in screened {
+                                if let Some(score) = vec_reader.dot_f16_f32(row_idx, vq) {
+                                    vec_hits.push((pos, score));
+                                }
+                            }
+                        } else {
+                            for &pos in run {
+                                if let RowSource::Segment { row_idx, .. } =
+                                    visible_metas[pos].source
+                                {
+                                    if let Some(score) = vec_reader.dot_f16_f32(row_idx, vq) {
+                                        vec_hits.push((pos, score));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                vec_hits.sort_unstable_by(|a, b| {
+                    b.1.total_cmp(&a.1)
+                        .then(visible_metas[a.0].record_id.cmp(&visible_metas[b.0].record_id))
+                });
+                vec_hits.truncate(candidate_k);
+            }
+        }
+
+        // Lazily build per-segment RoaringBitmaps only if BM25 or Graph stages need them.
+        let mut seg_allowed: HashMap<(BranchId, u64), (RoaringBitmap, HashMap<u32, usize>)> =
+            HashMap::new();
+        if !seg_positions.is_empty() && (q.text_query.is_some() || need_graph) {
+            for &pos in &seg_positions {
+                if let RowSource::Segment {
+                    branch_id,
+                    segment_id,
+                    row_idx,
+                } = visible_metas[pos].source
+                {
+                    let entry = seg_allowed.entry((branch_id, segment_id)).or_default();
+                    entry.0.insert(row_idx);
+                    entry.1.insert(row_idx, pos);
+                }
+            }
+        }
+
+        // Stage 2b: Okapi BM25 lexical search across memtable + direct `mmap` `text.bm25`.
+        let mut bm25_hits: Vec<(usize, f32)> = Vec::new();
+        if let Some(tq) = &q.text_query {
+            if !mem_allowed_mask.is_empty() {
+                for (row_idx, score) in
+                    self.bm25_index
+                        .search_filtered(tq, &mem_allowed_mask, candidate_k)
+                {
+                    if let Some(&pos) = mem_row_to_pos.get(&row_idx) {
+                        bm25_hits.push((pos, score));
+                    }
+                }
+            }
+            if !seg_allowed.is_empty() {
+                let query_terms: HashSet<u64> = tq
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| !t.is_empty())
+                    .map(fnv1a_64_lower)
+                    .collect();
+                if !query_terms.is_empty() {
+                    let mut seg_scores: HashMap<usize, f32> = HashMap::new();
+                    let k1 = 1.2f32;
+                    let b = 0.75f32;
+                    for (&(b_id, seg_id), (seg_mask, row_to_pos)) in &seg_allowed {
+                        let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
+                            continue;
+                        };
+                        let Some(bm25) = seg.bm25() else {
+                            continue;
+                        };
+                        let n = (bm25.record_count.max(1)) as f32;
+                        let avgdl = (bm25.avg_doc_len_x100 as f32 / 100.0).max(1.0);
+                        for &term_hash in &query_terms {
+                            let postings = bm25.postings(term_hash);
+                            if postings.is_empty() {
+                                continue;
+                            }
+                            let df = postings.len() as f32;
+                            let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.0);
+                            for (row_idx, tf) in postings {
+                                if !seg_mask.contains(row_idx) {
+                                    continue;
+                                }
+                                let Some(&pos) = row_to_pos.get(&row_idx) else {
+                                    continue;
+                                };
+                                let dl = f32::from(bm25.doc_len(row_idx).unwrap_or(1)).max(1.0);
+                                let tf_f = f32::from(tf);
+                                let term_score = idf * (tf_f * (k1 + 1.0))
+                                    / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                                *seg_scores.entry(pos).or_insert(0.0) += term_score;
+                            }
+                        }
+                    }
+                    bm25_hits.extend(seg_scores);
+                }
+            }
+            bm25_hits.sort_unstable_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then(visible_metas[a.0].record_id.cmp(&visible_metas[b.0].record_id))
+            });
+            bm25_hits.truncate(candidate_k);
+        }
+
+        // Stage 2c: 1-hop graph neighborhood boost across memtable + direct `mmap` `graph.csr`.
+        let mut graph_boosts: HashMap<usize, f32> = HashMap::new();
+        if need_graph {
+            for &seed_id in &q.graph_seed_ids {
+                if let Some(neighbors) = self.graph_adj.get(&seed_id) {
+                    for &(nb_id, weight) in neighbors {
+                        if let Some(&nb_pos) = id_to_pos.get(&nb_id) {
+                            *graph_boosts.entry(nb_pos).or_insert(0.0) += weight * q.graph_weight;
+                        }
+                    }
+                }
+            }
+            for (&(b_id, seg_id), (seg_mask, row_to_pos)) in &seg_allowed {
+                let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
+                    continue;
+                };
+                let Some(csr) = seg.csr() else {
+                    continue;
+                };
+                for &seed_id in &q.graph_seed_ids {
+                    if let Some((seed_row, false)) = seg.find_row_by_id(seed_id) {
+                        for edge in csr
+                            .fwd_edges(seed_row)
+                            .into_iter()
+                            .chain(csr.rev_edges(seed_row))
+                        {
+                            if let Some(&nb_pos) = id_to_pos.get(&edge.target_record_id) {
+                                *graph_boosts.entry(nb_pos).or_insert(0.0) +=
+                                    edge.weight * q.graph_weight;
+                            }
+                        }
+                    } else {
+                        // Seed is external to this segment: scan allowed rows' forward CSR edges.
+                        for row_idx in seg_mask {
+                            let Some(&pos) = row_to_pos.get(&row_idx) else {
+                                continue;
+                            };
+                            for edge in csr.fwd_edges(row_idx) {
+                                if edge.target_record_id == seed_id {
+                                    *graph_boosts.entry(pos).or_insert(0.0) +=
+                                        edge.weight * q.graph_weight;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 3: Reciprocal Rank Fusion (RRF).
+        struct Acc {
+            score: f32,
+            vec_rank: Option<usize>,
+            bm25_rank: Option<usize>,
+            graph_boost: f32,
+        }
+        let mut fused: HashMap<usize, Acc> = HashMap::new();
+
+        for (idx, (pos, _)) in vec_hits.iter().enumerate() {
+            let rank = idx + 1;
+            let entry = fused.entry(*pos).or_insert(Acc {
+                score: 0.0,
+                vec_rank: None,
+                bm25_rank: None,
+                graph_boost: 0.0,
+            });
+            entry.vec_rank = Some(rank);
+            entry.score += rrf_score(rank, q.vec_weight);
+        }
+
+        for (idx, (pos, _)) in bm25_hits.iter().enumerate() {
+            let rank = idx + 1;
+            let entry = fused.entry(*pos).or_insert(Acc {
+                score: 0.0,
+                vec_rank: None,
+                bm25_rank: None,
+                graph_boost: 0.0,
+            });
+            entry.bm25_rank = Some(rank);
+            entry.score += rrf_score(rank, q.bm25_weight);
+        }
+
+        for (pos, boost) in graph_boosts {
+            let entry = fused.entry(pos).or_insert(Acc {
+                score: 0.0,
+                vec_rank: None,
+                bm25_rank: None,
+                graph_boost: 0.0,
+            });
+            entry.graph_boost = boost;
+            entry.score += boost;
+        }
+
+        // Fallback: if neither text, vector, nor graph seeds were supplied, return filtered rows.
+        if fused.is_empty()
+            && q.text_query.is_none()
+            && q.vector_query.is_none()
+            && q.graph_seed_ids.is_empty()
+        {
+            for pos in 0..visible_metas.len().min(candidate_k) {
+                fused.insert(
+                    pos,
+                    Acc {
+                        score: 1.0,
+                        vec_rank: None,
+                        bm25_rank: None,
+                        graph_boost: 0.0,
+                    },
+                );
+            }
+        }
+
+        // Stage 4: Lazy payload materialization (top candidates only) + recency decay + importance.
+        let now_ns = self.clock.now_ns();
+        let mut hits: Vec<HybridHit> = Vec::with_capacity(fused.len());
+        for (pos, acc) in fused {
+            let Some(meta) = visible_metas.get(pos) else {
+                continue;
+            };
+            let Some(rec) = self.shard.materialize_visible(meta)? else {
+                continue;
+            };
+            let decay = q
+                .recency_half_life_ns
+                .map_or(1.0, |hl| recency_decay(now_ns, rec.created_at_ns, hl));
+            let imp = 0.5 + 0.5 * rec.importance.clamp(0.0, 2.0);
+            hits.push(HybridHit {
+                record: rec,
+                score: acc.score * decay * imp,
+                vec_rank: acc.vec_rank,
+                bm25_rank: acc.bm25_rank,
+                graph_boost: acc.graph_boost,
+            });
+        }
+
+        hits.sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then(a.record.id.cmp(&b.record.id))
+        });
+        hits.truncate(q.top_k);
+
+        // Stage 5: Optional MAX_TOKENS compact agent context projection.
+        let compact_context = q.max_tokens.map(|budget| {
+            let mut writer = BudgetedWriter::new("# agenticdb hits", budget);
+            let mut omitted = 0usize;
+            for hit in &hits {
+                let snippet = hit.record.text.as_deref().unwrap_or("");
+                let line = format!("{:.4} | {} | {}", hit.score, hit.record.id, snippet);
+                if !writer.push_line(&line) {
+                    omitted += 1;
+                }
+            }
+            let footer = (omitted > 0).then(|| format!("... ({omitted} more hits omitted)"));
+            writer.finish(footer.as_deref())
+        });
+
+        Ok(HybridQueryResponse {
+            hits,
+            vector_regime,
+            compact_context,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use db_core::{branch_flags, AttrVal, Edge, MemoryStorageIo, MockClock, MAIN_BRANCH_ID};
+
+    use super::*;
+
+    fn prod_policy() -> BranchPolicy {
+        BranchPolicy {
+            branch_id: MAIN_BRANCH_ID,
+            parent_branch_id: MAIN_BRANCH_ID,
+            fork_lsn: 0,
+            created_at_ns: 1_000,
+            expires_at_ns: 0,
+            tombstone_retention_ns: 0,
+            flags: branch_flags::PROTECTED_PROD,
+        }
+    }
+
+    #[test]
+    fn five_stage_hybrid_pipeline_fuses_vector_bm25_graph_decay_and_budget() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(10_000));
+        let mut col =
+            HybridCollection::open(io, Arc::clone(&clock), PathBuf::from("/hybrid"), 0, prod_policy(), 4)
+                .expect("open");
+
+        let make_rec = |id: u64, created_at_ns: u64, text: &str, vec: Vec<f32>, edge: Option<u64>| {
+            let mut rec = Record {
+                id,
+                lsn: 0,
+                tenant_id: 1,
+                agent_id: 42,
+                session_id: 1,
+                created_at_ns,
+                expires_at_ns: 0,
+                importance: 1.0,
+                attrs: Default::default(),
+                text: Some(text.to_string()),
+                vector: Some(vec),
+                edges: Default::default(),
+                blob_ref: None,
+            };
+            rec.attrs.push((1, AttrVal::Str("memory".into())));
+            if let Some(target) = edge {
+                rec.edges.push(Edge {
+                    target_id: target,
+                    kind: 1,
+                    weight: 1.0,
+                });
+            }
+            rec
+        };
+
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(1, 9_500, "agenticdb wal crash recovery", vec![1.0, 0.0, 0.0, 0.0], Some(99)),
+        )
+        .unwrap();
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(2, 1_000, "agenticdb wal crash recovery", vec![1.0, 0.0, 0.0, 0.0], None),
+        )
+        .unwrap();
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(3, 9_900, "unrelated cooking recipe", vec![0.0, 0.0, 0.0, 1.0], None),
+        )
+        .unwrap();
+
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, 3);
+        q.filter.tenant_id = Some(1);
+        q.text_query = Some("wal recovery".into());
+        q.vector_query = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        q.graph_seed_ids = vec![99];
+        q.recency_half_life_ns = Some(2_000);
+        q.max_tokens = Some(128);
+
+        let resp = col.query(&q).expect("query");
+        assert_eq!(resp.vector_regime, Some(SearchRegime::ExactSimdScan));
+        assert_eq!(resp.hits[0].record.id, 1);
+        assert!(resp.hits[0].score > resp.hits[1].score);
+        assert!(resp.hits[0].graph_boost > 0.0);
+        let ctx = resp.compact_context.expect("compact context");
+        assert!(ctx.contains("# agenticdb hits"));
+        assert!(ctx.contains("agenticdb wal crash recovery"));
+    }
+
+    #[test]
+    fn hybrid_query_spans_flushed_mmap_segments_and_survives_reboot() {
+        use db_core::OsStorageIo;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agenticdb_hybrid_mmap_reboot_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let clock = Arc::new(MockClock::new(20_000));
+        let mut col = HybridCollection::open(
+            OsStorageIo,
+            Arc::clone(&clock),
+            dir.clone(),
+            0,
+            prod_policy(),
+            4,
+        )
+        .expect("open initial");
+
+        let make_rec = |id: u64, created_at_ns: u64, text: &str, vec: Vec<f32>, edge: Option<u64>| {
+            let mut rec = Record {
+                id,
+                lsn: 0,
+                tenant_id: 1,
+                agent_id: 7,
+                session_id: 9,
+                created_at_ns,
+                expires_at_ns: 0,
+                importance: 1.0,
+                attrs: Default::default(),
+                text: Some(text.to_string()),
+                vector: Some(vec),
+                edges: Default::default(),
+                blob_ref: None,
+            };
+            rec.attrs.push((1, AttrVal::Str("memory".into())));
+            if let Some(target) = edge {
+                rec.edges.push(Edge {
+                    target_id: target,
+                    kind: 1,
+                    weight: 1.0,
+                });
+            }
+            rec
+        };
+
+        // Write 2 records and flush them to an immutable mmap Segment Bundle.
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(1, 19_000, "flushed mmap segment vector", vec![1.0, 0.0, 0.0, 0.0], Some(50)),
+        )
+        .unwrap();
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(2, 18_000, "stale flushed version", vec![0.0, 1.0, 0.0, 0.0], None),
+        )
+        .unwrap();
+        let seg_ref = col
+            .shard_mut()
+            .flush_memtable(MAIN_BRANCH_ID)
+            .unwrap()
+            .expect("flushed segment");
+        assert_eq!(seg_ref.record_count, 2);
+        assert_eq!(col.shard().segments(MAIN_BRANCH_ID).unwrap().len(), 1);
+
+        // Post-flush writes: shadow record 2 and add memtable-only record 3.
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(2, 19_500, "updated memtable vector", vec![0.9, 0.1, 0.0, 0.0], None),
+        )
+        .unwrap();
+        col.put(
+            MAIN_BRANCH_ID,
+            make_rec(3, 19_800, "fresh memtable segment", vec![0.8, 0.2, 0.0, 0.0], None),
+        )
+        .unwrap();
+
+        // Drop and reopen from disk to verify full reboot hydration from mmap segments + WAL tail.
+        drop(col);
+        let reopened = HybridCollection::open(
+            OsStorageIo,
+            Arc::clone(&clock),
+            dir.clone(),
+            0,
+            prod_policy(),
+            4,
+        )
+        .expect("reopen");
+
+        assert_eq!(reopened.shard().segments(MAIN_BRANCH_ID).unwrap().len(), 1);
+        // Cold boot must NOT hydrate flushed mmap segments into heap indexes (only the 2 WAL-replayed memtable records).
+        assert_eq!(reopened.heap_indexed_count(), 2);
+
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, 5);
+        q.filter.tenant_id = Some(1);
+        q.filter.attrs.push((1, AttrVal::Str("memory".into())));
+        q.text_query = Some("segment vector".into());
+        q.vector_query = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        q.graph_seed_ids = vec![50];
+        q.max_tokens = Some(256);
+
+        let resp = reopened.query(&q).expect("reboot hybrid query");
+        assert_eq!(resp.hits.len(), 3);
+        // Record 1 is scored directly from mmap vec.idx + text.bm25 + graph.csr (zero heap hydration).
+        assert_eq!(resp.hits[0].record.id, 1);
+        assert_eq!(resp.hits[0].vec_rank, Some(1));
+        assert!(resp.hits[0].bm25_rank.is_some());
+        assert!(resp.hits[0].graph_boost > 0.0);
+        // Record 2 must reflect its post-flush memtable update, not the shadowed flushed version.
+        let hit2 = resp.hits.iter().find(|h| h.record.id == 2).expect("hit 2");
+        assert_eq!(hit2.record.text.as_deref(), Some("updated memtable vector"));
+        // Record 3 comes from the WAL-replayed memtable.
+        assert!(resp.hits.iter().any(|h| h.record.id == 3));
+        let ctx = resp.compact_context.expect("compact context");
+        assert!(ctx.contains("flushed mmap segment vector"));
+        assert!(ctx.contains("updated memtable vector"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frozen_hnsw_vec_segment_high_recall_and_crc32_verification() {
+        use db_core::{encode_vec_file, VecRowInput, VecSegmentReader};
+
+        let dim = 64usize;
+        let n = 600usize;
+        let make_vec = |seed: u64| -> Vec<f32> {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut v = Vec::with_capacity(dim);
+            let mut norm_sq = 0.0f32;
+            for _ in 0..dim {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let val = (((x >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                norm_sq += val * val;
+                v.push(val);
+            }
+            let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+            for e in &mut v {
+                *e *= inv;
+            }
+            v
+        };
+
+        let mut index = VectorIndex::new(dim);
+        let mut raw_vecs = Vec::with_capacity(n);
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = make_vec((i as u64) + 1);
+            index.insert(&v);
+            rows.push(VecRowInput::from_f32_slice(Some(&v), dim));
+            raw_vecs.push(v);
+        }
+
+        let mut vec_bytes = encode_vec_file(dim as u16, &rows).expect("encode vec.idx");
+        let tail = index.export_frozen_hnsw_tail();
+        vec_bytes.extend_from_slice(&tail);
+
+        let reader = VecSegmentReader::from_bytes(vec_bytes.clone()).expect("open frozen vec.idx");
+        assert!(reader.has_frozen_hnsw());
+
+        // 50% selectivity (even rows) -> verify >= 90% Recall@10 via zero-copy CSR HNSW.
+        let allowed: Vec<u32> = (0..n as u32).step_by(2).collect();
+        let query = make_vec(9_999);
+        let simd = SimdKernels::detect();
+        let hits = reader.search_frozen_hnsw(&allowed, &query, 10, 64, simd.dot_i8);
+        assert_eq!(hits.len(), 10);
+
+        let mut truth: Vec<(u32, f32)> = allowed
+            .iter()
+            .map(|&id| {
+                let dot: f32 = raw_vecs[id as usize]
+                    .iter()
+                    .zip(query.iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
+                (id, dot)
+            })
+            .collect();
+        truth.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let top10: HashSet<u32> = truth.iter().take(10).map(|(id, _)| *id).collect();
+        let overlap = hits.iter().filter(|(id, _)| top10.contains(id)).count();
+        assert!(
+            overlap >= 9,
+            "expected frozen HNSW recall@10 >= 0.90, got {overlap}/10"
+        );
+
+        // Tampering with a byte inside the frozen HNSW tail must fail CRC32 validation.
+        let mut tampered = vec_bytes;
+        let tamper_idx = tampered.len() - 8;
+        tampered[tamper_idx] ^= 0xFF;
+        assert!(VecSegmentReader::from_bytes(tampered).is_err());
+    }
+}

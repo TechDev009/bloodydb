@@ -1,0 +1,668 @@
+//! Three-regime filtered vector executor:
+//! 1. Exact SIMD `int8` scan (`K <= 2_000`) -> 100% recall
+//! 2. Inline-filtered HNSW (`K > 2_000 && selectivity >= 0.05`)
+//! 3. ACORN-style 2-hop filtered HNSW (`K > 2_000 && selectivity < 0.05`)
+//!
+//! All regimes finish with exact `f16` top-4k reranking.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+
+use db_primitives::roaring::RoaringBitmap;
+
+use crate::quant::{encode_f16_vec, BinaryVec, QuantizedInt8};
+use crate::simd::SimdKernels;
+
+pub const EXACT_SIMD_SCAN_THRESHOLD: u64 = 2_000;
+pub const ACORN_SELECTIVITY_THRESHOLD: f64 = 0.05;
+
+const M_MAX: usize = 16;
+const M_MAX0: usize = 32;
+const EF_CONSTRUCTION: usize = 64;
+const EF_MAX: usize = 512;
+const M_2HOP_CAP: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchRegime {
+    ExactSimdScan,
+    InlineFilteredHnsw,
+    AcornTwoHopHnsw,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    /// Sorted descending by exact `f16` reranked similarity score.
+    pub hits: Vec<(u32, f32)>,
+    pub regime: SearchRegime,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScoredNode {
+    id: u32,
+    score: f32,
+}
+
+impl PartialEq for ScoredNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.score.to_bits() == other.score.to_bits()
+    }
+}
+impl Eq for ScoredNode {}
+
+/// Max-heap ordering (highest similarity score first).
+impl Ord for ScoredNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score.total_cmp(&other.score)
+    }
+}
+impl PartialOrd for ScoredNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Min-heap wrapper (lowest similarity score at top, for maintaining top-ef results).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MinScoredNode(ScoredNode);
+
+impl Ord for MinScoredNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.score.total_cmp(&self.0.score)
+    }
+}
+impl PartialOrd for MinScoredNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// In-memory shard-local vector index supporting 3-tier quantization and 3-regime filtered search.
+pub struct VectorIndex {
+    dim: usize,
+    kernels: SimdKernels,
+    int8_arena: Vec<QuantizedInt8>,
+    bin_arena: Vec<BinaryVec>,
+    f16_arena: Vec<Vec<u16>>,
+    layer0: Vec<Vec<u32>>,
+    upper_layers: Vec<HashMap<u32, Vec<u32>>>,
+    entry_point: Option<u32>,
+    rng_state: u64,
+    /// Optional override for testing HNSW/ACORN regimes on smaller synthetic datasets.
+    exact_scan_threshold: u64,
+}
+
+impl VectorIndex {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            kernels: SimdKernels::detect(),
+            int8_arena: Vec::new(),
+            bin_arena: Vec::new(),
+            f16_arena: Vec::new(),
+            layer0: Vec::new(),
+            upper_layers: Vec::new(),
+            entry_point: None,
+            rng_state: 0x243F_6A88_85A3_08D3,
+            exact_scan_threshold: EXACT_SIMD_SCAN_THRESHOLD,
+        }
+    }
+
+    /// Allows tests to lower the exact-scan cutoff to exercise HNSW/ACORN on small graphs.
+    pub fn with_exact_scan_threshold(mut self, threshold: u64) -> Self {
+        self.exact_scan_threshold = threshold;
+        self
+    }
+
+    pub fn set_exact_scan_threshold(&mut self, threshold: u64) {
+        self.exact_scan_threshold = threshold;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.int8_arena.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.int8_arena.is_empty()
+    }
+
+    #[inline]
+    pub fn simd_backend(&self) -> &'static str {
+        self.kernels.backend_name
+    }
+
+    fn next_rand_f64(&mut self) -> f64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn sample_level(&mut self) -> usize {
+        let r = self.next_rand_f64().max(1e-12);
+        let ml = 1.0 / (M_MAX as f64).ln();
+        (-r.ln() * ml).floor() as usize
+    }
+
+    #[inline]
+    fn score_i8(&self, q: &QuantizedInt8, doc_id: u32) -> f32 {
+        let d = &self.int8_arena[doc_id as usize];
+        let raw = (self.kernels.dot_i8)(&q.data, &d.data);
+        q.reconstruct_dot(d, raw)
+    }
+
+    /// Inserts `vec` (assumed L2-normalized for cosine similarity) and returns its dense `row_idx`.
+    pub fn insert(&mut self, vec: &[f32]) -> u32 {
+        assert_eq!(vec.len(), self.dim, "vector dimension mismatch");
+        let id = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
+        let q = QuantizedInt8::from_f32(vec);
+        let b = BinaryVec::from_f32(vec);
+        let f16_v = encode_f16_vec(vec);
+
+        self.int8_arena.push(q);
+        self.bin_arena.push(b);
+        self.f16_arena.push(f16_v);
+        self.layer0.push(Vec::new());
+
+        let level = self.sample_level();
+        while self.upper_layers.len() < level {
+            self.upper_layers.push(HashMap::new());
+        }
+
+        let Some(mut curr) = self.entry_point else {
+            self.entry_point = Some(id);
+            for layer_map in self.upper_layers.iter_mut().take(level) {
+                layer_map.insert(id, Vec::new());
+            }
+            return id;
+        };
+
+        let q_clone = self.int8_arena[id as usize].clone();
+        let top_level = self.upper_layers.len();
+
+        // Greedy descent on upper layers above `level`.
+        for l in (level..top_level).rev() {
+            curr = self.greedy_search_upper(&q_clone, curr, l);
+        }
+
+        // Link on layers `min(level, top_level)` down to 1.
+        for l in (0..level.min(top_level)).rev() {
+            let neighbors = self.search_layer_unfiltered(&q_clone, curr, EF_CONSTRUCTION, Some(l));
+            let selected: Vec<u32> = neighbors.iter().take(M_MAX).map(|n| n.id).collect();
+            if let Some(best) = neighbors.first() {
+                curr = best.id;
+            }
+            self.upper_layers[l].insert(id, selected.clone());
+            for nb in selected {
+                let mut adj = std::mem::take(self.upper_layers[l].entry(nb).or_default());
+                if !adj.contains(&id) {
+                    adj.push(id);
+                    if adj.len() > M_MAX {
+                        self.prune_neighbors(nb, &mut adj, M_MAX);
+                    }
+                }
+                self.upper_layers[l].insert(nb, adj);
+            }
+        }
+
+        // Link on Layer 0.
+        let l0_candidates = self.search_layer_unfiltered(&q_clone, curr, EF_CONSTRUCTION, None);
+        let selected_l0: Vec<u32> = l0_candidates.iter().take(M_MAX0).map(|n| n.id).collect();
+        self.layer0[id as usize] = selected_l0.clone();
+        for nb in selected_l0 {
+            let mut adj = std::mem::take(&mut self.layer0[nb as usize]);
+            if !adj.contains(&id) {
+                adj.push(id);
+                if adj.len() > M_MAX0 {
+                    self.prune_neighbors(nb, &mut adj, M_MAX0);
+                }
+            }
+            self.layer0[nb as usize] = adj;
+        }
+
+        if level > top_level {
+            self.entry_point = Some(id);
+        }
+        id
+    }
+
+    fn prune_neighbors(&self, center: u32, adj: &mut Vec<u32>, max_deg: usize) {
+        let q = &self.int8_arena[center as usize];
+        adj.sort_unstable_by(|&a, &b| {
+            self.score_i8(q, b).total_cmp(&self.score_i8(q, a))
+        });
+        adj.truncate(max_deg);
+    }
+
+    fn neighbors_at(&self, id: u32, upper_layer: Option<usize>) -> &[u32] {
+        match upper_layer {
+            None => &self.layer0[id as usize],
+            Some(l) => self.upper_layers[l]
+                .get(&id)
+                .map_or(&[], Vec::as_slice),
+        }
+    }
+
+    fn greedy_search_upper(&self, q: &QuantizedInt8, mut curr: u32, layer: usize) -> u32 {
+        let mut curr_score = self.score_i8(q, curr);
+        loop {
+            let mut improved = false;
+            for &nb in self.neighbors_at(curr, Some(layer)) {
+                let s = self.score_i8(q, nb);
+                if s > curr_score {
+                    curr = nb;
+                    curr_score = s;
+                    improved = true;
+                }
+            }
+            if !improved {
+                return curr;
+            }
+        }
+    }
+
+    fn search_layer_unfiltered(
+        &self,
+        q: &QuantizedInt8,
+        entry: u32,
+        ef: usize,
+        upper_layer: Option<usize>,
+    ) -> Vec<ScoredNode> {
+        let mut visited = bitset_new(self.len());
+        let mut candidates: BinaryHeap<ScoredNode> = BinaryHeap::new();
+        let mut results: BinaryHeap<MinScoredNode> = BinaryHeap::new();
+
+        let entry_score = self.score_i8(q, entry);
+        bitset_test_and_set(&mut visited, entry);
+        let start = ScoredNode {
+            id: entry,
+            score: entry_score,
+        };
+        candidates.push(start);
+        results.push(MinScoredNode(start));
+
+        while let Some(curr) = candidates.pop() {
+            if let Some(worst) = results.peek() {
+                if results.len() >= ef && curr.score < worst.0.score {
+                    break;
+                }
+            }
+            for &nb in self.neighbors_at(curr.id, upper_layer) {
+                if !bitset_test_and_set(&mut visited, nb) {
+                    continue;
+                }
+                let s = self.score_i8(q, nb);
+                let should_push = results.len() < ef
+                    || results.peek().is_none_or(|worst| s > worst.0.score);
+                if should_push {
+                    let node = ScoredNode { id: nb, score: s };
+                    candidates.push(node);
+                    results.push(MinScoredNode(node));
+                    if results.len() > ef {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<ScoredNode> = results.into_iter().map(|m| m.0).collect();
+        out.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+
+    /// Executes the three-regime cost-based filtered vector search with exact `f16` top-4k reranking.
+    pub fn search_filtered(
+        &self,
+        query: &[f32],
+        allowed_mask: &RoaringBitmap,
+        k: usize,
+        ef_base: usize,
+    ) -> SearchResult {
+        assert_eq!(query.len(), self.dim, "query dimension mismatch");
+        if k == 0 || allowed_mask.is_empty() || self.is_empty() {
+            return SearchResult {
+                hits: Vec::new(),
+                regime: SearchRegime::ExactSimdScan,
+            };
+        }
+
+        let q_i8 = QuantizedInt8::from_f32(query);
+        let cardinality = allowed_mask.len();
+        let selectivity = (cardinality as f64) / (self.len() as f64);
+        let rerank_k = (k.saturating_mul(4)).max(k);
+
+        let (regime, prelim) = if cardinality <= self.exact_scan_threshold {
+            (
+                SearchRegime::ExactSimdScan,
+                self.exact_simd_scan(&q_i8, allowed_mask, rerank_k),
+            )
+        } else if selectivity >= ACORN_SELECTIVITY_THRESHOLD {
+            let ef = compute_dynamic_ef(k, selectivity, ef_base);
+            (
+                SearchRegime::InlineFilteredHnsw,
+                self.hnsw_filtered_search(&q_i8, allowed_mask, ef, false),
+            )
+        } else {
+            let ef = compute_dynamic_ef(k, selectivity, ef_base);
+            (
+                SearchRegime::AcornTwoHopHnsw,
+                self.hnsw_filtered_search(&q_i8, allowed_mask, ef, true),
+            )
+        };
+
+        // Stage 2: Exact `f16` reranking over top-4k candidates.
+        let mut reranked: Vec<(u32, f32)> = prelim
+            .into_iter()
+            .take(rerank_k)
+            .map(|n| {
+                let exact = (self.kernels.dot_f16_f32)(&self.f16_arena[n.id as usize], query);
+                (n.id, exact)
+            })
+            .collect();
+        reranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        reranked.truncate(k);
+
+        SearchResult {
+            hits: reranked,
+            regime,
+        }
+    }
+
+    fn exact_simd_scan(
+        &self,
+        q_i8: &QuantizedInt8,
+        allowed_mask: &RoaringBitmap,
+        limit: usize,
+    ) -> Vec<ScoredNode> {
+        let mut heap: BinaryHeap<MinScoredNode> = BinaryHeap::with_capacity(limit + 1);
+        let n = self.len() as u32;
+        for row_idx in allowed_mask {
+            if row_idx >= n {
+                continue;
+            }
+            let score = self.score_i8(q_i8, row_idx);
+            if heap.len() < limit || heap.peek().is_none_or(|w| score > w.0.score) {
+                heap.push(MinScoredNode(ScoredNode { id: row_idx, score }));
+                if heap.len() > limit {
+                    heap.pop();
+                }
+            }
+        }
+        let mut out: Vec<ScoredNode> = heap.into_iter().map(|m| m.0).collect();
+        out.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+
+    fn hnsw_filtered_search(
+        &self,
+        q_i8: &QuantizedInt8,
+        allowed_mask: &RoaringBitmap,
+        ef: usize,
+        acorn_two_hop: bool,
+    ) -> Vec<ScoredNode> {
+        let Some(mut curr) = self.entry_point else {
+            return Vec::new();
+        };
+
+        for l in (0..self.upper_layers.len()).rev() {
+            curr = self.greedy_search_upper(q_i8, curr, l);
+        }
+
+        let n_nodes = self.len();
+        let mut visited = bitset_new(n_nodes);
+        let mut allowed_bits = bitset_new(n_nodes);
+        for id in allowed_mask.iter() {
+            if (id as usize) < n_nodes {
+                bitset_test_and_set(&mut allowed_bits, id);
+            }
+        }
+
+        let mut candidates: BinaryHeap<ScoredNode> = BinaryHeap::new();
+        let mut results: BinaryHeap<MinScoredNode> = BinaryHeap::new();
+
+        // Seed traversal with descended entry point + up to 4 predicate-matching anchors
+        // so sparse ACORN predicate islands are always reachable.
+        let mut seeds: Vec<u32> = Vec::with_capacity(5);
+        seeds.push(curr);
+        if acorn_two_hop {
+            let step = (allowed_mask.len() / 4).max(1);
+            for (idx, id) in allowed_mask.iter().enumerate() {
+                if (idx as u64).is_multiple_of(step) && (id as usize) < n_nodes {
+                    seeds.push(id);
+                    if seeds.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for seed in seeds {
+            if !bitset_test_and_set(&mut visited, seed) {
+                continue;
+            }
+            let s = self.score_i8(q_i8, seed);
+            let node = ScoredNode { id: seed, score: s };
+            candidates.push(node);
+            if bitset_contains(&allowed_bits, seed) {
+                results.push(MinScoredNode(node));
+            }
+        }
+
+        while let Some(u) = candidates.pop() {
+            if let Some(worst) = results.peek() {
+                if results.len() >= ef && u.score < worst.0.score {
+                    break;
+                }
+            }
+
+            let mut two_hop_used = 0usize;
+            for &v in &self.layer0[u.id as usize] {
+                if !bitset_test_and_set(&mut visited, v) {
+                    continue;
+                }
+                if bitset_contains(&allowed_bits, v) {
+                    let s = self.score_i8(q_i8, v);
+                    if results.len() < ef || results.peek().is_none_or(|w| s > w.0.score) {
+                        let node = ScoredNode { id: v, score: s };
+                        candidates.push(node);
+                        results.push(MinScoredNode(node));
+                        if results.len() > ef {
+                            results.pop();
+                        }
+                    }
+                } else if acorn_two_hop && two_hop_used < M_2HOP_CAP {
+                    // ACORN 2-hop bridge: skip distance on filtered-out `v`, inspect `v`'s neighbors.
+                    for &w in &self.layer0[v as usize] {
+                        if two_hop_used >= M_2HOP_CAP {
+                            break;
+                        }
+                        if !bitset_contains(&allowed_bits, w) || !bitset_test_and_set(&mut visited, w) {
+                            continue;
+                        }
+                        two_hop_used += 1;
+                        let s = self.score_i8(q_i8, w);
+                        if results.len() < ef || results.peek().is_none_or(|wr| s > wr.0.score) {
+                            let node = ScoredNode { id: w, score: s };
+                            candidates.push(node);
+                            results.push(MinScoredNode(node));
+                            if results.len() > ef {
+                                results.pop();
+                            }
+                        }
+                    }
+                } else {
+                    // Inline filtered HNSW: keep `v` as a bridge candidate without adding to results.
+                    let s = self.score_i8(q_i8, v);
+                    if results.len() < ef || results.peek().is_none_or(|w| s > w.0.score) {
+                        candidates.push(ScoredNode { id: v, score: s });
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<ScoredNode> = results.into_iter().map(|m| m.0).collect();
+        out.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+
+    /// Exports the HNSW graph as a canonical `"HNSW"` CSR tail with trailing CRC32,
+    /// byte-for-byte compatible with Blood's `export_frozen_vec_idx` and `VecSegmentReader`.
+    pub fn export_frozen_hnsw_tail(&self) -> Vec<u8> {
+        let node_count = self.layer0.len();
+        let total_l0_edges: usize = self.layer0.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(16 + (node_count + 1) * 4 + total_l0_edges * 4 + 64);
+
+        out.extend_from_slice(b"HNSW");
+        let ep = self.entry_point.unwrap_or(u32::MAX);
+        out.extend_from_slice(&ep.to_le_bytes());
+        out.extend_from_slice(&(node_count as u32).to_le_bytes());
+        out.extend_from_slice(&(self.upper_layers.len() as u32).to_le_bytes());
+
+        let mut cursor = 0u32;
+        for adj in &self.layer0 {
+            out.extend_from_slice(&cursor.to_le_bytes());
+            cursor += adj.len() as u32;
+        }
+        out.extend_from_slice(&cursor.to_le_bytes());
+
+        for adj in &self.layer0 {
+            for &nb in adj {
+                out.extend_from_slice(&nb.to_le_bytes());
+            }
+        }
+
+        for layer in &self.upper_layers {
+            let mut keys: Vec<u32> = layer.keys().copied().collect();
+            keys.sort_unstable();
+            out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+            for nid in keys {
+                let nbs = &layer[&nid];
+                out.extend_from_slice(&nid.to_le_bytes());
+                out.extend_from_slice(&(nbs.len() as u32).to_le_bytes());
+                for &nb in nbs {
+                    out.extend_from_slice(&nb.to_le_bytes());
+                }
+            }
+        }
+
+        let crc = db_primitives::checksum_crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+}
+
+#[inline]
+fn bitset_new(n: usize) -> Vec<u64> {
+    vec![0u64; n.div_ceil(64)]
+}
+
+#[inline]
+fn bitset_test_and_set(bs: &mut [u64], id: u32) -> bool {
+    let idx = id as usize;
+    let word = idx >> 6;
+    let mask = 1u64 << (idx & 63);
+    if (bs[word] & mask) != 0 {
+        return false;
+    }
+    bs[word] |= mask;
+    true
+}
+
+#[inline]
+fn bitset_contains(bs: &[u64], id: u32) -> bool {
+    let idx = id as usize;
+    let word = idx >> 6;
+    word < bs.len() && (bs[word] & (1u64 << (idx & 63))) != 0
+}
+
+#[inline]
+fn compute_dynamic_ef(k: usize, selectivity: f64, ef_base: usize) -> usize {
+    let scaled = ((k as f64) / selectivity.max(1e-4).powf(0.6)).ceil() as usize;
+    scaled.max(ef_base).min(EF_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn normalized_vec(seed: u64, dim: usize) -> Vec<f32> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut v = Vec::with_capacity(dim);
+        let mut norm_sq = 0.0f32;
+        for _ in 0..dim {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let val = (((x >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            norm_sq += val * val;
+            v.push(val);
+        }
+        let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+        for e in &mut v {
+            *e *= inv;
+        }
+        v
+    }
+
+    #[test]
+    fn three_regimes_dispatch_and_high_recall() {
+        let dim = 64;
+        // Lower exact-scan threshold to 20 so we test all 3 regimes on 600 vectors quickly.
+        let mut index = VectorIndex::new(dim).with_exact_scan_threshold(20);
+        let mut raw_vecs = Vec::with_capacity(600);
+        for i in 0..600u64 {
+            let v = normalized_vec(i + 1, dim);
+            index.insert(&v);
+            raw_vecs.push(v);
+        }
+
+        let query = normalized_vec(9_999, dim);
+
+        // Regime 1: Exact SIMD scan (K = 15 <= 20) -> 100% exact recall.
+        let mask_small: RoaringBitmap = (0..15u32).collect();
+        let res1 = index.search_filtered(&query, &mask_small, 5, 64);
+        assert_eq!(res1.regime, SearchRegime::ExactSimdScan);
+        assert_eq!(res1.hits.len(), 5);
+
+        // Regime 2: Inline Filtered HNSW (K = 200, selectivity = 33% >= 5%).
+        let mask_med: RoaringBitmap = (0..600u32).step_by(3).collect();
+        let res2 = index.search_filtered(&query, &mask_med, 10, 64);
+        assert_eq!(res2.regime, SearchRegime::InlineFilteredHnsw);
+        assert_eq!(res2.hits.len(), 10);
+
+        // Regime 3: ACORN 2-Hop Fallback (K = 24, selectivity = 4% < 5%).
+        let mask_sparse: RoaringBitmap = (0..600u32).step_by(25).collect();
+        assert_eq!(mask_sparse.len(), 24);
+        let res3 = index.search_filtered(&query, &mask_sparse, 10, 64);
+        assert_eq!(res3.regime, SearchRegime::AcornTwoHopHnsw);
+        assert_eq!(res3.hits.len(), 10);
+
+        // Verify recall@10 on ACORN regime against brute-force ground truth.
+        let mut truth: Vec<(u32, f32)> = mask_sparse
+            .iter()
+            .map(|id| {
+                let dot: f32 = raw_vecs[id as usize]
+                    .iter()
+                    .zip(query.iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
+                (id, dot)
+            })
+            .collect();
+        truth.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let top10_truth: HashSet<u32> = truth.iter().take(10).map(|(id, _)| *id).collect();
+        let overlap = res3
+            .hits
+            .iter()
+            .filter(|(id, _)| top10_truth.contains(id))
+            .count();
+        assert!(
+            overlap >= 9,
+            "expected ACORN recall@10 >= 0.90, got {overlap}/10"
+        );
+    }
+}

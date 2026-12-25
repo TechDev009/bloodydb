@@ -1,0 +1,294 @@
+namespace agenticdb.quant;
+
+/// Converts `f32` to its IEEE-754 `u32` bit representation via `bind.Pack` (zero unsafe).
+pub fn f32_to_bits(val: f32) -> u32 {
+    let v: Vec<u8> = Vec.with_capacity(4u64)
+    bind.Pack.pack(val, mut v.items)
+    agenticdb.primitives.read_u32_le(v, 0u64) ?? 0u32
+}
+
+/// Converts IEEE-754 `u32` bits back to `f32` via `bind.Pack` (zero unsafe).
+pub fn f32_from_bits(bits: u32) -> f32 {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(bits)
+    let r = bind.reader_with_budget(0u64, 64u64, 64u64)
+    try {
+        bind.Pack.unpack<f32>(b.view_of(), mut r)?
+    } catch {
+        _ => 0.0f32,
+    }
+}
+
+/// Pure-Blood IEEE-754 `f32 -> f16` conversion (bit-identical to Rust `db_index::quant::f32_to_f16_bits`).
+@overflow(wrap)
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = f32_to_bits(val)
+    let sign = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32()
+    let frac = bits & 0x007FFFFFu32
+
+    if exp == 0xFFi32 {
+        let nan_bit: u16 = if frac != 0u32 { 0x0200u16 } else { 0u16 }
+        return sign | 0x7C00u16 | nan_bit
+    }
+    let new_exp = exp - 127i32 + 15i32
+    if new_exp >= 31i32 {
+        return sign | 0x7C00u16
+    }
+    if new_exp <= 0i32 {
+        if new_exp < -10i32 {
+            return sign
+        }
+        let shift = (1i32 - new_exp + 13i32).to_u32()
+        let mant = (frac | 0x00800000u32) >> shift
+        return sign | mant.to_u16()
+    }
+    sign | (new_exp.to_u16() << 10u16) | ((frac >> 13u32).to_u16())
+}
+
+/// Exact zero-allocation IEEE-754 `f16 -> f32` decoding (bit-identical to Rust `f16_bits_to_f32`).
+@overflow(wrap)
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let neg = (h & 0x8000u16) != 0u16
+    let exp = ((h >> 10u16) & 0x1Fu16).to_u32()
+    let frac = (h & 0x03FFu16).to_u32()
+
+    if exp == 0u32 {
+        if frac == 0u32 {
+            return if neg { -0.0f32 } else { 0.0f32 }
+        }
+        let val = frac.to_f32() * 0.000000059604644775390625f32 // 2^-24
+        return if neg { 0.0f32 - val } else { val }
+    }
+    if exp == 31u32 {
+        let sign = (h & 0x8000u16).to_u32() << 16u32
+        return f32_from_bits(sign | 0x7F800000u32 | (frac << 13u32))
+    }
+    let scale: f32 = match exp {
+        1u32 => 0.000000059604644775390625f32,
+        2u32 => 0.00000011920928955078125f32,
+        3u32 => 0.0000002384185791015625f32,
+        4u32 => 0.000000476837158203125f32,
+        5u32 => 0.00000095367431640625f32,
+        6u32 => 0.0000019073486328125f32,
+        7u32 => 0.000003814697265625f32,
+        8u32 => 0.00000762939453125f32,
+        9u32 => 0.0000152587890625f32,
+        10u32 => 0.000030517578125f32,
+        11u32 => 0.00006103515625f32,
+        12u32 => 0.0001220703125f32,
+        13u32 => 0.000244140625f32,
+        14u32 => 0.00048828125f32,
+        15u32 => 0.0009765625f32,
+        16u32 => 0.001953125f32,
+        17u32 => 0.00390625f32,
+        18u32 => 0.0078125f32,
+        19u32 => 0.015625f32,
+        20u32 => 0.03125f32,
+        21u32 => 0.0625f32,
+        22u32 => 0.125f32,
+        23u32 => 0.25f32,
+        24u32 => 0.5f32,
+        25u32 => 1.0f32,
+        26u32 => 2.0f32,
+        27u32 => 4.0f32,
+        28u32 => 8.0f32,
+        29u32 => 16.0f32,
+        _ => 32.0f32,
+    }
+    let mag = (1024u32 + frac).to_f32() * scale
+    if neg { 0.0f32 - mag } else { mag }
+}
+
+pub fn encode_f16_vec(vec: Vec<f32>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(vec.len())
+    let i: u64 = 0u64
+    while i < vec.len() {
+        out.push(f32_to_f16_bits(vec[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+/// 64-byte aligned asymmetric `int8` scalar quantized vector (`x_i ~= center + scale * q_i`).
+pub struct QuantizedInt8 {
+    pub scale: f32,
+    pub center: f32,
+    pub min_val: f32,
+    pub dim: u64,
+    pub sum_q: i32,
+    /// Length is always a multiple of 64 bytes; trailing pad bytes are 0.
+    pub data: Vec<i8>,
+}
+
+fn round_f32(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        (x + 0.5f32).to_i64().to_f32()
+    } else {
+        (x - 0.5f32).to_i64().to_f32()
+    }
+}
+
+pub fn QuantizedInt8.from_f32(vec: Vec<f32>) -> QuantizedInt8 {
+    let dim = vec.len()
+    let base_len = if dim == 0u64 { 1u64 } else { dim }
+    let padded_dim = agenticdb.primitives.align_up(base_len, 64u64)
+    let data: Vec<i8> = Vec.with_capacity(padded_dim)
+    let z: u64 = 0u64
+    while z < padded_dim {
+        data.push(0i8)
+        z = z + 1u64
+    }
+
+    if dim == 0u64 {
+        return QuantizedInt8 {
+            scale: 0.0f32,
+            center: 0.0f32,
+            min_val: 0.0f32,
+            dim: 0u64,
+            sum_q: 0i32,
+            data: move data,
+        }
+    }
+
+    let min_v = vec[0]
+    let max_v = vec[0]
+    let i: u64 = 1u64
+    while i < dim {
+        if vec[i] < min_v { min_v = vec[i] }
+        if vec[i] > max_v { max_v = vec[i] }
+        i = i + 1u64
+    }
+
+    let range = max_v - min_v
+    if range <= std.f32.EPSILON {
+        return QuantizedInt8 {
+            scale: 0.0f32,
+            center: min_v,
+            min_val: min_v,
+            dim,
+            sum_q: 0i32,
+            data: move data,
+        }
+    }
+
+    let scale = range / 255.0f32
+    let inv_scale = 255.0f32 / range
+    let center = min_v + 128.0f32 * scale
+    let sum_q: i32 = 0i32
+
+    let j: u64 = 0u64
+    while j < dim {
+        let q = round_f32((vec[j] - min_v) * inv_scale) - 128.0f32
+        let clamped = std.f32.clamp(q, -128.0f32, 127.0f32)
+        let qi = clamped.to_i32().to_i8()
+        data[j] = qi
+        sum_q = sum_q + qi.to_i32()
+        j = j + 1u64
+    }
+
+    QuantizedInt8 {
+        scale,
+        center,
+        min_val: min_v,
+        dim,
+        sum_q,
+        data: move data,
+    }
+}
+
+/// Asymmetric inner product reconstruction using `(scale, center, sum_q)` and exact `dot_i8`.
+pub fn QuantizedInt8.reconstruct_dot(a: QuantizedInt8, b: QuantizedInt8, raw_dot: i32) -> f32 {
+    let d = a.dim.to_f32()
+    d * a.center * b.center
+        + a.center * b.scale * b.sum_q.to_f32()
+        + b.center * a.scale * a.sum_q.to_f32()
+        + a.scale * b.scale * raw_dot.to_f32()
+}
+
+/// 64-byte aligned `1-bit` binary quantized vector for Hamming pre-screening.
+pub struct BinaryVec {
+    pub dim: u64,
+    /// Padded to a multiple of 8 `u64` words (64 bytes).
+    pub words: Vec<u64>,
+}
+
+pub fn BinaryVec.from_f32(vec: Vec<f32>) -> BinaryVec {
+    let dim = vec.len()
+    let raw_words = if dim == 0u64 { 1u64 } else { (dim + 63u64) / 64u64 }
+    let padded_words = agenticdb.primitives.align_up(raw_words, 8u64)
+    let words: Vec<u64> = Vec.with_capacity(padded_words)
+    let z: u64 = 0u64
+    while z < padded_words {
+        words.push(0u64)
+        z = z + 1u64
+    }
+    let i: u64 = 0u64
+    while i < dim {
+        if vec[i] >= 0.0f32 {
+            let wi = i >> 6u64
+            let bit = i & 63u64
+            words[wi] = words[wi] | (1u64 << bit)
+        }
+        i = i + 1u64
+    }
+    BinaryVec { dim, words: move words }
+}
+
+/// Exact int8 inner product over 64-byte padded buffers (4x unrolled for LLVM auto-vectorization).
+@overflow(wrap)
+pub fn dot_i8(a: Vec<i8>, b: Vec<i8>) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc0: i32 = 0i32
+    let acc1: i32 = 0i32
+    let acc2: i32 = 0i32
+    let acc3: i32 = 0i32
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        acc0 = acc0 + (a[i].to_i32() * b[i].to_i32())
+        acc1 = acc1 + (a[i + 1u64].to_i32() * b[i + 1u64].to_i32())
+        acc2 = acc2 + (a[i + 2u64].to_i32() * b[i + 2u64].to_i32())
+        acc3 = acc3 + (a[i + 3u64].to_i32() * b[i + 3u64].to_i32())
+        i = i + 4u64
+    }
+    let acc = (acc0 + acc1) + (acc2 + acc3)
+    while i < n {
+        acc = acc + (a[i].to_i32() * b[i].to_i32())
+        i = i + 1u64
+    }
+    acc
+}
+
+/// SWAR 64-bit popcount for Hamming distance.
+@overflow(wrap)
+pub fn popcount_u64(x: u64) -> u32 {
+    let v = x
+    v = v - ((v >> 1u64) & 0x5555555555555555u64)
+    v = (v & 0x3333333333333333u64) + ((v >> 2u64) & 0x3333333333333333u64)
+    v = (v + (v >> 4u64)) & 0x0F0F0F0F0F0F0F0Fu64
+    ((v * 0x0101010101010101u64) >> 56u64).to_u32()
+}
+
+/// Hamming distance over `u64` word arrays.
+pub fn hamming_u64(a: Vec<u64>, b: Vec<u64>) -> u32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let dist: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        dist = dist + popcount_u64(a[i] ^ b[i])
+        i = i + 1u64
+    }
+    dist
+}
+
+/// Exact `f16` x `f32` dot product for top-4k reranking.
+pub fn dot_f16_f32(a_f16: Vec<u16>, query: Vec<f32>) -> f32 {
+    let n = if a_f16.len() < query.len() { a_f16.len() } else { query.len() }
+    let acc: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        acc = acc + f16_bits_to_f32(a_f16[i]) * query[i]
+        i = i + 1u64
+    }
+    acc
+}

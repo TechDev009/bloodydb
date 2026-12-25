@@ -1,0 +1,680 @@
+namespace agenticdb.main;
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())? } catch { _ => () }
+}
+
+fn parse_u64_default(s: str, default_val: u64) -> u64 {
+    if s.len() == 0u64 {
+        return default_val
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return default_val
+        }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+fn default_main_policy() -> agenticdb.record.BranchPolicy {
+    agenticdb.record.BranchPolicy {
+        branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        fork_lsn: 0u64,
+        created_at_ns: 0u64,
+        expires_at_ns: 0u64,
+        tombstone_retention_ns: 0u64,
+        flags: agenticdb.record.FLAG_PROTECTED_PROD,
+    }
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn make_cli_record(id: u64, tenant_id: u32, text: str, now_ns: u64) -> agenticdb.record.Record {
+    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+    attrs.push(agenticdb.record.AttrEntry {
+        key_id: 1u32,
+        val: agenticdb.record.AttrVal.Uint(tenant_id.to_u64()),
+    })
+    let vec: Vec<f32> = Vec.new()
+    let h = agenticdb.primitives.fnv1a_64_lower(text)
+    let d: u64 = 0u64
+    while d < 4u64 {
+        let byte_val = ((h >> (d * 8u64)) & 0xFFu64).to_f32()
+        vec.push((byte_val / 127.5f32) - 1.0f32)
+        d = d + 1u64
+    }
+    agenticdb.record.Record {
+        id,
+        lsn: 0u64,
+        tenant_id,
+        agent_id: 1u32,
+        session_id: 1u64,
+        created_at_ns: now_ns,
+        expires_at_ns: 0u64,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some(text.clone()),
+        vector: .Some(move vec),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+}
+
+@overflow(wrap)
+fn make_bench_vec(seed: u64, dim: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(dim)
+    let state = seed * 6364136223846793005u64 + 1442695040888963407u64
+    let i: u64 = 0u64
+    while i < dim {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let bits = ((state >> 48u64) & 0xFFFFu64).to_f32()
+        v.push((bits / 32767.5f32) - 1.0f32)
+        i = i + 1u64
+    }
+    v
+}
+
+@overflow(wrap)
+fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
+    write_line("=== AgenticDB (Blood) Benchmark ===")
+    write_line("records=${n_records} dim=${dim} queries=${n_queries}")
+
+    let bench_dir = "/tmp/agenticdb_blood_bench_${std.sys.Clock.now()}"
+    let t0 = std.sys.Clock.now()
+    let col = agenticdb.query.HybridCollection.open(
+        bench_dir,
+        0u16,
+        default_main_policy(),
+        dim,
+    )?
+    let i: u64 = 0u64
+    while i < n_records {
+        let tenant: u32 = ((i % 4u64) + 1u64).to_u32()
+        let txt = if (i % 5u64) == 0u64 {
+            "quantum vector database agent memory checkpoint"
+        } else if (i % 3u64) == 0u64 {
+            "real time streaming cdc subscription ring buffer"
+        } else {
+            "immutable roaring bitmap segment compaction log"
+        }
+        let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+        attrs.push(agenticdb.record.AttrEntry {
+            key_id: 1u32,
+            val: agenticdb.record.AttrVal.Uint(tenant.to_u64()),
+        })
+        let rec = agenticdb.record.Record {
+            id: i + 1u64,
+            lsn: 0u64,
+            tenant_id: tenant,
+            agent_id: 1u32,
+            session_id: 1u64,
+            created_at_ns: t0 + i,
+            expires_at_ns: 0u64,
+            importance: 1.0f32,
+            attrs: move attrs,
+            text: .Some(txt),
+            vector: .Some(make_bench_vec(i + 1u64, dim)),
+            edges: Vec.new(),
+            blob_ref: .None,
+        }
+        let _ = col.put(0u64, move rec)?
+        i = i + 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    let ingest_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let ingest_ms = ingest_ns / 1000000u64
+    let ingest_qps = (n_records * 1000000000u64) / ingest_ns
+    write_line("1. Durable WAL + Vector(HNSW/3-tier) + BM25 ingest: ${ingest_ms} ms (${ingest_qps} rec/s)")
+
+    // 2. Flush to immutable segment bundle (ADB_SEG1/REC1/ROR1/BM25/VEC1)
+    let tf0 = std.sys.Clock.now()
+    let seg_id = col.shard.flush_branch_to_segment(0u64, 0u8)?
+    let tf1 = std.sys.Clock.now()
+    let flush_us = (if tf1 > tf0 { tf1 - tf0 } else { 1u64 }) / 1000u64
+    write_line("2. Immutable Segment Bundle flush (seg_${seg_id}): ${flush_us} us")
+
+    // 3. Filtered 5-stage Hybrid Query latency (Roaring + Vector + BM25 + RRF + MAX_TOKENS)
+    let q_latencies: Vec<u64> = Vec.with_capacity(n_queries)
+    let total_q_ns: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < n_queries {
+        let q = agenticdb.query.HybridQuery.new(0u64, 10u64)
+        q.filter.tenant_id = .Some(1u32)
+        q.text_query = .Some("quantum vector database")
+        q.vector_query = .Some(make_bench_vec(qi + 9999u64, dim))
+        q.max_tokens = .Some(256u64)
+
+        let qs = std.sys.Clock.now()
+        let res = col.query(q)?
+        let qe = std.sys.Clock.now()
+        let dt = if qe > qs { qe - qs } else { 0u64 }
+        total_q_ns = total_q_ns + dt
+        q_latencies.push(dt)
+        let _ = res.hits.len()
+        qi = qi + 1u64
+    }
+    q_latencies.sort()
+    let avg_us = (total_q_ns / (if n_queries == 0u64 { 1u64 } else { n_queries })) / 1000u64
+    let p50_us = if q_latencies.len() > 0u64 { q_latencies[q_latencies.len() / 2u64] / 1000u64 } else { 0u64 }
+    let p99_idx = if q_latencies.len() > 0u64 { (q_latencies.len() * 99u64) / 100u64 } else { 0u64 }
+    let p99_us = if q_latencies.len() > 0u64 { q_latencies[p99_idx] / 1000u64 } else { 0u64 }
+    let qps = if total_q_ns > 0u64 { (n_queries * 1000000000u64) / total_q_ns } else { 0u64 }
+    write_line("3. 5-stage Hybrid Query (filtered 25% selectivity): avg=${avg_us} us | p50=${p50_us} us | p99=${p99_us} us (${qps} qps)")
+
+    // 4. CasStore BLAKE3 write + verified read
+    let cas = agenticdb.cas.CasStore.open(bench_dir)?
+    let blob_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let bi: u64 = 0u64
+    while bi < 4096u64 {
+        blob_buf.push_byte((bi & 0xFFu64).to_u8())
+        bi = bi + 1u64
+    }
+    let blob_vec = std.bytes.Bytes.into_vec(move blob_buf)
+    let tc0 = std.sys.Clock.now()
+    let bh = cas.put_blob(blob_vec)?
+    let _ = cas.get_blob(bh)?
+    let tc1 = std.sys.Clock.now()
+    let cas_us = (if tc1 > tc0 { tc1 - tc0 } else { 1u64 }) / 1000u64
+    write_line("4. CasStore 4KB BLAKE3 atomic write + verified read: ${cas_us} us")
+}
+
+fn bench_regime_queries(
+    col: agenticdb.query.HybridCollection,
+    label: str,
+    tenant_id: u32,
+    dim: u64,
+    n_queries: u64,
+) needs { std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
+    let q_latencies: Vec<u64> = Vec.with_capacity(n_queries)
+    let total_q_ns: u64 = 0u64
+    let regime_name = "none"
+    let last_hits: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < n_queries {
+        let q = agenticdb.query.HybridQuery.new(0u64, 10u64)
+        q.filter.tenant_id = .Some(tenant_id)
+        q.text_query = .Some("quantum vector database")
+        q.vector_query = .Some(make_bench_vec(qi + 9999u64, dim))
+        q.max_tokens = .Some(256u64)
+
+        let qs = std.sys.Clock.now()
+        let res = col.query(q)?
+        let qe = std.sys.Clock.now()
+        let dt = if qe > qs { qe - qs } else { 0u64 }
+        total_q_ns = total_q_ns + dt
+        q_latencies.push(dt)
+        last_hits = res.hits.len()
+        regime_name = match res.vector_regime {
+            .Some(.ExactSimdScan) => "ExactSimdScan",
+            .Some(.InlineFilteredHnsw) => "InlineFilteredHnsw",
+            .Some(.AcornTwoHopHnsw) => "AcornTwoHopHnsw",
+            .None => "None",
+        }
+        qi = qi + 1u64
+    }
+    q_latencies.sort()
+    let avg_us = (total_q_ns / (if n_queries == 0u64 { 1u64 } else { n_queries })) / 1000u64
+    let p50_us = if q_latencies.len() > 0u64 { q_latencies[q_latencies.len() / 2u64] / 1000u64 } else { 0u64 }
+    let p99_idx = if q_latencies.len() > 0u64 { (q_latencies.len() * 99u64) / 100u64 } else { 0u64 }
+    let p99_us = if q_latencies.len() > 0u64 { q_latencies[p99_idx] / 1000u64 } else { 0u64 }
+    let qps = if total_q_ns > 0u64 { (n_queries * 1000000000u64) / total_q_ns } else { 0u64 }
+    write_line("${label} [regime=${regime_name}, hits=${last_hits}]: avg=${avg_us} us | p50=${p50_us} us | p99=${p99_us} us (${qps} qps)")
+}
+
+@overflow(wrap)
+fn run_scale_benchmark(
+    n_records: u64,
+    dim: u64,
+    batch_size: u64,
+    n_queries: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
+    write_line("=== AgenticDB (Blood) Group-Commit + 10k 3-Regime Benchmark ===")
+    write_line("records=${n_records} dim=${dim} batch_size=${batch_size} queries=${n_queries}")
+
+    let bench_dir = "/tmp/agenticdb_blood_scale_${std.sys.Clock.now()}"
+    let t0 = std.sys.Clock.now()
+    let col = agenticdb.query.HybridCollection.open(
+        bench_dir,
+        0u16,
+        default_main_policy(),
+        dim,
+    )?
+    col.vector_index.set_exact_scan_threshold(200u64)
+
+    let i: u64 = 0u64
+    while i < n_records {
+        let end = if i + batch_size < n_records { i + batch_size } else { n_records }
+        let batch: Vec<agenticdb.record.Record> = Vec.with_capacity(end - i)
+        let j = i
+        while j < end {
+            let m = j % 100u64
+            let tenant: u32 = if m == 0u64 {
+                1u32
+            } else if m <= 3u64 {
+                3u32
+            } else if (j % 2u64) == 0u64 {
+                2u32
+            } else {
+                4u32
+            }
+            let txt = if (j % 5u64) == 0u64 {
+                "quantum vector database agent memory checkpoint"
+            } else if (j % 3u64) == 0u64 {
+                "real time streaming cdc subscription ring buffer"
+            } else {
+                "immutable roaring bitmap segment compaction log"
+            }
+            let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
+            attrs.push(agenticdb.record.AttrEntry {
+                key_id: 1u32,
+                val: agenticdb.record.AttrVal.Uint(tenant.to_u64()),
+            })
+            batch.push(agenticdb.record.Record {
+                id: j + 1u64,
+                lsn: 0u64,
+                tenant_id: tenant,
+                agent_id: 1u32,
+                session_id: 1u64,
+                created_at_ns: t0 + j,
+                expires_at_ns: 0u64,
+                importance: 1.0f32,
+                attrs: move attrs,
+                text: .Some(txt),
+                vector: .Some(make_bench_vec(j + 1u64, dim)),
+                edges: Vec.new(),
+                blob_ref: .None,
+            })
+            j = j + 1u64
+        }
+        let _ = col.put_batch(0u64, move batch)?
+        i = end
+    }
+    let t1 = std.sys.Clock.now()
+    let ingest_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let ingest_ms = ingest_ns / 1000000u64
+    let ingest_rps = (n_records * 1000000000u64) / ingest_ns
+    write_line("1. Group-commit WAL + HNSW + BM25 ingest: ${ingest_ms} ms (${ingest_rps} rec/s)")
+
+    // Benchmark all 3 filtered vector regimes on the live 10k HNSW graph
+    bench_regime_queries(col, "2a. Regime 1 (1% sel, 100 rows)", 1u32, dim, n_queries)?
+    bench_regime_queries(col, "2b. Regime 2 (48% sel, ~4800 rows)", 2u32, dim, n_queries)?
+    bench_regime_queries(col, "2c. Regime 3 (3% sel, 300 rows)", 3u32, dim, n_queries)?
+
+    // Flush 10k records to immutable segment bundle
+    let tf0 = std.sys.Clock.now()
+    let seg_id = col.shard.flush_branch_to_segment(0u64, 0u8)?
+    let tf1 = std.sys.Clock.now()
+    let flush_ms = (if tf1 > tf0 { tf1 - tf0 } else { 1u64 }) / 1000000u64
+    write_line("3. Immutable Segment Bundle flush 10k (seg_${seg_id}): ${flush_ms} ms")
+
+    // 4. Flushed 10k 3-tier vector benchmark (POPCNT -> int8 -> f16) vs exact f16 scan
+    if col.shard.branches.get_view(0u64) is .Some(main_b) {
+        if main_b.segments.len() > 0u64 {
+            let seg = main_b.segments[0]
+            if seg.vec_index is .Some(vr) {
+                let rc = seg.meta.record_count.to_u64()
+                let all_rows: Vec<u32> = Vec.with_capacity(rc)
+                let row_to_id: Vec<u64> = Vec.with_capacity(rc)
+                let ri: u64 = 0u64
+                while ri < rc {
+                    let r_u32 = ri.to_u32()
+                    all_rows.push(r_u32)
+                    let rid = match seg.row_meta(r_u32) {
+                        .Some(rm) => rm.record_id,
+                        .None => 0u64,
+                    }
+                    row_to_id.push(rid)
+                    ri = ri + 1u64
+                }
+                let n_funnel_q: u64 = 25u64
+                let top_k: u64 = 10u64
+                let exact_ns: u64 = 0u64
+                let bare_ns: u64 = 0u64
+                let e2e_ns: u64 = 0u64
+                let recall_hits: u64 = 0u64
+                let recall_total: u64 = 0u64
+
+                let fqi: u64 = 0u64
+                while fqi < n_funnel_q {
+                    let vq = make_bench_vec(fqi + 42424u64, dim)
+
+                    // Ground-truth exact f16 scan across all 10k rows
+                    let te0 = std.sys.Clock.now()
+                    let exact_hits: Vec<agenticdb.companions.VecSegHit> = Vec.with_capacity(rc)
+                    let er: u64 = 0u64
+                    while er < rc {
+                        if vr.dot_f16_f32(er.to_u32(), vq) is .Some(sc) {
+                            exact_hits.push(agenticdb.companions.VecSegHit { row_idx: er.to_u32(), score: sc })
+                        }
+                        er = er + 1u64
+                    }
+                    exact_hits.sort_by { (a: agenticdb.companions.VecSegHit, b: agenticdb.companions.VecSegHit) -> Ordering =>
+                        if a.score > b.score { Ordering.Less }
+                        else if a.score < b.score { Ordering.Greater }
+                        else if a.row_idx < b.row_idx { Ordering.Less }
+                        else if a.row_idx > b.row_idx { Ordering.Greater }
+                        else { Ordering.Equal }
+                    }
+                    if exact_hits.len() > top_k {
+                        exact_hits.truncate(top_k)
+                    }
+                    let te1 = std.sys.Clock.now()
+                    exact_ns = exact_ns + (if te1 > te0 { te1 - te0 } else { 0u64 })
+
+                    // Bare 3-tier segment kernel (1-bit Hamming -> int8 -> f16)
+                    let tb0 = std.sys.Clock.now()
+                    let bare_hits = vr.search_3tier(all_rows, vq, top_k)
+                    let tb1 = std.sys.Clock.now()
+                    bare_ns = bare_ns + (if tb1 > tb0 { tb1 - tb0 } else { 0u64 })
+                    let _ = bare_hits.len()
+
+                    // End-to-end HybridCollection query over flushed 10k segment
+                    let q = agenticdb.query.HybridQuery.new(0u64, top_k)
+                    q.vector_query = .Some(move vq)
+                    let tq0 = std.sys.Clock.now()
+                    let resp = col.query(q)?
+                    let tq1 = std.sys.Clock.now()
+                    e2e_ns = e2e_ns + (if tq1 > tq0 { tq1 - tq0 } else { 0u64 })
+
+                    let exact_set: Set<u64> = Set.new()
+                    let ei: u64 = 0u64
+                    while ei < exact_hits.len() {
+                        let _ = exact_set.insert(row_to_id[exact_hits[ei].row_idx.to_u64()])
+                        ei = ei + 1u64
+                    }
+                    let hi: u64 = 0u64
+                    while hi < resp.hits.len() {
+                        if exact_set.contains(resp.hits[hi].record.id) {
+                            recall_hits = recall_hits + 1u64
+                        }
+                        hi = hi + 1u64
+                    }
+                    recall_total = recall_total + exact_hits.len()
+                    fqi = fqi + 1u64
+                }
+
+                let exact_us = (exact_ns / n_funnel_q) / 1000u64
+                let bare_us = (bare_ns / n_funnel_q) / 1000u64
+                let e2e_us = (e2e_ns / n_funnel_q) / 1000u64
+                let recall_x10 = (recall_hits * 1000u64) / (if recall_total == 0u64 { 1u64 } else { recall_total })
+                let r_whole = recall_x10 / 10u64
+                let r_frac = recall_x10 % 10u64
+                write_line("4. Flushed 10k 3-tier (POPCNT->int8->f16, top_k=${top_k}): exact_f16=${exact_us} us/op | bare_3tier=${bare_us} us/op | e2e_query=${e2e_us} us/op | Recall@10=${r_whole}.${r_frac}% (${recall_hits}/${recall_total})")
+            }
+        }
+    }
+}
+
+fn split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            if !cur.is_empty() {
+                let tok = try { cur.to_str()? } catch { _ => "" }
+                if tok.len() > 0u64 { out.push(move tok) }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if !cur.is_empty() {
+        let tok = try { cur.to_str()? } catch { _ => "" }
+        if tok.len() > 0u64 { out.push(move tok) }
+    }
+    out
+}
+
+fn join_from(toks: Vec<str>, start_idx: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = start_idx
+    while i < toks.len() {
+        if i > start_idx {
+            b.push_byte(32u8)
+        }
+        b.push_str(toks[i])
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+/// Interactive JSON-line stdin/stdout server mode keeping a warm in-memory `Database` instance
+/// across requests (compatible with pipes, SSH, or `socat TCP-LISTEN:7474,fork EXEC:"./agenticdb serve ./data"`).
+fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
+    let db = agenticdb.router.Database.open(dir, num_shards, default_main_policy(), 4u64)?
+    write_line("{\"ok\":true,\"event\":\"ready\",\"dir\":\"${dir}\",\"shards\":${num_shards}}")
+
+    let raw = std.bytes.Bytes.new()
+    while true {
+        let n = try { std.sys.Stdio.read_in(mut raw)? } catch { _ => 0u64 }
+        if n == 0u64 {
+            break
+        }
+    }
+    let full = try { raw.to_str()? } catch { _ => "" }
+
+    let line_buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i <= full.len() {
+        let at_end = i == full.len()
+        let is_nl = if at_end { true } else { full.byte(i) == 10u8 }
+        if is_nl {
+            if !line_buf.is_empty() {
+                let line = try { line_buf.to_str()? } catch { _ => "" }
+                line_buf.clear()
+                let toks = split_ws_tokens(line)
+                if toks.len() > 0u64 {
+                    let op = toks[0]
+                    if op == "quit" || op == "exit" {
+                        write_line("{\"ok\":true,\"event\":\"bye\"}")
+                        break
+                    } else if op == "put" && toks.len() >= 4u64 {
+                        let id = parse_u64_default(toks[1], 1u64)
+                        let tenant = parse_u64_default(toks[2], 1u64).to_u32()
+                        let text = join_from(toks, 3u64)
+                        let rec = make_cli_record(id, tenant, text, std.sys.Clock.now())
+                        let (sid, lsn) = db.put(0u64, move rec)?
+                        write_line("{\"ok\":true,\"op\":\"put\",\"id\":${id},\"shard\":${sid},\"lsn\":${lsn}}")
+                    } else if op == "get" && toks.len() >= 2u64 {
+                        let id = parse_u64_default(toks[1], 1u64)
+                        let bid = if toks.len() >= 3u64 { parse_u64_default(toks[2], 0u64) } else { 0u64 }
+                        match db.get(bid, id, .None)? {
+                            .Some(r) => {
+                                let txt = match r.text { .Some(t) => t, .None => "" }
+                                write_line("{\"ok\":true,\"op\":\"get\",\"found\":true,\"id\":${r.id},\"lsn\":${r.lsn},\"tenant\":${r.tenant_id},\"text\":\"${txt}\"}")
+                            },
+                            .None => write_line("{\"ok\":true,\"op\":\"get\",\"found\":false,\"id\":${id},\"branch\":${bid}}"),
+                        }
+                    } else if op == "delete" && toks.len() >= 2u64 {
+                        let id = parse_u64_default(toks[1], 1u64)
+                        let bid = if toks.len() >= 3u64 { parse_u64_default(toks[2], 0u64) } else { 0u64 }
+                        let (sid, lsn) = db.delete(bid, id)?
+                        write_line("{\"ok\":true,\"op\":\"delete\",\"id\":${id},\"branch\":${bid},\"shard\":${sid},\"lsn\":${lsn}}")
+                    } else if op == "branch" {
+                        let parent = if toks.len() >= 2u64 { parse_u64_default(toks[1], 0u64) } else { 0u64 }
+                        let bid = db.create_branch(parent, 0u64, 0u64, false)?
+                        write_line("{\"ok\":true,\"op\":\"branch\",\"branch_id\":${bid},\"parent\":${parent}}")
+                    } else if op == "query" && toks.len() >= 3u64 {
+                        let tenant = parse_u64_default(toks[1], 1u64).to_u32()
+                        let tq = join_from(toks, 2u64)
+                        let q = agenticdb.query.HybridQuery.new(0u64, 5u64)
+                        q.filter.tenant_id = .Some(tenant)
+                        q.text_query = .Some(tq.clone())
+                        let qres = db.query(q)?
+                        let top_id: u64 = if qres.hits.len() > 0u64 { qres.hits[0].record.id } else { 0u64 }
+                        write_line("{\"ok\":true,\"op\":\"query\",\"hits\":${qres.hits.len()},\"top_id\":${top_id}}")
+                    } else if op == "flush" {
+                        let n = db.flush_branch(0u64, 0u8)?
+                        write_line("{\"ok\":true,\"op\":\"flush\",\"shards\":${n}}")
+                    } else if op == "compact" {
+                        let rep = db.compact_branch(0u64)?
+                        write_line("{\"ok\":true,\"op\":\"compact\",\"shards\":${rep.shards_compacted},\"purged\":${rep.total_purged_rows}}")
+                    } else {
+                        write_line("{\"ok\":false,\"error\":\"unknown_or_invalid_command\"}")
+                    }
+                }
+            }
+        } else {
+            line_buf.push_byte(full.byte(i))
+        }
+        i = i + 1u64
+    }
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    write_line("agenticdb (Blood) v0.1.0 — Real-time Multi-Modal Embedded AI Database")
+    write_line("Usage:")
+    write_line("  agenticdb demo")
+    write_line("  agenticdb init <dir> [num_shards]")
+    write_line("  agenticdb put <dir> <id> <tenant_id> <text> [blob_text]")
+    write_line("  agenticdb get <dir> <id> [branch_id]")
+    write_line("  agenticdb query <dir> <tenant_id> <text_query> [top_k]")
+    write_line("  agenticdb flush <dir>")
+    write_line("  agenticdb compact <dir>")
+    write_line("  agenticdb serve <dir> [num_shards]")
+    write_line("  agenticdb bench [n_records] [dim] [n_queries]")
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return ()
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_usage()
+            return ()
+        }
+
+        let res = try {
+            if cmd == "demo" {
+                let out = agenticdb.server.run_cli_demo()?
+                write_line(out)
+            } else if cmd == "init" {
+                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
+                let shards = if args.len() > 2u64 { parse_u64_default(args[2], 4u64).to_u16() } else { 4u16 }
+                let _ = agenticdb.router.Database.open(dir, shards, default_main_policy(), 4u64)?
+                let contract = agenticdb.server.AgentContract.new(4u64)
+                std.sys.Fs.write(std.path.join(dir, "contract.json"), str_to_bytes(contract.to_json()))?
+                write_line("initialized agenticdb at ${dir} (shards=${shards})")
+            } else if cmd == "put" {
+                if args.len() < 5u64 {
+                    write_line("usage: agenticdb put <dir> <id> <tenant_id> <text> [blob_text]")
+                } else {
+                    let dir = args[1]
+                    let id = parse_u64_default(args[2], 1u64)
+                    let tenant = parse_u64_default(args[3], 1u64).to_u32()
+                    let text = args[4]
+                    let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                    let rec = make_cli_record(id, tenant, text, std.sys.Clock.now())
+                    if args.len() > 5u64 {
+                        let (sid, lsn, hash) = db.put_with_blob(0u64, move rec, str_to_bytes(args[5]))?
+                        let hex = agenticdb.cas.hex_encode_32(hash)
+                        write_line("ok put id=${id} shard=${sid} lsn=${lsn} blob_blake3=${hex}")
+                    } else {
+                        let (sid, lsn) = db.put(0u64, move rec)?
+                        write_line("ok put id=${id} shard=${sid} lsn=${lsn}")
+                    }
+                }
+            } else if cmd == "get" {
+                if args.len() < 3u64 {
+                    write_line("usage: agenticdb get <dir> <id> [branch_id]")
+                } else {
+                    let dir = args[1]
+                    let id = parse_u64_default(args[2], 1u64)
+                    let branch = if args.len() > 3u64 { parse_u64_default(args[3], 0u64) } else { 0u64 }
+                    let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                    match db.get(branch, id, .None)? {
+                        .Some(r) => {
+                            let txt = match r.text { .Some(t) => t, .None => "" }
+                            let bhex = match r.blob_ref {
+                                .Some(h) => agenticdb.cas.hex_encode_32(h),
+                                .None => "none",
+                            }
+                            write_line("found id=${r.id} lsn=${r.lsn} tenant=${r.tenant_id} blob=${bhex} text=\"${txt}\"")
+                        },
+                        .None => write_line("not_found id=${id} branch=${branch}"),
+                    }
+                }
+            } else if cmd == "query" {
+                if args.len() < 4u64 {
+                    write_line("usage: agenticdb query <dir> <tenant_id> <text_query> [top_k]")
+                } else {
+                    let dir = args[1]
+                    let tenant = parse_u64_default(args[2], 1u64).to_u32()
+                    let tq = args[3]
+                    let k = if args.len() > 4u64 { parse_u64_default(args[4], 5u64) } else { 5u64 }
+                    let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                    let q = agenticdb.query.HybridQuery.new(0u64, k)
+                    q.filter.tenant_id = .Some(tenant)
+                    q.text_query = .Some(tq.clone())
+                    q.max_tokens = .Some(256u64)
+                    let qres = db.query(q)?
+                    match qres.compact_context {
+                        .Some(ctx) => write_line(ctx),
+                        .None => write_line("hits=${qres.hits.len()}"),
+                    }
+                }
+            } else if cmd == "flush" {
+                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
+                let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                let n = db.flush_branch(0u64, 0u8)?
+                write_line("flushed shards=${n}")
+            } else if cmd == "compact" {
+                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
+                let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                let rep = db.compact_branch(0u64)?
+                write_line("compacted shards=${rep.shards_compacted} in=${rep.total_input_rows} out=${rep.total_output_rows} purged=${rep.total_purged_rows}")
+            } else if cmd == "serve" {
+                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
+                let shards = if args.len() > 2u64 { parse_u64_default(args[2], 4u64).to_u16() } else { 4u16 }
+                run_serve_loop(dir, shards)?
+            } else if cmd == "bench" {
+                let n_rec = if args.len() > 1u64 { parse_u64_default(args[1], 500u64) } else { 500u64 }
+                let dim = if args.len() > 2u64 { parse_u64_default(args[2], 64u64) } else { 64u64 }
+                let n_q = if args.len() > 3u64 { parse_u64_default(args[3], 50u64) } else { 50u64 }
+                run_benchmark(n_rec, dim, n_q)?
+            } else if cmd == "bench-scale" {
+                let n_rec = if args.len() > 1u64 { parse_u64_default(args[1], 10000u64) } else { 10000u64 }
+                let dim = if args.len() > 2u64 { parse_u64_default(args[2], 64u64) } else { 64u64 }
+                let batch = if args.len() > 3u64 { parse_u64_default(args[3], 250u64) } else { 250u64 }
+                let n_q = if args.len() > 4u64 { parse_u64_default(args[4], 50u64) } else { 50u64 }
+                run_scale_benchmark(n_rec, dim, batch, n_q)?
+            } else {
+                write_line("unknown command: ${cmd}")
+                print_usage()
+            }
+        } catch {
+            agenticdb.error.DbError.Codec { msg } => std.sys.Stdio.eprintln("codec error: ${msg}"),
+            agenticdb.error.DbError.Io { path, msg } => std.sys.Stdio.eprintln("io error (${path}): ${msg}"),
+            agenticdb.error.DbError.DestructiveBlocked { branch_id, op } => std.sys.Stdio.eprintln("destructive op '${op}' blocked on branch ${branch_id}"),
+            agenticdb.error.DbError.ReadOnlyBranch { branch_id } => std.sys.Stdio.eprintln("branch ${branch_id} is read-only"),
+            agenticdb.error.DbError.BranchNotFound { branch_id } => std.sys.Stdio.eprintln("branch ${branch_id} not found"),
+            agenticdb.error.DbError.InvalidSegment { msg } => std.sys.Stdio.eprintln("invalid segment: ${msg}"),
+            agenticdb.error.DbError.CorruptWalHeader { msg } => std.sys.Stdio.eprintln("corrupt wal header: ${msg}"),
+            agenticdb.error.DbError.CorruptWalFrame { msg, .. } => std.sys.Stdio.eprintln("corrupt wal frame: ${msg}"),
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("system io error"),
+            _ => std.sys.Stdio.eprintln("unexpected error"),
+        }
+        let _ = res
+    }
+}

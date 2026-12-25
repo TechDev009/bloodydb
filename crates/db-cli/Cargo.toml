@@ -1,0 +1,22 @@
+[package]
+name = "db-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Admin CLI, WAL inspector, benchmarks, and DST runner for AgenticDB."
+
+[[bin]]
+name = "agenticdb"
+path = "src/main.rs"
+
+[dependencies]
+db-core = { path = "../db-core" }
+db-index = { path = "../db-index" }
+db-primitives = { path = "../db-primitives" }
+db-query = { path = "../db-query" }
+db-realtime = { path = "../db-realtime" }
+db-server = { path = "../db-server" }
+
+[lints]
+workspace = true

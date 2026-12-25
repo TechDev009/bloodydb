@@ -1,0 +1,31 @@
+pub mod companions;
+pub mod error;
+pub mod io;
+pub mod manifest;
+pub mod memtable;
+pub mod record;
+pub mod segment;
+pub mod shard;
+pub mod wal;
+
+pub use companions::{
+    encode_bm25_file, encode_csr_file, encode_vec_file, Bm25SegmentReader, CsrEdge,
+    CsrSegmentReader, VecRowInput, VecSegmentReader, BM25_MAGIC, CSR_MAGIC, VEC_MAGIC,
+};
+pub use error::{DbError, Result};
+pub use io::{Clock, MemoryStorageIo, MockClock, OsStorageIo, StorageIo, SystemClock};
+pub use manifest::{
+    decode_branch_header, encode_branch_header, ManifestLog, ManifestOp, ManifestState, SegmentRef,
+    BRANCH_MANIFEST_MAGIC,
+};
+pub use memtable::{hash_attr, MemEntry, MemFilter, Memtable};
+pub use record::{branch_flags, AttrVal, BranchId, BranchPolicy, Edge, Record, MAIN_BRANCH_ID};
+pub use segment::{
+    decode_segment_meta, encode_segment_bundle, encode_segment_meta, write_segment_bundle,
+    EncodedSegmentBundle, RowMeta, SegmentFileEntry, SegmentInput, SegmentMeta, SegmentReader,
+    RECORDS_MAGIC, ROARING_MAGIC, SEG_META_MAGIC,
+};
+pub use shard::{CompactionReport, RowSource, ShardEngine, VisibleMeta, VisibleRecord};
+pub use wal::{
+    recover_wal_file, WalFileHeader, WalFrame, WalOp, WalRecoveryReport, WalWriter, WAL_MAGIC,
+};
