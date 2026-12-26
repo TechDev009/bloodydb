@@ -146,7 +146,15 @@ fn query(data: &Data, db: &Path) {
 
     let count = data.query_texts.len();
     let vector = |i: usize| data.queries[i * data.dim..(i + 1) * data.dim].to_vec();
-    let base = || HybridQuery::new(MAIN_BRANCH_ID, TOP_K);
+    // Recall setting for every query, see `HybridQuery::ef_base`.
+    let ef_base = std::env::var("BLOODYDB_EF_BASE")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let base = || {
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, TOP_K);
+        q.ef_base = ef_base.unwrap_or(q.ef_base);
+        q
+    };
     let tenant = |i: usize| MemFilter {
         tenant_id: Some(i as u32 % data.tenants),
         ..MemFilter::default()
