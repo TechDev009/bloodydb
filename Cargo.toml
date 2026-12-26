@@ -24,7 +24,7 @@ all = { level = "deny", priority = -1 }
 perf = { level = "deny", priority = -1 }
 
 [workspace.dependencies]
-fcg-core = { git = "https://github.com/TechDev009/fast-code-graph.git", rev = "59685e50a2cc940d909bbb4927e1c2a11e198103" }
+fcg-primitives = "0.14"
 blake3 = "1.8"
 crc32fast = "1.4"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }

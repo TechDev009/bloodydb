@@ -4,11 +4,11 @@ To avoid maintaining two copies of the same zero-copy storage and indexing codeâ
 
 ---
 
-## 1. Current Setup (Interim Git Dependency)
+## 1. Current Setup (Published Dependency)
 
-- `crates/db-primitives` depends on `fcg-core` from [fast-code-graph](https://github.com/TechDev009/fast-code-graph), pinned to a commit in the workspace `Cargo.toml`, and re-exports only the shared primitives (`budget`, `CasStore`, `roaring`, `blake3`).
-- **Isolation rule:** No other AgenticDB crate (`db-core`, `db-index`, `db-query`, `db-realtime`, `db-server`, `db-cli`) may import `fcg-core` directly.
-- Once `fast-code-graph` extracts its zero-tree-sitter foundation crate, only `crates/db-primitives/Cargo.toml` changesâ€”zero downstream refactoring.
+- `crates/db-primitives` depends on [`fcg-primitives`](https://crates.io/crates/fcg-primitives) 0.14, the zero-parser foundation crate of [fast-code-graph](https://github.com/TechDev009/fast-code-graph), and re-exports the shared primitives (`budget`, `map_readonly`, `IndexBacking`, LE readers, `fnv1a_64_lower`, `roaring`, `blake3`).
+- **Isolation rule:** No other AgenticDB crate (`db-core`, `db-index`, `db-query`, `db-realtime`, `db-server`, `db-cli`) may import `fcg-primitives` directly.
+- Sections 2 and 3 are the original extraction design, not a description of what `fcg-primitives` contains today.
 
 ---
 
