@@ -12,6 +12,7 @@ use db_primitives::roaring::RoaringBitmap;
 
 use crate::quant::{encode_f16_vec, BinaryVec, QuantizedInt8};
 use crate::simd::SimdKernels;
+use rayon::prelude::*;
 
 pub const EXACT_SIMD_SCAN_THRESHOLD: u64 = 2_000;
 pub const ACORN_SELECTIVITY_THRESHOLD: f64 = 0.05;
@@ -21,6 +22,10 @@ const M_MAX0: usize = 32;
 const EF_CONSTRUCTION: usize = 64;
 const EF_MAX: usize = 512;
 const M_2HOP_CAP: usize = 32;
+/// Most nodes searched for at once while building.
+const GROUP_MAX: usize = 256;
+/// Fewer items than this are not worth handing to other threads.
+const PARALLEL_FROM: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchRegime {
@@ -74,6 +79,12 @@ impl PartialOrd for MinScoredNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Neighbors chosen for one node, per upper layer and on layer 0.
+struct Links {
+    upper: Vec<(usize, Vec<u32>)>,
+    layer0: Vec<u32>,
 }
 
 /// In-memory shard-local vector index supporting 3-tier quantization and 3-regime filtered search.
@@ -157,56 +168,137 @@ impl VectorIndex {
     /// Takes the next row index without adding it to the graph: for a row that has no vector but
     /// must keep node ids aligned with row indexes.
     pub fn insert_unlinked(&mut self) -> u32 {
-        let id = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
-        let zero = vec![0.0; self.dim];
-        self.int8_arena.push(QuantizedInt8::from_f32(&zero));
-        self.bin_arena.push(BinaryVec::from_f32(&zero));
-        self.f16_arena.push(encode_f16_vec(&zero));
-        self.layer0.push(Vec::new());
-        id
+        self.insert_batch(&[None])
     }
 
     /// Inserts `vec` (assumed L2-normalized for cosine similarity) and returns its dense `row_idx`.
     pub fn insert(&mut self, vec: &[f32]) -> u32 {
-        assert_eq!(vec.len(), self.dim, "vector dimension mismatch");
-        let id = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
-        let q = QuantizedInt8::from_f32(vec);
-        let b = BinaryVec::from_f32(vec);
-        let f16_v = encode_f16_vec(vec);
+        self.insert_batch(&[Some(vec)])
+    }
 
-        self.int8_arena.push(q);
-        self.bin_arena.push(b);
-        self.f16_arena.push(f16_v);
-        self.layer0.push(Vec::new());
-
-        let level = self.sample_level();
-        while self.upper_layers.len() < level {
-            self.upper_layers.push(HashMap::new());
+    /// Inserts one row per entry, `None` for a row with no vector, and returns the first row's
+    /// `row_idx`. Large inputs are linked in groups: each group searches the graph on all cores,
+    /// then links one node at a time, so the result does not depend on the number of threads.
+    pub fn insert_batch(&mut self, vecs: &[Option<&[f32]>]) -> u32 {
+        let first = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
+        u32::try_from(self.int8_arena.len() + vecs.len()).expect("vector arena overflow");
+        let dim = self.dim;
+        let encode = |vec: &Option<&[f32]>| {
+            let zero;
+            let vec = match vec {
+                Some(v) => {
+                    assert_eq!(v.len(), dim, "vector dimension mismatch");
+                    v
+                }
+                None => {
+                    zero = vec![0.0; dim];
+                    zero.as_slice()
+                }
+            };
+            (
+                QuantizedInt8::from_f32(vec),
+                BinaryVec::from_f32(vec),
+                encode_f16_vec(vec),
+            )
+        };
+        let encoded: Vec<_> = if vecs.len() < PARALLEL_FROM {
+            vecs.iter().map(encode).collect()
+        } else {
+            vecs.par_iter().map(encode).collect()
+        };
+        for (int8, bin, f16_vec) in encoded {
+            self.int8_arena.push(int8);
+            self.bin_arena.push(bin);
+            self.f16_arena.push(f16_vec);
+            self.layer0.push(Vec::new());
         }
 
-        let Some(mut curr) = self.entry_point else {
+        let linked: Vec<(u32, usize)> = (first..)
+            .zip(vecs)
+            .filter(|(_, v)| v.is_some())
+            .map(|(id, _)| (id, self.sample_level()))
+            .collect();
+        let mut rest = linked.as_slice();
+        if self.entry_point.is_none() {
+            let Some((&(id, level), tail)) = rest.split_first() else {
+                return first;
+            };
+            self.grow_layers(level);
             self.entry_point = Some(id);
             for layer_map in self.upper_layers.iter_mut().take(level) {
                 layer_map.insert(id, Vec::new());
             }
-            return id;
-        };
+            rest = tail;
+        }
 
-        let q_clone = self.int8_arena[id as usize].clone();
+        while !rest.is_empty() {
+            // A group may not outgrow the graph it searches.
+            let size = ((rest[0].0 / 4) as usize).clamp(1, GROUP_MAX);
+            let (group, tail) = rest.split_at(size.min(rest.len()));
+            rest = tail;
+            for &(_, level) in group {
+                self.grow_layers(level);
+            }
+            let plan = |i: usize| self.plan_links(group[i], &group[..i]);
+            let plans: Vec<Links> = if group.len() < PARALLEL_FROM {
+                (0..group.len()).map(plan).collect()
+            } else {
+                (0..group.len()).into_par_iter().map(plan).collect()
+            };
+            for (&(id, _), links) in group.iter().zip(plans) {
+                self.link(id, links);
+            }
+        }
+        first
+    }
+
+    fn grow_layers(&mut self, level: usize) {
+        while self.upper_layers.len() < level {
+            self.upper_layers.push(HashMap::new());
+        }
+    }
+
+    /// Chooses the neighbors of a stored but unlinked node, among the graph and the `peers` of its
+    /// group that will be linked before it.
+    fn plan_links(&self, (id, level): (u32, usize), peers: &[(u32, usize)]) -> Links {
+        let q = &self.int8_arena[id as usize];
+        let mut curr = self.entry_point.unwrap_or(id);
         let top_level = self.upper_layers.len();
 
         // Greedy descent on upper layers above `level`.
         for l in (level..top_level).rev() {
-            curr = self.greedy_search_upper(&q_clone, curr, l);
+            curr = self.greedy_search_upper(q, curr, l);
         }
 
-        // Link on layers `min(level, top_level)` down to 1.
-        for l in (0..level.min(top_level)).rev() {
-            let neighbors = self.search_layer_unfiltered(&q_clone, curr, EF_CONSTRUCTION, Some(l));
-            let selected = self.select_diverse(&neighbors, M_MAX);
-            if let Some(best) = neighbors.first() {
+        let mut choose = |layer: Option<usize>| {
+            let mut candidates = self.search_layer_unfiltered(q, curr, EF_CONSTRUCTION, layer);
+            if let Some(best) = candidates.first() {
                 curr = best.id;
             }
+            // Upper layer `l` holds the nodes above level `l`.
+            let on_layer = |peer_level: usize| layer.is_none_or(|l| peer_level > l);
+            candidates.extend(peers.iter().filter(|p| on_layer(p.1)).map(|p| ScoredNode {
+                id: p.0,
+                score: self.score_i8(q, p.0),
+            }));
+            candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+            candidates.truncate(EF_CONSTRUCTION);
+            self.select_diverse(&candidates, M_MAX)
+        };
+
+        // Layers `min(level, top_level)` down to 1, then layer 0.
+        let upper = (0..level.min(top_level))
+            .rev()
+            .map(|l| (l, choose(Some(l))))
+            .collect();
+        Links {
+            upper,
+            layer0: choose(None),
+        }
+    }
+
+    fn link(&mut self, id: u32, links: Links) {
+        for (l, selected) in links.upper {
             self.upper_layers[l].insert(id, selected.clone());
             for nb in selected {
                 let mut adj = std::mem::take(self.upper_layers[l].entry(nb).or_default());
@@ -220,11 +312,15 @@ impl VectorIndex {
             }
         }
 
-        // Link on Layer 0.
-        let l0_candidates = self.search_layer_unfiltered(&q_clone, curr, EF_CONSTRUCTION, None);
-        let selected_l0 = self.select_diverse(&l0_candidates, M_MAX);
-        self.layer0[id as usize] = selected_l0.clone();
-        for nb in selected_l0 {
+        // A peer linked earlier may already have recorded its edge to this node.
+        let mut own = std::mem::take(&mut self.layer0[id as usize]);
+        for &nb in &links.layer0 {
+            if !own.contains(&nb) {
+                own.push(nb);
+            }
+        }
+        self.layer0[id as usize] = own;
+        for nb in links.layer0 {
             let mut adj = std::mem::take(&mut self.layer0[nb as usize]);
             if !adj.contains(&id) {
                 adj.push(id);
@@ -234,11 +330,6 @@ impl VectorIndex {
             }
             self.layer0[nb as usize] = adj;
         }
-
-        if level > top_level {
-            self.entry_point = Some(id);
-        }
-        id
     }
 
     fn prune_neighbors(&self, center: u32, adj: &mut Vec<u32>, max_deg: usize) {
@@ -349,17 +440,20 @@ impl VectorIndex {
     /// the nodes in `sample` as queries. Some data, such as vectors with no structure at all,
     /// cannot be navigated; this tells the two apart before a graph is relied on.
     pub fn graph_recall(&self, sample: &[u32], nodes: &RoaringBitmap) -> f64 {
-        let (mut found, mut wanted) = (0usize, 0usize);
-        for &id in sample {
-            let query = &self.int8_arena[id as usize];
-            // one extra result each, since the query node finds itself
-            let exact = self.exact_simd_scan(query, nodes, 11);
-            let near = self.hnsw_filtered_search(query, nodes, 64, false);
-            for truth in exact.iter().filter(|n| n.id != id).take(10) {
-                wanted += 1;
-                found += usize::from(near.iter().take(41).any(|n| n.id == truth.id));
-            }
-        }
+        let (found, wanted) = sample
+            .par_iter()
+            .map(|&id| {
+                let query = &self.int8_arena[id as usize];
+                // one extra result each, since the query node finds itself
+                let exact = self.exact_simd_scan(query, nodes, 11);
+                let near = self.hnsw_filtered_search(query, nodes, 64, false);
+                let truths = exact.iter().filter(|n| n.id != id).take(10);
+                truths.fold((0usize, 0usize), |(found, wanted), truth| {
+                    let hit = near.iter().take(41).any(|n| n.id == truth.id);
+                    (found + usize::from(hit), wanted + 1)
+                })
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         if wanted == 0 {
             1.0
         } else {
@@ -667,6 +761,49 @@ mod tests {
 
     /// Embeddings come in clusters. A graph that links each node only to its closest neighbors
     /// splits into islands on such data, and no beam width can then reach the other ones.
+    #[test]
+    fn batch_build_is_repeatable_and_as_navigable_as_one_at_a_time() {
+        let dim = 16;
+        let mut seed = 11u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 40) as f32 / 8_388_608.0 - 1.0
+        };
+        let centers: Vec<Vec<f32>> = (0..30)
+            .map(|_| (0..dim).map(|_| next()).collect())
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..4_000)
+            .map(|i| {
+                let v: Vec<f32> = centers[i % 30].iter().map(|c| c + 0.3 * next()).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.iter().map(|x| x / norm).collect()
+            })
+            .collect();
+        let refs: Vec<Option<&[f32]>> = vecs.iter().map(|v| Some(v.as_slice())).collect();
+        let all: RoaringBitmap = (0..4_000).collect();
+        let sample: Vec<u32> = (0..4_000).step_by(20).collect();
+
+        let build = || {
+            let mut index = VectorIndex::new(dim);
+            index.insert_batch(&refs);
+            index
+        };
+        let batched = build();
+        assert_eq!(
+            batched.export_frozen_hnsw_tail(),
+            build().export_frozen_hnsw_tail()
+        );
+        let mut single = VectorIndex::new(dim);
+        for v in &vecs {
+            single.insert(v);
+        }
+        let (got, want) = (
+            batched.graph_recall(&sample, &all),
+            single.graph_recall(&sample, &all),
+        );
+        assert!(got >= want - 0.01, "batched {got} vs one at a time {want}");
+    }
+
     #[test]
     fn graph_recall_holds_on_clustered_vectors() {
         const DIM: usize = 96;

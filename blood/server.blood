@@ -240,7 +240,7 @@ pub fn BloodyDbService.delete(
 
 /// Executes a tenant-isolated 5-stage hybrid query.
 pub fn BloodyDbService.query(
-    svc: BloodyDbService,
+    mut svc: BloodyDbService,
     ctx: RequestContext,
     move query: bloodydb.query.HybridQuery,
 ) -> bloodydb.query.HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {

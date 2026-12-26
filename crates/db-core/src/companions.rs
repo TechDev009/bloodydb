@@ -188,29 +188,7 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
     }
 }
 
-/// Converts IEEE-754 binary16 (`f16`) bits back to `f32`.
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-    if exp == 0 {
-        if mant == 0 {
-            f32::from_bits(sign)
-        } else {
-            let val = (mant as f32) * 2.0f32.powi(-24);
-            if sign != 0 {
-                -val
-            } else {
-                val
-            }
-        }
-    } else if exp == 31 {
-        f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
-    } else {
-        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
-    }
-}
+pub use db_index::f16_bits_to_f32;
 
 /// Input quantized row for `vec.idx` (`ADB_VEC1`) serialization.
 #[derive(Debug, Clone)]
@@ -573,12 +551,8 @@ impl VecSegmentReader {
             return None;
         }
         let base = self.f16_off + idx * self.dim * 2;
-        let mut acc = 0.0f32;
-        for (j, &q) in query.iter().enumerate() {
-            let bits = read_u16_le(&self.bytes, base + j * 2)?;
-            acc += f16_bits_to_f32(bits) * q;
-        }
-        Some(acc)
+        let row = self.bytes.get(base..base + self.dim * 2)?;
+        Some(db_index::dot_f16le_f32(row, query))
     }
 
     /// Zero-copy filtered HNSW / ACORN 2-hop traversal directly over the `mmap` frozen CSR graph

@@ -671,6 +671,7 @@ pub fn SegmentReader.from_bytes(
     let meta = decode_segment_meta(meta_bytes)?
 
     // Verify BLAKE3 hashes for companion files
+    let records_digested = false
     let fi: u64 = 0u64
     while fi < meta.files.len() {
         let f = meta.files[fi]
@@ -682,6 +683,7 @@ pub fn SegmentReader.from_bytes(
             if !bytes32_eq(h, f.blake3) {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat blake3 mismatch" }
             }
+            records_digested = true
         } else if f.file_kind == FILE_KIND_ROARING {
             if roaring_bytes.len() != f.byte_len {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "meta.roar size mismatch" }
@@ -701,10 +703,13 @@ pub fn SegmentReader.from_bytes(
     if !has_magic8(records_bytes, 65u8, 68u8, 66u8, 95u8, 82u8, 69u8, 67u8, 49u8) {
         fail bloodydb.error.DbError.InvalidSegment { msg: "invalid records.dat magic" }
     }
-    let stored_rec_crc = bloodydb.primitives.read_u32_le(records_bytes, records_bytes.len() - 4u64) ?? 0u32
-    let comp_rec_crc = bloodydb.primitives.checksum_crc32(records_bytes[0u64..records_bytes.len() - 4u64])
-    if stored_rec_crc != comp_rec_crc {
-        fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat crc mismatch" }
+    // The digest above covers everything the CRC does, so it is checked only without one.
+    if !records_digested {
+        let stored_rec_crc = bloodydb.primitives.read_u32_le(records_bytes, records_bytes.len() - 4u64) ?? 0u32
+        let comp_rec_crc = bloodydb.primitives.checksum_crc32(records_bytes[0u64..records_bytes.len() - 4u64])
+        if stored_rec_crc != comp_rec_crc {
+            fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat crc mismatch" }
+        }
     }
 
     // Verify meta.roar header

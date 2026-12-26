@@ -305,6 +305,8 @@ def run_phase(engine, phase, data, db):
     """Runs one phase in a child process; returns its JSON plus peak memory in MB."""
     if engine == "bloodydb":
         cmd = [str(ROOT / "target/release/examples/compare"), phase, str(data), str(db)]
+    elif engine == "blood":
+        cmd = [os.environ["BLOOD_BIN"], "compare", phase, str(data), str(db)]
     else:
         cmd = [sys.executable, __file__, "--child", engine, phase, str(data), str(db)]
     done = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, timeout=3600)
@@ -334,7 +336,7 @@ def main():
     ap.add_argument("--dim", type=int, default=384)
     ap.add_argument("--uniform", action="store_true", help="unstructured vectors instead of clustered")
     ap.add_argument("--work", type=Path, required=True)
-    ap.add_argument("--engines", default="bloodydb,sqlite,lancedb,chroma,qdrant")
+    ap.add_argument("--engines", default="bloodydb,blood,sqlite,lancedb,chroma,qdrant")
     ap.add_argument("--phases", default="load,query,durable")
     args = ap.parse_args()
     tag = f"{args.n}-{args.dim}" + ("-uniform" if args.uniform else "")
@@ -345,6 +347,9 @@ def main():
     results = json.loads(out_path.read_text()) if out_path.exists() else {}
 
     for engine in args.engines.split(","):
+        if engine == "blood" and "BLOOD_BIN" not in os.environ:
+            print("blood skipped: set BLOOD_BIN", file=sys.stderr)
+            continue
         if engine == "qdrant" and "QDRANT_BIN" not in os.environ:
             print("qdrant skipped: set QDRANT_BIN", file=sys.stderr)
             continue

@@ -298,7 +298,7 @@ fn manifest_write_at_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs
     }
     try {
         let _ = std.sys.Fs.write_at(fd, offset, data)?
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } catch {
         e => fail bloodydb.error.from_io(path, e),
     }
@@ -315,7 +315,7 @@ fn manifest_truncate_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { 
     }
     try {
         std.sys.Fs.truncate(fd, new_len)?
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } catch {
         e => fail bloodydb.error.from_io(path, e),
     }

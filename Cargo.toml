@@ -25,8 +25,9 @@ perf = { level = "deny", priority = -1 }
 
 [workspace.dependencies]
 fcg-primitives = "0.14"
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["rayon"] }
 crc32fast = "1.4"
+rayon = "1.10"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 roaring = "0.12"
 serde = { version = "1.0", features = ["derive"] }

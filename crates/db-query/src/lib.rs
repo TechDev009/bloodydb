@@ -4,6 +4,7 @@
 pub mod bm25;
 pub mod planner;
 pub mod router;
+mod view;
 
 pub use bm25::{tokenize_hashes, Bm25Index};
 pub use planner::{recency_decay, HybridCollection, HybridHit, HybridQuery, HybridQueryResponse};

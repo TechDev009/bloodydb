@@ -1001,6 +1001,28 @@ pub struct VisibleMeta {
     pub source: RowSource,
 }
 
+/// IDs of `branch_id`'s segments, or `None` when its rows also depend on a parent or on pins.
+/// Segments are immutable and IDs are not reused while the engine is open, so equal lists mean equal
+/// segment rows.
+pub fn ShardEngine.standalone_segment_ids(e: ShardEngine, branch_id: u64) -> Option<Vec<u64>> {
+    if e.chain_has_pins(branch_id) {
+        return .None
+    }
+    let .Some(branch) = e.branches.get_view(branch_id) else {
+        return .None
+    }
+    if branch_id != bloodydb.record.MAIN_BRANCH_ID && branch.manifest.state.policy.parent_branch_id != branch_id {
+        return .None
+    }
+    let ids: Vec<u64> = Vec.with_capacity(branch.segments.len())
+    let i: u64 = 0u64
+    while i < branch.segments.len() {
+        ids.push(branch.segments[i].meta.segment_id)
+        i = i + 1u64
+    }
+    .Some(move ids)
+}
+
 /// Materializes a full `Record` from a Stage-1 `VisibleMeta` handle (used lazily in Stage 4).
 pub fn ShardEngine.materialize_visible(
     e: ShardEngine,
