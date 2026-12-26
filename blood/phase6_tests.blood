@@ -678,3 +678,27 @@ test "phase6: rows left out of the graph are still found and can be linked later
         k = k + 1u64
     }
 }
+
+test "phase6: buffered writes are kept across a reopen, on new and rotated logs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let engine = bloodydb.shard.ShardEngine.open("/buffered", 0u16, fork_test_policy())?
+        engine.set_durability(.Buffered)?
+        let _ = engine.put(0u64, fork_test_record(1u64))?
+        let _ = engine.flush_branch_to_segment(0u64, 0u8)?
+        let _ = engine.put(0u64, fork_test_record(2u64))?
+        let child = engine.create_branch(0u64, 0u64, 0u64, false)?
+        let _ = engine.put(child, fork_test_record(3u64))?
+        if engine.branches.get_view(child) is .Some(branch) {
+            assert branch.wal.durability is .Buffered
+        }
+        if engine.branches.get_view(0u64) is .Some(main) {
+            assert main.wal.durability is .Buffered
+        }
+        engine.sync()?
+        engine.set_durability(.Full)?
+
+        let reopened = bloodydb.shard.ShardEngine.open("/buffered", 0u16, fork_test_policy())?
+        assert reopened.durable_lsn(0u64)? == engine.durable_lsn(0u64)?
+        assert reopened.durable_lsn(child)? == engine.durable_lsn(child)?
+    }
+}

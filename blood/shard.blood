@@ -37,6 +37,7 @@ pub struct ShardEngine {
     pub branches: Map<u64, BranchRuntime>,
     pub next_branch_id: u64,
     pub next_segment_id: u64,
+    pub durability: bloodydb.wal.Durability,
 }
 
 fn manifest_path(root: str, shard_id: u16, branch_id: u64) -> str {
@@ -279,6 +280,7 @@ pub fn ShardEngine.open(
         branches: move branches,
         next_branch_id: max_branch_id + 1u64,
         next_segment_id: max_seg_id + 1u64,
+        durability: .Full,
     }
 }
 
@@ -431,12 +433,47 @@ pub fn ShardEngine.rotate_wal(
         },
     }
     branch.wal = move new_wal
+    branch.wal.durability = e.durability
     branch.wal_file_seq = next_seq
     e.branches.insert(branch_id, move branch)
     next_seq
 }
 
-/// Durable single-record write to `branch_id`, returning its assigned LSN.
+/// How far a write has got when it is acknowledged, on every branch. The default is `.Full`; going
+/// back to it syncs what was written in the meantime.
+pub fn ShardEngine.set_durability(
+    mut e: ShardEngine,
+    durability: bloodydb.wal.Durability,
+) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    if durability is .Full {
+        e.sync()?
+    }
+    e.durability = durability
+    let ids = e.branch_ids()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if e.branches.remove(ids[i]) is .Some(branch) {
+            branch.wal.durability = e.durability
+            e.branches.insert(ids[i], move branch)
+        }
+        i = i + 1u64
+    }
+}
+
+/// Puts every acknowledged write on stable storage.
+pub fn ShardEngine.sync(e: ShardEngine) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let ids = e.branch_ids()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if e.branches.get_view(ids[i]) is .Some(branch) {
+            branch.wal.sync()?
+        }
+        i = i + 1u64
+    }
+}
+
+/// Single-record write to `branch_id`, durable unless `set_durability` says otherwise, returning
+/// its assigned LSN.
 pub fn ShardEngine.put(
     mut e: ShardEngine,
     branch_id: u64,
@@ -663,6 +700,7 @@ pub fn ShardEngine.create_branch(
         },
     }
     e.branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main)
+    rt.wal.durability = e.durability
     e.branches.insert(branch_id, move rt)
     branch_id
 }
@@ -768,6 +806,7 @@ pub fn ShardEngine.flush_branch_to_segment(
     branch.own_segments = branch.own_segments + 1u64
     branch.memtable = bloodydb.memtable.Memtable.new()
     branch.wal = move new_wal
+    branch.wal.durability = e.durability
     branch.wal_file_seq = next_seq
     e.branches.insert(branch_id, move branch)
 
