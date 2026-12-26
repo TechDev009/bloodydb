@@ -29,6 +29,9 @@ pub struct ManifestState {
     pub pinned_segments: Map<u64, SegmentRef>,
     /// Child branch IDs, recorded in `main`'s manifest.
     pub active_child_branches: Map<u64, bool>,
+    /// Highest ID ever passed to `AddBranch`, dropped branches included. IDs are never reissued:
+    /// a dropped branch can leave WAL files behind that its successor would replay.
+    pub max_child_branch_id: u64,
     pub checkpoint_lsn: u64,
     pub wal_file_seq: u64,
     pub wal_base_lsn: u64,
@@ -40,6 +43,7 @@ pub fn ManifestState.new(policy: bloodydb.record.BranchPolicy) -> ManifestState 
         active_segments: Map.new(),
         pinned_segments: Map.new(),
         active_child_branches: Map.new(),
+        max_child_branch_id: 0u64,
         checkpoint_lsn: policy.fork_lsn,
         wal_file_seq: 1u64,
         wal_base_lsn: policy.fork_lsn + 1u64,
@@ -72,6 +76,7 @@ pub fn ManifestState.apply(mut s: ManifestState, op: ManifestOp) {
         },
         .AddBranch { branch_id } => {
             s.active_child_branches.insert(branch_id, true)
+            if branch_id > s.max_child_branch_id { s.max_child_branch_id = branch_id }
         },
         .DropBranch { branch_id } => {
             let _ = s.active_child_branches.remove(branch_id)

@@ -230,7 +230,7 @@ pub fn ShardEngine.open(
 
     // New IDs must clear everything any branch manifest references.
     let max_seg_id = max_segment_id(main_rt.manifest.state, 0u64)
-    let max_branch_id: u64 = 0u64
+    let max_branch_id = main_rt.manifest.state.max_child_branch_id
     let registered = main_rt.manifest.state.active_child_branches.keys_view()
     let child_ids: Vec<u64> = Vec.with_capacity(registered.len())
     let ri: u64 = 0u64
@@ -249,7 +249,6 @@ pub fn ShardEngine.open(
         if child_id == bloodydb.record.MAIN_BRANCH_ID {
             continue
         }
-        if child_id > max_branch_id { max_branch_id = child_id }
         let cpath = manifest_path(root, shard_id, child_id)
         let cexists = try {
             std.sys.Fs.exists(cpath)?

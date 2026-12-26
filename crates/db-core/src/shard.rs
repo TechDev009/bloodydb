@@ -131,7 +131,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .copied()
             .max()
             .unwrap_or(0);
-        let mut max_branch_id = MAIN_BRANCH_ID;
+        let max_branch_id = main.manifest.state().max_child_branch_id;
         let mut branches = HashMap::new();
         branches.insert(MAIN_BRANCH_ID, main);
 
@@ -164,7 +164,6 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 .max()
                 .unwrap_or(0);
             max_seg_id = max_seg_id.max(child_max_seg);
-            max_branch_id = max_branch_id.max(child_id);
             branches.insert(child_id, child);
         }
 
@@ -502,7 +501,9 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .chain(removed.manifest.state().pinned_segments.keys())
             .copied()
             .collect();
-        let old_wal_seqs = removed.manifest.state().wal_file_seq..=removed.wal_seq;
+        // From 1, not the manifest's `wal_file_seq`: a flush that crashed before unlinking the WAL
+        // it replaced leaves it behind, and nothing else would reclaim it.
+        let old_wal_seqs = 1..=removed.wal_seq;
         let old_manifest_path = removed.manifest.path().to_path_buf();
         drop(removed);
 
@@ -2059,6 +2060,86 @@ mod dst_tests {
                     .unwrap();
             main.append(ManifestOp::DropBranch { branch_id: child })
                 .unwrap();
+        });
+    }
+
+    /// Databases written by older builds can already hold the WAL of a dropped branch: a child flush
+    /// crashed before unlinking it and the drop skipped it. `flushes` picks its `file_seq`.
+    fn assert_fork_ignores_wal_of_dropped_branch(flushes: u64) {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let open = || {
+            ShardEngine::open(
+                Arc::clone(&io),
+                Arc::clone(&clock),
+                PathBuf::from("/sim"),
+                0,
+                prod_main_policy(),
+            )
+            .unwrap()
+        };
+        let record = |id: u64| make_record(id, 7, format!("r{id}"), 0);
+
+        let mut engine = open();
+        engine.put(MAIN_BRANCH_ID, record(1)).unwrap();
+        let dropped = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+        for _ in 1..flushes {
+            engine.put(dropped, record(2)).unwrap();
+            engine.flush_memtable(dropped).unwrap();
+        }
+        engine.put(dropped, record(3)).unwrap();
+        let orphan = engine.wal_file_path(dropped).unwrap().to_path_buf();
+        let bytes = io.read_all(&orphan).unwrap();
+        engine.flush_memtable(dropped).unwrap();
+        engine.drop_branch(dropped).unwrap();
+        // `drop_branch` now unlinks it, so put it back as an older build would have left it.
+        io.write_at(&orphan, 0, &bytes).unwrap();
+        drop(engine);
+
+        let mut engine = open();
+        let child = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+        // With more than one flush the orphan sits past the new WAL and needs a frame before it.
+        for _ in 1..flushes {
+            engine.put(child, record(4)).unwrap();
+        }
+        let check = |engine: &ShardEngine<Arc<MemoryStorageIo>, Arc<MockClock>>| {
+            assert!(engine.get_owned(child, 1, None).unwrap().is_some());
+            assert!(engine.get_owned(child, 2, None).unwrap().is_none());
+            assert!(engine.get_owned(child, 3, None).unwrap().is_none());
+        };
+        check(&engine);
+        drop(engine);
+        check(&open());
+    }
+
+    #[test]
+    fn fork_ignores_first_wal_of_dropped_branch() {
+        assert_fork_ignores_wal_of_dropped_branch(1);
+    }
+
+    #[test]
+    fn fork_ignores_later_wal_of_dropped_branch() {
+        assert_fork_ignores_wal_of_dropped_branch(2);
+    }
+
+    #[test]
+    fn fork_ignores_wal_left_by_interrupted_flush_of_a_dropped_branch() {
+        assert_fork_ignores_leftover(|engine, io| {
+            let child = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+            engine
+                .put(child, make_record(4, 7, "first".into(), 0))
+                .unwrap();
+            engine.flush_memtable(child).unwrap();
+            engine
+                .put(child, make_record(3, 7, "dropped".into(), 0))
+                .unwrap();
+            let wal2 = engine.wal_file_path(child).unwrap().to_path_buf();
+            let superseded = io.read_all(&wal2).unwrap();
+            engine.flush_memtable(child).unwrap();
+            // Crash before that flush unlinked the WAL it replaced; the branch is dropped later.
+            io.write_at(&wal2, 0, &superseded).unwrap();
+            engine.drop_branch(child).unwrap();
+            assert!(!io.exists(&wal2));
         });
     }
 
