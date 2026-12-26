@@ -17,7 +17,7 @@ Add `--uniform` for unstructured vectors. Without `BLOOD_BIN` or `QDRANT_BIN`, t
 
 ## Results, 2026-12-27
 
-BloodyDB `279e5a3`, Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
+BloodyDB `279e5a3` (the memory row: `ee7c5b2`), Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
 0.1.9, Qdrant 1.21.0. 384 dimensions, clustered unit vectors, top 10, 200 queries. Engines ran one
 after another on a shared machine (1-minute load average 15 to 23), so compare orders of magnitude,
 not small gaps.
@@ -45,7 +45,7 @@ not small gaps.
 | Cold open | 26 | 71 | 31 | 37 | 90 | 1195 |
 | Bulk load (s) | 2.80 | 4.51 | 2.26 | 7.01 | 30.88 | 6.42 |
 | Single durable write | 4.05 | 4.04 | 4.05 | 1.51 | 2.67 | 0.26 |
-| Peak memory while loading (MB) | 1417 | 1080 | 241 | 1343 | 820 | 1567 |
+| Peak memory while loading (MB) | 1277 | 943 | 241 | 1297 | 750 | 1537 |
 
 `-` means not measured by this harness. Recall@10 was 0.997 or higher for every engine.
 
@@ -59,9 +59,10 @@ took about 2 ms, against 0.3 ms after.
 
 ### Before a flush
 
-Records that have not been flushed are searched in memory. The vector graph over them is built by the
-first search that needs it, not on insert. Rust, 100,000 unflushed records: the first vector search
-took 752 ms and later ones 13 ms. Flush after a bulk load.
+Records that have not been flushed are searched in memory. Their index, quantized vectors and graph,
+is built by the first search that needs it, not on insert. With 100,000 unflushed records on
+`ee7c5b2`, the first vector search took about 1 s in Rust and 6.5 s in Blood, which builds the graph
+on one thread; later ones took about 10 and 20 ms. Flush after a bulk load.
 
 ### Searches between writes
 
