@@ -279,6 +279,22 @@ pub fn encode_record_into(rec: Record, mut out: std.bytes.Bytes) {
     }
 }
 
+/// At least the encoded size of `rec`, so a buffer for many records can be sized once.
+pub fn encoded_len_bound(rec: Record) -> u64 {
+    // Ten bytes is the longest varint.
+    let n = 128u64
+    if rec.text is .Some(t) { n = n + t.len() }
+    if rec.vector is .Some(v) { n = n + 4u64 * v.len() }
+    n = n + 24u64 * rec.edges.len()
+    let i: u64 = 0u64
+    while i < rec.attrs.len() {
+        n = n + 32u64
+        if rec.attrs[i].val is .Str(s) { n = n + s.len() }
+        i = i + 1u64
+    }
+    n
+}
+
 pub fn encode_record(rec: Record) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(128u64)
     encode_record_into(rec, mut out)

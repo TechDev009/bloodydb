@@ -705,6 +705,9 @@ pub fn ShardEngine.create_branch(
     branch_id
 }
 
+/// Frees an encoded segment's buffers.
+fn release_bundle(move bundle: bloodydb.segment.EncodedSegmentBundle) {}
+
 /// Flushes a branch's memtable to an immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`)
 /// and records it durably in the branch's `ADB_BRN1` manifest.
 pub fn ShardEngine.flush_branch_to_segment(
@@ -719,32 +722,22 @@ pub fn ShardEngine.flush_branch_to_segment(
     let seg_id = e.next_segment_id
     e.next_segment_id = e.next_segment_id + 1u64
 
-    let inputs: Vec<bloodydb.segment.SegmentInput> = Vec.with_capacity(branch.memtable.entries.len())
+    let keys: Vec<bloodydb.segment.RowKey> = Vec.with_capacity(branch.memtable.entries.len())
     let i: u64 = 0u64
     while i < branch.memtable.entries.len() {
         match branch.memtable.entries[i] {
             .Put(rec) => {
-                inputs.push(bloodydb.segment.SegmentInput {
-                    record_id: rec.id,
-                    lsn: rec.lsn,
-                    tombstone: false,
-                    record: .Some(rec.clone()),
-                })
+                keys.push(bloodydb.segment.RowKey { record_id: rec.id, lsn: rec.lsn, tombstone: false, at: i })
             },
             .Tombstone { record_id, lsn, .. } => {
-                inputs.push(bloodydb.segment.SegmentInput {
-                    record_id,
-                    lsn,
-                    tombstone: true,
-                    record: .None,
-                })
+                keys.push(bloodydb.segment.RowKey { record_id, lsn, tombstone: true, at: i })
             },
         }
         i = i + 1u64
     }
 
     let bundle = try {
-        bloodydb.segment.encode_segment_bundle(seg_id, level, move inputs)?
+        bloodydb.segment.encode_entries(seg_id, level, move keys, branch.memtable.entries)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -780,6 +773,8 @@ pub fn ShardEngine.flush_branch_to_segment(
         }
         // The rotated WAL exists before the manifest points at it.
         let new_wal = bloodydb.wal.WalWriter.create(next_path, hdr)?
+        // The encoded files are on disk; let go of them before reading them back.
+        release_bundle(move bundle)
         let reader = bloodydb.segment.SegmentReader.open(sdir)?
         let first_seq = branch.manifest.state.wal_file_seq
         branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(sref))?
@@ -1723,6 +1718,7 @@ pub fn ShardEngine.compact_branch(
             })?
             di = di + 1u64
         }
+        release_bundle(move bundle)
         bloodydb.segment.SegmentReader.open(sdir)?
     } catch {
         err => {

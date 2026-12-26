@@ -421,21 +421,35 @@ pub fn VecRowInput.from_f32_slice(vec: Option<Vec<f32>>, dim: u64) -> VecRowInpu
     }
 }
 
-/// Encodes 64-byte aligned `int8`, `1-bit`, and `f16` vector matrices into `vec.idx` (`ADB_VEC1`).
-pub fn encode_vec_file(dim: u16, rows: Vec<VecRowInput>) -> Vec<u8> fails { bloodydb.error.DbError } {
+/// A `vec.idx` being written one row at a time, so no second copy of the vectors is built first.
+pub struct VecFile {
+    pub out: std.bytes.Bytes,
+    pub dim_u64: u64,
+    pub int8_off: u64,
+    pub int8_stride: u64,
+    pub bin_words_len: u64,
+    pub bin_off: u64,
+    pub bin_stride: u64,
+    pub f16_off: u64,
+    pub f16_stride: u64,
+}
+
+/// Lays out a file of `count` rows, with room for `spare` more bytes after them.
+pub fn VecFile.new(dim: u16, count: u64, spare: u64) -> VecFile {
     let dim_u64 = dim.to_u64()
-    let row_count = rows.len().to_u32()
+    let row_count = count.to_u32()
     let int8_stride = bloodydb.primitives.align_up(8u64 + dim_u64, 64u64)
     let bin_words_len = if dim_u64 == 0u64 { 0u64 } else { (dim_u64 + 63u64) / 64u64 }
     let bin_stride = bloodydb.primitives.align_up(bin_words_len * 8u64, 64u64)
     let f16_stride = dim_u64 * 2u64
 
     let int8_off = bloodydb.primitives.align_up(VEC_HEADER_LEN, 64u64)
-    let bin_off = bloodydb.primitives.align_up(int8_off + rows.len() * int8_stride, 64u64)
-    let f16_off = bloodydb.primitives.align_up(bin_off + rows.len() * bin_stride, 64u64)
-    let hnsw_off = bloodydb.primitives.align_up(f16_off + rows.len() * f16_stride, 64u64)
+    let bin_off = bloodydb.primitives.align_up(int8_off + count * int8_stride, 64u64)
+    let f16_off = bloodydb.primitives.align_up(bin_off + count * bin_stride, 64u64)
+    let hnsw_off = bloodydb.primitives.align_up(f16_off + count * f16_stride, 64u64)
 
-    let out = std.bytes.Bytes.zeroed(hnsw_off)
+    let out = std.bytes.Bytes.with_capacity(hnsw_off + spare)
+    out.resize(hnsw_off, 0u8)
     // Header: ADB_VEC1 (0..8)
     let s = out.slice_mut(0u64, 8u64)
     s[0] = 65u8; s[1] = 68u8; s[2] = 66u8; s[3] = 95u8
@@ -450,38 +464,62 @@ pub fn encode_vec_file(dim: u16, rows: Vec<VecRowInput>) -> Vec<u8> fails { bloo
     out.put_u64_le(32u64, f16_off)
     out.put_u64_le(40u64, hnsw_off)
 
-    let idx: u64 = 0u64
-    while idx < rows.len() {
-        let i8_base = int8_off + idx * int8_stride
-        out.put_u32_le(i8_base, bloodydb.quant.f32_to_bits(rows[idx].scale))
-        out.put_u32_le(i8_base + 4u64, bloodydb.quant.f32_to_bits(rows[idx].min_val))
-        let qlen = if rows[idx].int8_vec.len() < dim_u64 { rows[idx].int8_vec.len() } else { dim_u64 }
-        let qslice = out.slice_mut(i8_base + 8u64, i8_base + 8u64 + qlen)
-        let j: u64 = 0u64
-        while j < qlen {
-            qslice[j] = rows[idx].int8_vec[j].to_u8()
-            j = j + 1u64
-        }
+    VecFile {
+        out: move out,
+        dim_u64,
+        int8_off,
+        int8_stride,
+        bin_words_len,
+        bin_off,
+        bin_stride,
+        f16_off,
+        f16_stride,
+    }
+}
 
-        let bin_base = bin_off + idx * bin_stride
-        let blen = if rows[idx].bin_words.len() < bin_words_len { rows[idx].bin_words.len() } else { bin_words_len }
-        let bj: u64 = 0u64
-        while bj < blen {
-            out.put_u64_le(bin_base + bj * 8u64, rows[idx].bin_words[bj])
-            bj = bj + 1u64
-        }
-
-        let f16_base = f16_off + idx * f16_stride
-        let flen = if rows[idx].f16_vec.len() < dim_u64 { rows[idx].f16_vec.len() } else { dim_u64 }
-        let fj: u64 = 0u64
-        while fj < flen {
-            out.put_u16_le(f16_base + fj * 2u64, rows[idx].f16_vec[fj])
-            fj = fj + 1u64
-        }
-        idx = idx + 1u64
+pub fn VecFile.put(mut f: VecFile, idx: u64, row: VecRowInput) {
+    let i8_base = f.int8_off + idx * f.int8_stride
+    f.out.put_u32_le(i8_base, bloodydb.quant.f32_to_bits(row.scale))
+    f.out.put_u32_le(i8_base + 4u64, bloodydb.quant.f32_to_bits(row.min_val))
+    let qlen = if row.int8_vec.len() < f.dim_u64 { row.int8_vec.len() } else { f.dim_u64 }
+    let qslice = f.out.slice_mut(i8_base + 8u64, i8_base + 8u64 + qlen)
+    let j: u64 = 0u64
+    while j < qlen {
+        qslice[j] = row.int8_vec[j].to_u8()
+        j = j + 1u64
     }
 
+    let bin_base = f.bin_off + idx * f.bin_stride
+    let blen = if row.bin_words.len() < f.bin_words_len { row.bin_words.len() } else { f.bin_words_len }
+    let bj: u64 = 0u64
+    while bj < blen {
+        f.out.put_u64_le(bin_base + bj * 8u64, row.bin_words[bj])
+        bj = bj + 1u64
+    }
+
+    let f16_base = f.f16_off + idx * f.f16_stride
+    let flen = if row.f16_vec.len() < f.dim_u64 { row.f16_vec.len() } else { f.dim_u64 }
+    let fj: u64 = 0u64
+    while fj < flen {
+        f.out.put_u16_le(f16_base + fj * 2u64, row.f16_vec[fj])
+        fj = fj + 1u64
+    }
+}
+
+pub fn VecFile.into_vec(move f: VecFile) -> Vec<u8> {
+    let out = move f.out
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes 64-byte aligned `int8`, `1-bit`, and `f16` vector matrices into `vec.idx` (`ADB_VEC1`).
+pub fn encode_vec_file(dim: u16, rows: Vec<VecRowInput>) -> Vec<u8> fails { bloodydb.error.DbError } {
+    let file = VecFile.new(dim, rows.len(), 0u64)
+    let idx: u64 = 0u64
+    while idx < rows.len() {
+        file.put(idx, rows[idx])
+        idx = idx + 1u64
+    }
+    file.into_vec()
 }
 
 /// Zero-copy view into an optional frozen CSR HNSW tail appended at `hnsw_off` inside `vec.idx`.
