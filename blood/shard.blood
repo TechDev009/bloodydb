@@ -705,9 +705,6 @@ pub fn ShardEngine.create_branch(
     branch_id
 }
 
-/// Frees an encoded segment's buffers.
-fn release_bundle(move bundle: bloodydb.segment.EncodedSegmentBundle) {}
-
 /// Flushes a branch's memtable to an immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`)
 /// and records it durably in the branch's `ADB_BRN1` manifest.
 pub fn ShardEngine.flush_branch_to_segment(
@@ -736,8 +733,10 @@ pub fn ShardEngine.flush_branch_to_segment(
         i = i + 1u64
     }
 
-    let bundle = try {
-        bloodydb.segment.encode_entries(seg_id, level, move keys, branch.memtable.entries)?
+    let sdir = segment_dir_path(e.root, e.shard_id, seg_id)
+    let meta = try {
+        bloodydb.segment.remove_segment_bundle(sdir)?
+        bloodydb.segment.write_entries(sdir, seg_id, level, move keys, branch.memtable.entries)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -745,9 +744,8 @@ pub fn ShardEngine.flush_branch_to_segment(
         },
     }
 
-    let sdir = segment_dir_path(e.root, e.shard_id, seg_id)
-    let checkpoint_lsn = if bundle.meta.max_lsn > branch.wal.last_lsn {
-        bundle.meta.max_lsn
+    let checkpoint_lsn = if meta.max_lsn > branch.wal.last_lsn {
+        meta.max_lsn
     } else {
         branch.wal.last_lsn
     }
@@ -762,19 +760,15 @@ pub fn ShardEngine.flush_branch_to_segment(
         created_at_ns: std.sys.Clock.now(),
     }
     let flushed = try {
-        bloodydb.segment.remove_segment_bundle(sdir)?
-        bloodydb.segment.write_segment_bundle(sdir, bundle)?
         let sref = bloodydb.manifest.SegmentRef {
             segment_id: seg_id,
             level,
-            min_lsn: bundle.meta.min_lsn,
-            max_lsn: bundle.meta.max_lsn,
-            record_count: bundle.meta.record_count,
+            min_lsn: meta.min_lsn,
+            max_lsn: meta.max_lsn,
+            record_count: meta.record_count,
         }
         // The rotated WAL exists before the manifest points at it.
         let new_wal = bloodydb.wal.WalWriter.create(next_path, hdr)?
-        // The encoded files are on disk; let go of them before reading them back.
-        release_bundle(move bundle)
         let reader = bloodydb.segment.SegmentReader.open(sdir)?
         let first_seq = branch.manifest.state.wal_file_seq
         branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(sref))?
@@ -1690,8 +1684,10 @@ pub fn ShardEngine.compact_branch(
     let new_seg_id = e.next_segment_id
     e.next_segment_id = e.next_segment_id + 1u64
 
-    let bundle = try {
-        bloodydb.segment.encode_segment_bundle(new_seg_id, 1u8, move surviving)?
+    let sdir = segment_dir_path(e.root, e.shard_id, new_seg_id)
+    let meta = try {
+        bloodydb.segment.remove_segment_bundle(sdir)?
+        bloodydb.segment.write_segment(sdir, new_seg_id, 1u8, move surviving)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -1699,16 +1695,13 @@ pub fn ShardEngine.compact_branch(
         },
     }
 
-    let sdir = segment_dir_path(e.root, e.shard_id, new_seg_id)
     let l1_reader = try {
-        bloodydb.segment.remove_segment_bundle(sdir)?
-        bloodydb.segment.write_segment_bundle(sdir, bundle)?
         let l1_ref = bloodydb.manifest.SegmentRef {
             segment_id: new_seg_id,
             level: 1u8,
-            min_lsn: bundle.meta.min_lsn,
-            max_lsn: bundle.meta.max_lsn,
-            record_count: bundle.meta.record_count,
+            min_lsn: meta.min_lsn,
+            max_lsn: meta.max_lsn,
+            record_count: meta.record_count,
         }
         branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(l1_ref))?
         let di: u64 = 0u64
@@ -1718,7 +1711,6 @@ pub fn ShardEngine.compact_branch(
             })?
             di = di + 1u64
         }
-        release_bundle(move bundle)
         bloodydb.segment.SegmentReader.open(sdir)?
     } catch {
         err => {

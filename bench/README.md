@@ -47,6 +47,11 @@ not small gaps.
 | Single durable write | 4.05 | 4.04 | 4.05 | 1.51 | 2.67 | 0.26 |
 | Peak memory while loading (MB) | 1277 | 943 | 241 | 1297 | 750 | 1537 |
 
+The memory row is peak resident size, which also counts pages already freed but not yet reclaimed.
+With each segment file written as soon as it is built, the peak footprint of a 100,000-record
+load (`/usr/bin/time -l`, BloodyDB only) is 675 MB in Rust and 550 MB in Blood; resident size is
+unchanged.
+
 `-` means not measured by this harness. Recall@10 was 0.997 or higher for every engine.
 
 Bulk load moves with machine load: Blood took 4.2 to 5.8 s across repeated runs.

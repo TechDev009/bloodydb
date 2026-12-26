@@ -110,8 +110,92 @@ const VEC_ROWS_PER_PASS: usize = 4096;
 pub fn encode_segment_bundle(
     segment_id: u64,
     level: u8,
-    mut entries: Vec<SegmentInput>,
+    entries: Vec<SegmentInput>,
 ) -> Result<EncodedSegmentBundle> {
+    let (mut records_bytes, mut roaring_bytes) = (Vec::new(), Vec::new());
+    let (mut bm25_bytes, mut vec_bytes, mut csr_bytes) = (None, None, None);
+    let (meta, meta_bytes) = encode_segment(segment_id, level, entries, |file_kind, bytes| {
+        match file_kind {
+            FILE_KIND_RECORDS => records_bytes = bytes,
+            FILE_KIND_ROARING => roaring_bytes = bytes,
+            FILE_KIND_BM25 => bm25_bytes = Some(bytes),
+            FILE_KIND_VEC => vec_bytes = Some(bytes),
+            _ => csr_bytes = Some(bytes),
+        }
+        Ok(())
+    })?;
+    Ok(EncodedSegmentBundle {
+        meta,
+        meta_bytes,
+        records_bytes,
+        roaring_bytes,
+        bm25_bytes,
+        vec_bytes,
+        csr_bytes,
+    })
+}
+
+/// Encodes a segment into `seg_dir`, writing and freeing each file as soon as it is built, so the
+/// files are never all in memory together. `segment.meta` is written last. The bytes are those of
+/// `encode_segment_bundle`.
+pub fn write_segment<I: StorageIo>(
+    io: &I,
+    seg_dir: &Path,
+    segment_id: u64,
+    level: u8,
+    entries: Vec<SegmentInput>,
+) -> Result<SegmentMeta> {
+    let written = encode_segment(segment_id, level, entries, |file_kind, bytes| {
+        write_file(io, &seg_dir.join(file_name(file_kind)), &bytes)
+    })
+    .and_then(|(meta, meta_bytes)| {
+        write_file(io, &seg_dir.join("segment.meta"), &meta_bytes)?;
+        Ok(meta)
+    });
+    if written.is_err() {
+        // Nothing references a segment that was not finished; the first error is the one to report.
+        let _ = io.remove_dir_all(seg_dir);
+    }
+    written
+}
+
+fn file_name(file_kind: u8) -> &'static str {
+    match file_kind {
+        FILE_KIND_RECORDS => "records.dat",
+        FILE_KIND_ROARING => "meta.roar",
+        FILE_KIND_BM25 => "text.bm25",
+        FILE_KIND_VEC => "vec.idx",
+        _ => "graph.csr",
+    }
+}
+
+fn write_file<I: StorageIo>(io: &I, path: &Path, bytes: &[u8]) -> Result<()> {
+    io.write_at(path, 0, bytes)?;
+    io.sync_file(path)?;
+    Ok(())
+}
+
+/// Hands each file to `emit` once it is built, and records its size and digest for the metadata.
+fn hand_over(
+    files: &mut Vec<SegmentFileEntry>,
+    emit: &mut impl FnMut(u8, Vec<u8>) -> Result<()>,
+    file_kind: u8,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    files.push(SegmentFileEntry {
+        file_kind,
+        byte_len: bytes.len() as u64,
+        blake3: blake3_digest(&bytes),
+    });
+    emit(file_kind, bytes)
+}
+
+fn encode_segment(
+    segment_id: u64,
+    level: u8,
+    mut entries: Vec<SegmentInput>,
+    mut emit: impl FnMut(u8, Vec<u8>) -> Result<()>,
+) -> Result<(SegmentMeta, Vec<u8>)> {
     entries.sort_unstable_by(|a, b| a.record_id.cmp(&b.record_id).then(b.lsn.cmp(&a.lsn)));
     let record_count = entries.len();
     let record_count_u32 = u32::try_from(record_count)
@@ -213,6 +297,8 @@ pub fn encode_segment_bundle(
     header[40..48].copy_from_slice(&arena_len.to_le_bytes());
     let rec_crc = checksum_crc32(&records_bytes);
     records_bytes.extend_from_slice(&rec_crc.to_le_bytes());
+    let mut files = Vec::new();
+    hand_over(&mut files, &mut emit, FILE_KIND_RECORDS, records_bytes)?;
 
     // Assemble meta.roar (`ADB_ROR1`).
     let key_count_u32 = u32::try_from(roar_map.len())
@@ -244,6 +330,7 @@ pub fn encode_segment_bundle(
     debug_assert_eq!(roaring_bytes.len(), ROARING_HEADER_LEN);
     roaring_bytes.extend_from_slice(&dir_bytes);
     roaring_bytes.extend_from_slice(&blob_bytes);
+    hand_over(&mut files, &mut emit, FILE_KIND_ROARING, roaring_bytes)?;
 
     // Assemble optional companion indexes (`text.bm25`, `vec.idx`, `graph.csr`).
     let has_text = entries
@@ -316,12 +403,17 @@ pub fn encode_segment_bundle(
         Ok(Some(bytes))
     };
     let (bm25_bytes, vec_bytes) = rayon::join(encode_bm25, encode_vec);
-    let (bm25_bytes, vec_bytes) = (bm25_bytes?, vec_bytes?);
+    if let Some(bytes) = bm25_bytes? {
+        hand_over(&mut files, &mut emit, FILE_KIND_BM25, bytes)?;
+    }
+    if let Some(bytes) = vec_bytes? {
+        hand_over(&mut files, &mut emit, FILE_KIND_VEC, bytes)?;
+    }
 
     let has_edges = entries
         .iter()
         .any(|e| e.record.as_ref().is_some_and(|r| !r.edges.is_empty()));
-    let csr_bytes = if has_edges {
+    if has_edges {
         let mut id_to_row: HashMap<u64, usize> = HashMap::with_capacity(record_count);
         for (idx, entry) in entries.iter().enumerate() {
             id_to_row.entry(entry.record_id).or_insert(idx);
@@ -348,47 +440,10 @@ pub fn encode_segment_bundle(
                 }
             }
         }
-        Some(encode_csr_file(&fwd, &rev)?)
-    } else {
-        None
-    };
+        let bytes = encode_csr_file(&fwd, &rev)?;
+        hand_over(&mut files, &mut emit, FILE_KIND_CSR, bytes)?;
+    }
 
-    // Build segment.meta (`ADB_SEG1`).
-    let rec_hash: [u8; 32] = blake3_digest(&records_bytes);
-    let roar_hash: [u8; 32] = blake3_digest(&roaring_bytes);
-    let mut files = vec![
-        SegmentFileEntry {
-            file_kind: FILE_KIND_RECORDS,
-            byte_len: records_bytes.len() as u64,
-            blake3: rec_hash,
-        },
-        SegmentFileEntry {
-            file_kind: FILE_KIND_ROARING,
-            byte_len: roaring_bytes.len() as u64,
-            blake3: roar_hash,
-        },
-    ];
-    if let Some(b) = &bm25_bytes {
-        files.push(SegmentFileEntry {
-            file_kind: FILE_KIND_BM25,
-            byte_len: b.len() as u64,
-            blake3: blake3_digest(b),
-        });
-    }
-    if let Some(b) = &vec_bytes {
-        files.push(SegmentFileEntry {
-            file_kind: FILE_KIND_VEC,
-            byte_len: b.len() as u64,
-            blake3: blake3_digest(b),
-        });
-    }
-    if let Some(b) = &csr_bytes {
-        files.push(SegmentFileEntry {
-            file_kind: FILE_KIND_CSR,
-            byte_len: b.len() as u64,
-            blake3: blake3_digest(b),
-        });
-    }
     let live_bytes = arena_len;
     let meta = SegmentMeta {
         segment_id,
@@ -403,15 +458,7 @@ pub fn encode_segment_bundle(
     };
     let meta_bytes = encode_segment_meta(&meta)?;
 
-    Ok(EncodedSegmentBundle {
-        meta,
-        meta_bytes,
-        records_bytes,
-        roaring_bytes,
-        bm25_bytes,
-        vec_bytes,
-        csr_bytes,
-    })
+    Ok((meta, meta_bytes))
 }
 
 /// Builds the frozen HNSW tail of `vec.idx`, or nothing when the segment is better scanned: too
@@ -941,6 +988,50 @@ mod tests {
         write_segment_bundle(&io, seg_dir, &bundle).expect("write");
         io.corrupt_byte(&seg_dir.join("records.dat"), 80);
         assert!(SegmentReader::open(&io, seg_dir).is_err());
+    }
+
+    #[test]
+    fn writing_file_by_file_gives_the_same_segment() {
+        let entries = || {
+            (0..40u64)
+                .map(|i| {
+                    let mut rec = sample_record(i + 1, 1, "note", "file by file");
+                    rec.vector = Some(vec![i as f32, -0.5, 0.25, 0.0]);
+                    rec.edges.push(Edge {
+                        target_id: 1,
+                        kind: 3,
+                        weight: 0.5,
+                    });
+                    SegmentInput {
+                        record_id: i + 1,
+                        lsn: i + 1,
+                        tombstone: false,
+                        record: Some(Arc::new(rec)),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let io = MemoryStorageIo::new();
+        let whole = Path::new("/whole");
+        let bundle = encode_segment_bundle(7, 1, entries()).expect("encode");
+        write_segment_bundle(&io, whole, &bundle).expect("write bundle");
+        let streamed = Path::new("/streamed");
+        let meta = write_segment(&io, streamed, 7, 1, entries()).expect("write segment");
+        assert_eq!(meta, bundle.meta);
+        for name in [
+            "records.dat",
+            "meta.roar",
+            "text.bm25",
+            "vec.idx",
+            "graph.csr",
+            "segment.meta",
+        ] {
+            assert_eq!(
+                io.read_all(&streamed.join(name)).expect(name),
+                io.read_all(&whole.join(name)).expect(name),
+                "{name}"
+            );
+        }
     }
 
     #[test]

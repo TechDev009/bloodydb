@@ -514,3 +514,54 @@ test "phase1: blake3 matches the standard library at every tree shape" {
         k = k + 1u64
     }
 }
+
+fn streamed_inputs() -> Vec<bloodydb.segment.SegmentInput> {
+    let inputs: Vec<bloodydb.segment.SegmentInput> = Vec.new()
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let rec = make_record(i + 1u64, 1u32, "file by file", 0u64)
+        rec.lsn = i + 1u64
+        let v: Vec<f32> = Vec.new()
+        v.push(i.to_f32()); v.push(0.0f32 - 0.5f32); v.push(0.25f32); v.push(0.0f32)
+        rec.vector = .Some(move v)
+        rec.edges.push(bloodydb.record.Edge { target_id: 1u64, kind: 3u16, weight: 0.5f32 })
+        inputs.push(bloodydb.segment.SegmentInput {
+            record_id: i + 1u64,
+            lsn: i + 1u64,
+            tombstone: false,
+            record: .Some(move rec),
+        })
+        i = i + 1u64
+    }
+    inputs
+}
+
+test "phase1: writing a segment file by file gives the same segment" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let bundle = bloodydb.segment.encode_segment_bundle(7u64, 1u8, streamed_inputs())?
+        bloodydb.segment.write_segment_bundle("/whole", bundle)?
+        let meta = bloodydb.segment.write_segment("/streamed", 7u64, 1u8, streamed_inputs())?
+        assert meta.record_count == bundle.meta.record_count
+        assert meta.files.len() == bundle.meta.files.len()
+
+        let names: Vec<str> = Vec.new()
+        names.push("records.dat")
+        names.push("meta.roar")
+        names.push("text.bm25")
+        names.push("vec.idx")
+        names.push("graph.csr")
+        names.push("segment.meta")
+        let n: u64 = 0u64
+        while n < names.len() {
+            let a = std.sys.Fs.read(std.path.join("/whole", names[n]))?
+            let b = std.sys.Fs.read(std.path.join("/streamed", names[n]))?
+            assert a.len() == b.len()
+            let k: u64 = 0u64
+            while k < a.len() {
+                assert a[k] == b[k]
+                k = k + 1u64
+            }
+            n = n + 1u64
+        }
+    }
+}

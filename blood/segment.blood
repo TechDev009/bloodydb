@@ -253,35 +253,25 @@ pub struct RowKey {
     pub at: u64,
 }
 
-/// Builds `records.dat` (`ADB_REC1`), `meta.roar` (`ADB_ROR1`), the companion indexes and
-/// `segment.meta` (`ADB_SEG1`).
-pub fn encode_segment_bundle(
-    segment_id: u64,
-    level: u8,
-    move entries: Vec<SegmentInput>,
-) -> EncodedSegmentBundle needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
-    let keys: Vec<RowKey> = Vec.with_capacity(entries.len())
-    let owned: Vec<bloodydb.memtable.MemEntry> = Vec.with_capacity(entries.len())
-    for entry in move entries {
-        let SegmentInput { record_id, lsn, tombstone, record } = move entry
-        keys.push(RowKey { record_id, lsn, tombstone, at: owned.len() })
-        match move record {
-            .Some(rec) => owned.push(.Put(move rec)),
-            .None => owned.push(.Tombstone { record_id, lsn, created_at_ns: 0u64 }),
-        }
-    }
-    encode_entries(segment_id, level, move keys, owned)?
+/// `records.dat` and `meta.roar`, with what the metadata says about their rows.
+struct RecordsPart {
+    pub records_bytes: Vec<u8>,
+    pub roaring_bytes: Vec<u8>,
+    pub stats: RowStats,
 }
 
-/// `encode_segment_bundle` over records that stay where they are.
-pub fn encode_entries(
-    segment_id: u64,
-    level: u8,
-    move mut_keys: Vec<RowKey>,
-    entries: [bloodydb.memtable.MemEntry],
-) -> EncodedSegmentBundle needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
-    // Sort by (record_id ASC, lsn DESC) matching Rust reference
-    let keys = move mut_keys
+@derive(Copy)
+struct RowStats {
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+    pub min_ts_ns: u64,
+    pub max_ts_ns: u64,
+    pub record_count: u32,
+    pub arena_len: u64,
+}
+
+/// Sorts by (record_id ASC, lsn DESC), matching the Rust reference.
+fn sort_keys(mut keys: Vec<RowKey>) {
     keys.sort_by { (a: RowKey, b: RowKey) -> Ordering =>
         if a.record_id != b.record_id {
             a.record_id.cmp(b.record_id)
@@ -291,7 +281,12 @@ pub fn encode_entries(
             a.at.cmp(b.at)
         }
     }
+}
 
+fn encode_records(
+    keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> RecordsPart fails { bloodydb.error.DbError } {
     let record_count = keys.len()
     let record_count_u32 = record_count.to_u32()
 
@@ -442,25 +437,35 @@ pub fn encode_entries(
     roar_buf.push_bytes(blob_bytes.view_of())
     let roaring_bytes = std.bytes.Bytes.into_vec(move roar_buf)
 
-    // Assemble optional companion indexes (`text.bm25`, `vec.idx`, `graph.csr`) matching Rust reference
+    RecordsPart {
+        records_bytes: move records_bytes,
+        roaring_bytes: move roaring_bytes,
+        stats: RowStats {
+            min_lsn,
+            max_lsn,
+            min_ts_ns,
+            max_ts_ns,
+            record_count: record_count_u32,
+            arena_len,
+        },
+    }
+}
+
+fn encode_bm25(
+    keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> Option<Vec<u8>> fails { bloodydb.error.DbError } {
+    let record_count = keys.len()
     let has_text = false
-    let vec_dim: u64 = 0u64
-    let has_edges = false
     let ci: u64 = 0u64
-    while ci < record_count {
+    while ci < keys.len() {
         if entries[keys[ci].at] is .Put(rec) {
             if rec.text is .Some(_) { has_text = true }
-            if vec_dim == 0u64 {
-                if rec.vector is .Some(v) {
-                    if !v.is_empty() { vec_dim = v.len() }
-                }
-            }
-            if !rec.edges.is_empty() { has_edges = true }
         }
         ci = ci + 1u64
     }
 
-    let bm25_bytes: Option<Vec<u8>> = if has_text {
+    if has_text {
         let doc_lens: Vec<u16> = Vec.with_capacity(record_count)
         let postings_map: Map<u64, Vec<bloodydb.companions.Bm25Posting>> = Map.new()
         let r: u64 = 0u64
@@ -501,8 +506,27 @@ pub fn encode_entries(
     } else {
         .None
     }
+}
 
-    let vec_bytes: Option<Vec<u8>> = if vec_dim > 0u64 {
+fn encode_vectors(
+    keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
+    let record_count = keys.len()
+    let vec_dim: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < keys.len() {
+        if vec_dim == 0u64 {
+            if entries[keys[ci].at] is .Put(rec) {
+                if rec.vector is .Some(v) {
+                    if !v.is_empty() { vec_dim = v.len() }
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+
+    if vec_dim > 0u64 {
         // The graph first: building it takes its own copy of the vectors, freed before the file's.
         let tail = encode_graph(keys, entries, vec_dim)?
         let spare = if tail is .Some(t) { t.len() } else { 0u64 }
@@ -529,8 +553,23 @@ pub fn encode_entries(
     } else {
         .None
     }
+}
 
-    let csr_bytes: Option<Vec<u8>> = if has_edges {
+fn encode_edges(
+    keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> Option<Vec<u8>> fails { bloodydb.error.DbError } {
+    let record_count = keys.len()
+    let has_edges = false
+    let ci: u64 = 0u64
+    while ci < keys.len() {
+        if entries[keys[ci].at] is .Put(rec) {
+            if !rec.edges.is_empty() { has_edges = true }
+        }
+        ci = ci + 1u64
+    }
+
+    if has_edges {
         let id_to_row: Map<u64, u64> = Map.new()
         let r: u64 = 0u64
         while r < record_count {
@@ -576,54 +615,82 @@ pub fn encode_entries(
     } else {
         .None
     }
+}
 
-    // Build segment.meta (`ADB_SEG1`) with BLAKE3 hashes
-    let rec_hash = bloodydb.primitives.blake3_hash_threaded(records_bytes)
-    let roar_hash = bloodydb.primitives.blake3_hash_threaded(roaring_bytes)
-    let files: Vec<SegmentFileEntry> = Vec.new()
-    files.push(SegmentFileEntry {
-        file_kind: FILE_KIND_RECORDS,
-        byte_len: records_bytes.len(),
-        blake3: rec_hash,
-    })
-    files.push(SegmentFileEntry {
-        file_kind: FILE_KIND_ROARING,
-        byte_len: roaring_bytes.len(),
-        blake3: roar_hash,
-    })
-    if bm25_bytes is .Some(b) {
-        files.push(SegmentFileEntry {
-            file_kind: FILE_KIND_BM25,
-            byte_len: b.len(),
-            blake3: bloodydb.primitives.blake3_hash_threaded(b),
-        })
+fn file_entry(file_kind: u8, bytes: [u8]) -> SegmentFileEntry needs { std.tasks.Tasks } {
+    SegmentFileEntry {
+        file_kind,
+        byte_len: bytes.len(),
+        blake3: bloodydb.primitives.blake3_hash_threaded(bytes),
     }
-    if vec_bytes is .Some(b) {
-        files.push(SegmentFileEntry {
-            file_kind: FILE_KIND_VEC,
-            byte_len: b.len(),
-            blake3: bloodydb.primitives.blake3_hash_threaded(b),
-        })
-    }
-    if csr_bytes is .Some(b) {
-        files.push(SegmentFileEntry {
-            file_kind: FILE_KIND_CSR,
-            byte_len: b.len(),
-            blake3: bloodydb.primitives.blake3_hash_threaded(b),
-        })
-    }
+}
 
-    let meta = SegmentMeta {
+fn segment_meta(segment_id: u64, level: u8, stats: RowStats, move files: Vec<SegmentFileEntry>) -> SegmentMeta {
+    SegmentMeta {
         segment_id,
-        min_lsn,
-        max_lsn,
-        min_ts_ns,
-        max_ts_ns,
-        record_count: record_count_u32,
+        min_lsn: stats.min_lsn,
+        max_lsn: stats.max_lsn,
+        min_ts_ns: stats.min_ts_ns,
+        max_ts_ns: stats.max_ts_ns,
+        record_count: stats.record_count,
         level,
-        live_bytes: arena_len,
+        live_bytes: stats.arena_len,
         files: move files,
     }
+}
+
+/// Splits owned inputs into the row keys and the entries holding their records.
+struct SplitInputs {
+    pub keys: Vec<RowKey>,
+    pub entries: Vec<bloodydb.memtable.MemEntry>,
+}
+
+fn split_inputs(move inputs: Vec<SegmentInput>) -> SplitInputs {
+    let keys: Vec<RowKey> = Vec.with_capacity(inputs.len())
+    let owned: Vec<bloodydb.memtable.MemEntry> = Vec.with_capacity(inputs.len())
+    for entry in move inputs {
+        let SegmentInput { record_id, lsn, tombstone, record } = move entry
+        keys.push(RowKey { record_id, lsn, tombstone, at: owned.len() })
+        match move record {
+            .Some(rec) => owned.push(.Put(move rec)),
+            .None => owned.push(.Tombstone { record_id, lsn, created_at_ns: 0u64 }),
+        }
+    }
+    SplitInputs { keys: move keys, entries: move owned }
+}
+
+/// Builds `records.dat` (`ADB_REC1`), `meta.roar` (`ADB_ROR1`), the companion indexes and
+/// `segment.meta` (`ADB_SEG1`).
+pub fn encode_segment_bundle(
+    segment_id: u64,
+    level: u8,
+    move entries: Vec<SegmentInput>,
+) -> EncodedSegmentBundle needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
+    let SplitInputs { keys, entries: owned } = split_inputs(move entries)
+    encode_entries(segment_id, level, move keys, owned)?
+}
+
+/// `encode_segment_bundle` over records that stay where they are.
+pub fn encode_entries(
+    segment_id: u64,
+    level: u8,
+    move mut_keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> EncodedSegmentBundle needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
+    let keys = move mut_keys
+    sort_keys(mut keys)
+    let RecordsPart { records_bytes, roaring_bytes, stats } = encode_records(keys, entries)?
+    let bm25_bytes = encode_bm25(keys, entries)?
+    let vec_bytes = encode_vectors(keys, entries)?
+    let csr_bytes = encode_edges(keys, entries)?
+
+    let files: Vec<SegmentFileEntry> = Vec.new()
+    files.push(file_entry(FILE_KIND_RECORDS, records_bytes))
+    files.push(file_entry(FILE_KIND_ROARING, roaring_bytes))
+    if bm25_bytes is .Some(b) { files.push(file_entry(FILE_KIND_BM25, b)) }
+    if vec_bytes is .Some(b) { files.push(file_entry(FILE_KIND_VEC, b)) }
+    if csr_bytes is .Some(b) { files.push(file_entry(FILE_KIND_CSR, b)) }
+    let meta = segment_meta(segment_id, level, stats, move files)
     let meta_bytes = encode_segment_meta(meta)?
 
     EncodedSegmentBundle {
@@ -991,4 +1058,88 @@ pub fn SegmentReader.lookup_roaring(r: SegmentReader, attr_hash64: u64) -> Optio
         }
     }
     .None
+}
+
+/// Writes one finished file into `dir`, notes it for the metadata, and frees it.
+fn put_file(
+    dir: str,
+    name: str,
+    file_kind: u8,
+    move bytes: Vec<u8>,
+    mut files: Vec<SegmentFileEntry>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
+    files.push(file_entry(file_kind, bytes))
+    write_file_and_sync(std.path.join(dir, name), bytes)?
+}
+
+fn write_files(
+    dir: str,
+    segment_id: u64,
+    level: u8,
+    keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> SegmentMeta needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail bloodydb.error.from_io(dir, e),
+    }
+    let files: Vec<SegmentFileEntry> = Vec.new()
+    let RecordsPart { records_bytes, roaring_bytes, stats } = encode_records(keys, entries)?
+    put_file(dir, "records.dat", FILE_KIND_RECORDS, move records_bytes, mut files)?
+    put_file(dir, "meta.roar", FILE_KIND_ROARING, move roaring_bytes, mut files)?
+    if encode_bm25(keys, entries)? is .Some(bytes) {
+        put_file(dir, "text.bm25", FILE_KIND_BM25, move bytes, mut files)?
+    }
+    if encode_vectors(keys, entries)? is .Some(bytes) {
+        put_file(dir, "vec.idx", FILE_KIND_VEC, move bytes, mut files)?
+    }
+    if encode_edges(keys, entries)? is .Some(bytes) {
+        put_file(dir, "graph.csr", FILE_KIND_CSR, move bytes, mut files)?
+    }
+    let meta = segment_meta(segment_id, level, stats, move files)
+    // segment.meta written last
+    write_file_and_sync(std.path.join(dir, "segment.meta"), encode_segment_meta(meta)?)?
+    meta
+}
+
+/// `write_segment_bundle` for rows not yet encoded: each file is written and freed as soon as it is
+/// built, so they are never all in memory together. The bytes are those of `encode_entries`.
+pub fn write_entries(
+    seg_dir: str,
+    segment_id: u64,
+    level: u8,
+    move mut_keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> SegmentMeta needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
+    let keys = move mut_keys
+    sort_keys(mut keys)
+    let tmp_dir = "${seg_dir}.tmp"
+    remove_segment_bundle(tmp_dir)?
+    let meta = try {
+        write_files(tmp_dir, segment_id, level, keys, entries)?
+    } catch {
+        err => {
+            // The first error is the one to report.
+            try { remove_segment_bundle(tmp_dir)? } catch { _ => () }
+            fail err
+        },
+    }
+    try {
+        std.sys.Fs.rename(tmp_dir, seg_dir)?
+    } catch {
+        e => fail bloodydb.error.from_io(seg_dir, e),
+    }
+    meta
+}
+
+/// `write_entries` over owned inputs.
+pub fn write_segment(
+    seg_dir: str,
+    segment_id: u64,
+    level: u8,
+    move inputs: Vec<SegmentInput>,
+) -> SegmentMeta needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
+    let SplitInputs { keys, entries } = split_inputs(move inputs)
+    write_entries(seg_dir, segment_id, level, move keys, entries)?
 }
