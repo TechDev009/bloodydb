@@ -4,6 +4,19 @@
 //! `fcg-core` or tree-sitter grammars.
 
 pub use blake3;
+
+/// BLAKE3 of `bytes`, spread across cores when there is enough to split. A cold open checks every
+/// byte of every segment, so this bounds how fast it can be.
+pub fn blake3_digest(bytes: &[u8]) -> [u8; 32] {
+    const PARALLEL_FROM: usize = 1 << 20;
+    if bytes.len() < PARALLEL_FROM {
+        return *blake3::hash(bytes).as_bytes();
+    }
+    *blake3::Hasher::new()
+        .update_rayon(bytes)
+        .finalize()
+        .as_bytes()
+}
 pub use fcg_primitives::budget;
 pub use fcg_primitives::{
     fnv1a_64_lower, map_readonly, read_u16_le, read_u32_le, read_u64_le, IndexBacking,

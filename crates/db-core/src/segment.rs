@@ -10,7 +10,7 @@ use std::path::Path;
 use db_index::{VectorIndex, EXACT_SIMD_SCAN_THRESHOLD};
 use db_primitives::roaring::RoaringBitmap;
 use db_primitives::{
-    align_up, blake3, checksum_crc32, fnv1a_64_lower, read_u32_le, read_u64_le, IndexBacking,
+    align_up, blake3_digest, checksum_crc32, fnv1a_64_lower, read_u32_le, read_u64_le, IndexBacking,
 };
 
 use crate::companions::{
@@ -332,8 +332,8 @@ pub fn encode_segment_bundle(
     };
 
     // Build segment.meta (`ADB_SEG1`).
-    let rec_hash: [u8; 32] = *blake3::hash(&records_bytes).as_bytes();
-    let roar_hash: [u8; 32] = *blake3::hash(&roaring_bytes).as_bytes();
+    let rec_hash: [u8; 32] = blake3_digest(&records_bytes);
+    let roar_hash: [u8; 32] = blake3_digest(&roaring_bytes);
     let mut files = vec![
         SegmentFileEntry {
             file_kind: FILE_KIND_RECORDS,
@@ -350,21 +350,21 @@ pub fn encode_segment_bundle(
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_BM25,
             byte_len: b.len() as u64,
-            blake3: *blake3::hash(b).as_bytes(),
+            blake3: blake3_digest(b),
         });
     }
     if let Some(b) = &vec_bytes {
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_VEC,
             byte_len: b.len() as u64,
-            blake3: *blake3::hash(b).as_bytes(),
+            blake3: blake3_digest(b),
         });
     }
     if let Some(b) = &csr_bytes {
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_CSR,
             byte_len: b.len() as u64,
-            blake3: *blake3::hash(b).as_bytes(),
+            blake3: blake3_digest(b),
         });
     }
     let live_bytes = arena_len;
@@ -624,40 +624,34 @@ impl SegmentReader {
             match entry.file_kind {
                 FILE_KIND_RECORDS => {
                     if records_bytes.len() as u64 != entry.byte_len
-                        || blake3::hash(&records_bytes).as_bytes() != &entry.blake3
+                        || blake3_digest(&records_bytes) != entry.blake3
                     {
                         return Err(DbError::Codec("records.dat BLAKE3/size mismatch".into()));
                     }
                 }
                 FILE_KIND_ROARING
                     if roaring_bytes.len() as u64 != entry.byte_len
-                        || blake3::hash(&roaring_bytes).as_bytes() != &entry.blake3 =>
+                        || blake3_digest(&roaring_bytes) != entry.blake3 =>
                 {
                     return Err(DbError::Codec("meta.roar BLAKE3/size mismatch".into()));
                 }
                 FILE_KIND_BM25 => {
                     if let Some(b) = &bm25_backing {
-                        if b.len() as u64 != entry.byte_len
-                            || blake3::hash(b).as_bytes() != &entry.blake3
-                        {
+                        if b.len() as u64 != entry.byte_len || blake3_digest(b) != entry.blake3 {
                             return Err(DbError::Codec("text.bm25 BLAKE3/size mismatch".into()));
                         }
                     }
                 }
                 FILE_KIND_VEC => {
                     if let Some(b) = &vec_backing {
-                        if b.len() as u64 != entry.byte_len
-                            || blake3::hash(b).as_bytes() != &entry.blake3
-                        {
+                        if b.len() as u64 != entry.byte_len || blake3_digest(b) != entry.blake3 {
                             return Err(DbError::Codec("vec.idx BLAKE3/size mismatch".into()));
                         }
                     }
                 }
                 FILE_KIND_CSR => {
                     if let Some(b) = &csr_backing {
-                        if b.len() as u64 != entry.byte_len
-                            || blake3::hash(b).as_bytes() != &entry.blake3
-                        {
+                        if b.len() as u64 != entry.byte_len || blake3_digest(b) != entry.blake3 {
                             return Err(DbError::Codec("graph.csr BLAKE3/size mismatch".into()));
                         }
                     }
@@ -669,10 +663,13 @@ impl SegmentReader {
         if records_bytes.len() < RECORDS_HEADER_LEN + 4 || &records_bytes[0..8] != RECORDS_MAGIC {
             return Err(DbError::Codec("invalid records.dat header".into()));
         }
-        let rec_crc = read_u32_le(&records_bytes, records_bytes.len() - 4)
-            .ok_or_else(|| DbError::Codec("missing records.dat crc".into()))?;
-        if rec_crc != checksum_crc32(&records_bytes[..records_bytes.len() - 4]) {
-            return Err(DbError::Codec("records.dat CRC32 mismatch".into()));
+        // The digest above covers everything the CRC does, so it is checked only without one.
+        if !meta.files.iter().any(|f| f.file_kind == FILE_KIND_RECORDS) {
+            let rec_crc = read_u32_le(&records_bytes, records_bytes.len() - 4)
+                .ok_or_else(|| DbError::Codec("missing records.dat crc".into()))?;
+            if rec_crc != checksum_crc32(&records_bytes[..records_bytes.len() - 4]) {
+                return Err(DbError::Codec("records.dat CRC32 mismatch".into()));
+            }
         }
 
         let record_count = read_u32_le(&records_bytes, 8).unwrap_or(0) as usize;
