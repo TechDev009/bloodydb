@@ -695,10 +695,13 @@ pub fn VecSegmentReader.hamming_distance_bin(
         return .None
     }
     let base = r.bin_off + idx * r.bin_stride
+    if base + q_bin.len() * 8u64 > r.bytes.len() {
+        return .None
+    }
     let dist: u32 = 0u32
     let w: u64 = 0u64
     while w < q_bin.len() {
-        let dw = bloodydb.primitives.read_u64_le(r.bytes, base + w * 8u64)?
+        let dw = std.bytes.load_u64_le(r.bytes, base + w * 8u64)
         dist = dist + bloodydb.quant.popcount_u64(dw ^ q_bin[w])
         w = w + 1u64
     }
