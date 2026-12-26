@@ -97,6 +97,10 @@ pub struct VectorIndex {
     layer0: Vec<Vec<u32>>,
     upper_layers: Vec<HashMap<u32, Vec<u32>>>,
     entry_point: Option<u32>,
+    /// Stored rows not yet in the graph, with their levels, in row order.
+    pending: Vec<(u32, usize)>,
+    unlinked: RoaringBitmap,
+    linked_count: usize,
     rng_state: u64,
     /// Optional override for testing HNSW/ACORN regimes on smaller synthetic datasets.
     exact_scan_threshold: u64,
@@ -113,6 +117,9 @@ impl VectorIndex {
             layer0: Vec::new(),
             upper_layers: Vec::new(),
             entry_point: None,
+            pending: Vec::new(),
+            unlinked: RoaringBitmap::new(),
+            linked_count: 0,
             rng_state: 0x243F_6A88_85A3_08D3,
             exact_scan_threshold: EXACT_SIMD_SCAN_THRESHOLD,
         }
@@ -177,9 +184,17 @@ impl VectorIndex {
     }
 
     /// Inserts one row per entry, `None` for a row with no vector, and returns the first row's
-    /// `row_idx`. Large inputs are linked in groups: each group searches the graph on all cores,
-    /// then links one node at a time, so the result does not depend on the number of threads.
+    /// `row_idx`.
     pub fn insert_batch(&mut self, vecs: &[Option<&[f32]>]) -> u32 {
+        let first = self.push_batch(vecs);
+        self.link_rows(|_| true);
+        first
+    }
+
+    /// Like `insert_batch`, but leaves the rows out of the graph. Building it is most of the cost
+    /// of an insert and a small or short-lived index is only ever scanned, so callers link with
+    /// `link_pending` once `needs_link` says a search would use the graph.
+    pub fn push_batch(&mut self, vecs: &[Option<&[f32]>]) -> u32 {
         let first = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
         u32::try_from(self.int8_arena.len() + vecs.len()).expect("vector arena overflow");
         let dim = self.dim;
@@ -213,27 +228,50 @@ impl VectorIndex {
             self.layer0.push(Vec::new());
         }
 
-        let linked: Vec<(u32, usize)> = (first..)
-            .zip(vecs)
-            .filter(|(_, v)| v.is_some())
-            .map(|(id, _)| (id, self.sample_level()))
-            .collect();
+        for (id, _) in (first..).zip(vecs).filter(|(_, v)| v.is_some()) {
+            let level = self.sample_level();
+            self.pending.push((id, level));
+            self.unlinked.insert(id);
+        }
+        first
+    }
+
+    /// Whether a search over `allowed` would want the graph and some of those rows are not in it.
+    pub fn needs_link(&self, allowed: &RoaringBitmap) -> bool {
+        allowed.len() > self.exact_scan_threshold && !self.unlinked.is_disjoint(allowed)
+    }
+
+    /// Adds the pending rows that are in `rows` to the graph.
+    pub fn link_pending(&mut self, rows: &RoaringBitmap) {
+        self.link_rows(|id| rows.contains(id));
+    }
+
+    /// Links in groups: each group searches the graph on all cores, so the result does not depend
+    /// on the number of threads.
+    fn link_rows(&mut self, wanted: impl Fn(u32) -> bool) {
+        let (linked, pending): (Vec<_>, Vec<_>) =
+            self.pending.iter().copied().partition(|p| wanted(p.0));
+        self.pending = pending;
+        for &(id, _) in &linked {
+            self.unlinked.remove(id);
+        }
         let mut rest = linked.as_slice();
         if self.entry_point.is_none() {
             let Some((&(id, level), tail)) = rest.split_first() else {
-                return first;
+                return;
             };
             self.grow_layers(level);
             self.entry_point = Some(id);
             for layer_map in self.upper_layers.iter_mut().take(level) {
                 layer_map.insert(id, Vec::new());
             }
+            self.linked_count += 1;
             rest = tail;
         }
 
         while !rest.is_empty() {
             // A group may not outgrow the graph it searches.
-            let size = ((rest[0].0 / 4) as usize).clamp(1, GROUP_MAX);
+            let size = (self.linked_count / 4).clamp(1, GROUP_MAX);
             let (group, tail) = rest.split_at(size.min(rest.len()));
             rest = tail;
             for &(_, level) in group {
@@ -245,11 +283,9 @@ impl VectorIndex {
             } else {
                 (0..group.len()).into_par_iter().map(plan).collect()
             };
-            for (&(id, _), links) in group.iter().zip(plans) {
-                self.link(id, links);
-            }
+            self.link_group(group, plans);
+            self.linked_count += group.len();
         }
-        first
     }
 
     fn grow_layers(&mut self, level: usize) {
@@ -297,38 +333,54 @@ impl VectorIndex {
         }
     }
 
-    fn link(&mut self, id: u32, links: Links) {
-        for (l, selected) in links.upper {
-            self.upper_layers[l].insert(id, selected.clone());
-            for nb in selected {
-                let mut adj = std::mem::take(self.upper_layers[l].entry(nb).or_default());
-                if !adj.contains(&id) {
-                    adj.push(id);
-                    if adj.len() > M_MAX {
-                        self.prune_neighbors(nb, &mut adj, M_MAX);
+    /// Records each node's chosen neighbors and the edges back to it. Every node chose only nodes
+    /// linked before it, so the edges back can be applied one target at a time, in any order of
+    /// targets, with the same result as linking the group one node after another.
+    fn link_group(&mut self, group: &[(u32, usize)], plans: Vec<Links>) {
+        // (layer, target, source), layer 0 being the base layer.
+        let mut back: Vec<(usize, u32, u32)> = Vec::new();
+        for (&(id, _), links) in group.iter().zip(plans) {
+            for (l, selected) in links.upper {
+                back.extend(selected.iter().map(|&nb| (l + 1, nb, id)));
+                self.upper_layers[l].insert(id, selected);
+            }
+            back.extend(links.layer0.iter().map(|&nb| (0, nb, id)));
+            self.layer0[id as usize] = links.layer0;
+        }
+        // Stable, so each target sees its sources in the order they were linked.
+        back.sort_by_key(|&(layer, target, _)| (layer, target));
+
+        let targets: Vec<&[(usize, u32, u32)]> =
+            back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
+        let merge = |edges: &&[(usize, u32, u32)]| {
+            let (layer, target, _) = edges[0];
+            let (current, max_deg) = match layer.checked_sub(1) {
+                Some(l) => (self.upper_layers[l].get(&target), M_MAX),
+                None => (Some(&self.layer0[target as usize]), M_MAX0),
+            };
+            let mut adj = current.cloned().unwrap_or_default();
+            for &(_, _, source) in edges.iter() {
+                if !adj.contains(&source) {
+                    adj.push(source);
+                    if adj.len() > max_deg {
+                        self.prune_neighbors(target, &mut adj, max_deg);
                     }
                 }
-                self.upper_layers[l].insert(nb, adj);
             }
-        }
-
-        // A peer linked earlier may already have recorded its edge to this node.
-        let mut own = std::mem::take(&mut self.layer0[id as usize]);
-        for &nb in &links.layer0 {
-            if !own.contains(&nb) {
-                own.push(nb);
-            }
-        }
-        self.layer0[id as usize] = own;
-        for nb in links.layer0 {
-            let mut adj = std::mem::take(&mut self.layer0[nb as usize]);
-            if !adj.contains(&id) {
-                adj.push(id);
-                if adj.len() > M_MAX0 {
-                    self.prune_neighbors(nb, &mut adj, M_MAX0);
+            (layer, target, adj)
+        };
+        let merged: Vec<_> = if group.len() < PARALLEL_FROM {
+            targets.iter().map(merge).collect()
+        } else {
+            targets.par_iter().map(merge).collect()
+        };
+        for (layer, target, adj) in merged {
+            match layer.checked_sub(1) {
+                Some(l) => {
+                    self.upper_layers[l].insert(target, adj);
                 }
+                None => self.layer0[target as usize] = adj,
             }
-            self.layer0[nb as usize] = adj;
         }
     }
 
@@ -482,7 +534,10 @@ impl VectorIndex {
         let selectivity = (cardinality as f64) / (self.len() as f64);
         let rerank_k = (k.saturating_mul(4)).max(k);
 
-        let (regime, prelim) = if cardinality <= self.exact_scan_threshold {
+        // Rows missing from the graph could not be found through it, so those are scanned too.
+        let scan =
+            cardinality <= self.exact_scan_threshold || !self.unlinked.is_disjoint(allowed_mask);
+        let (regime, prelim) = if scan {
             (
                 SearchRegime::ExactSimdScan,
                 self.exact_simd_scan(&q_i8, allowed_mask, rerank_k),
@@ -761,6 +816,40 @@ mod tests {
 
     /// Embeddings come in clusters. A graph that links each node only to its closest neighbors
     /// splits into islands on such data, and no beam width can then reach the other ones.
+    #[test]
+    fn rows_left_out_of_the_graph_are_still_found_and_can_be_linked_later() {
+        let mut rng = 7u64;
+        let vectors: Vec<Vec<f32>> = (0..600)
+            .map(|_| {
+                (0..16)
+                    .map(|_| {
+                        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        (rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<Option<&[f32]>> = vectors.iter().map(|v| Some(v.as_slice())).collect();
+        let all: RoaringBitmap = (0..600).collect();
+
+        let mut eager = VectorIndex::new(16).with_exact_scan_threshold(50);
+        eager.insert_batch(&refs);
+        let mut lazy = VectorIndex::new(16).with_exact_scan_threshold(50);
+        lazy.push_batch(&refs);
+
+        assert!(lazy.needs_link(&all));
+        let scanned = lazy.search_filtered(&vectors[5], &all, 5, 64);
+        assert_eq!(scanned.regime, SearchRegime::ExactSimdScan);
+        assert_eq!(scanned.hits[0].0, 5);
+
+        lazy.link_pending(&all);
+        assert!(!lazy.needs_link(&all));
+        assert_eq!(
+            lazy.export_frozen_hnsw_tail(),
+            eager.export_frozen_hnsw_tail()
+        );
+    }
+
     #[test]
     fn batch_build_is_repeatable_and_as_navigable_as_one_at_a_time() {
         let dim = 16;

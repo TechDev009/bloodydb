@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::RwLock;
 
 use db_core::{BranchId, BranchPolicy, Clock, MemFilter, Record, Result, ShardEngine, StorageIo};
 use db_index::{SearchRegime, SimdKernels, VectorIndex};
@@ -121,7 +122,8 @@ pub struct HybridCollection<S: StorageIo + Clone, C: Clock> {
     clock: C,
     vec_dim: usize,
     simd: SimdKernels,
-    vector_index: VectorIndex,
+    /// Behind a lock because the graph is built by the first query that needs it.
+    vector_index: RwLock<VectorIndex>,
     bm25_index: Bm25Index,
     /// Maps `(record_id, lsn)` -> dense `row_idx` in `vector_index` and `bm25_index`.
     version_to_row: HashMap<(u64, u64), u32>,
@@ -148,7 +150,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
             clock,
             vec_dim,
             simd: SimdKernels::detect(),
-            vector_index: VectorIndex::new(vec_dim),
+            vector_index: RwLock::new(VectorIndex::new(vec_dim)),
             bm25_index: Bm25Index::new(),
             version_to_row: HashMap::new(),
             graph_adj: HashMap::new(),
@@ -196,7 +198,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 .iter()
                 .map(|r| r.vector.as_deref().filter(|v| v.len() == self.vec_dim))
                 .collect();
-            let first = self.vector_index.insert_batch(&vectors);
+            let index = self.vector_index.get_mut().expect("vector index lock");
+            let first = index.push_batch(&vectors);
             let without = (first..).zip(&vectors).filter(|(_, v)| v.is_none());
             self.vectorless.extend(without.map(|(row, _)| row));
             first
@@ -249,7 +252,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
     }
 
     pub fn set_exact_scan_threshold(&mut self, threshold: u64) {
-        self.vector_index.set_exact_scan_threshold(threshold);
+        let index = self.vector_index.get_mut().expect("vector index lock");
+        index.set_exact_scan_threshold(threshold);
     }
 
     /// Executes the full 5-stage hybrid query pipeline.
@@ -305,10 +309,17 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         if let Some(vq) = &q.vector_query {
             if self.vec_dim > 0 && vq.len() == self.vec_dim {
                 let with_vector = &mem_allowed_mask - &self.vectorless;
-                if !with_vector.is_empty() && !self.vector_index.is_empty() {
-                    let res =
+                let mut index = self.vector_index.read().expect("vector index lock");
+                if !with_vector.is_empty() && !index.is_empty() {
+                    if index.needs_link(&with_vector) {
+                        drop(index);
                         self.vector_index
-                            .search_filtered(vq, &with_vector, candidate_k, q.ef_base);
+                            .write()
+                            .expect("vector index lock")
+                            .link_pending(&with_vector);
+                        index = self.vector_index.read().expect("vector index lock");
+                    }
+                    let res = index.search_filtered(vq, &with_vector, candidate_k, q.ef_base);
                     vector_regime = Some(res.regime);
                     for (row_idx, score) in res.hits {
                         if let Some(pos) = position(&mem_row_to_pos, row_idx) {
