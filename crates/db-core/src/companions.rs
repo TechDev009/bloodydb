@@ -481,12 +481,18 @@ impl VecSegmentReader {
             return None;
         }
         let base = self.bin_off + idx * self.bin_stride;
-        let mut dist = 0u32;
-        for (j, &qw) in q_bin.iter().enumerate() {
-            let dw = read_u64_le(&self.bytes, base + j * 8)?;
-            dist += (dw ^ qw).count_ones();
-        }
-        Some(dist)
+        // One bounds check for the whole row: this runs for every visible row of a large segment.
+        let (words, _) = self
+            .bytes
+            .get(base..base + q_bin.len() * 8)?
+            .as_chunks::<8>();
+        Some(
+            words
+                .iter()
+                .zip(q_bin)
+                .map(|(word, &qw)| (u64::from_le_bytes(*word) ^ qw).count_ones())
+                .sum(),
+        )
     }
 
     pub const fn backing(&self) -> &IndexBacking {

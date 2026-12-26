@@ -5,11 +5,12 @@
 //! 4. Exponential recency decay + importance weighting
 //! 5. `MAX_TOKENS` compact context serialization via `BudgetedWriter`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use db_core::{
     BranchId, BranchPolicy, Clock, MemFilter, Record, Result, RowSource, ShardEngine, StorageIo,
+    VisibleMeta,
 };
 use db_index::{SearchRegime, SimdKernels, VectorIndex};
 use db_primitives::budget::BudgetedWriter;
@@ -84,6 +85,31 @@ pub fn recency_decay(now_ns: u64, created_at_ns: u64, half_life_ns: u64) -> f32 
     let age = (now_ns - created_at_ns) as f64;
     let half_lives = age / (half_life_ns as f64);
     (0.5f64.powf(half_lives)) as f32
+}
+
+/// Marks a row with no visible position in a dense row -> position table.
+const NO_POS: u32 = u32::MAX;
+
+#[inline]
+fn position(table: &[u32], row_idx: u32) -> Option<usize> {
+    match table.get(row_idx as usize) {
+        Some(&pos) if pos != NO_POS => Some(pos as usize),
+        _ => None,
+    }
+}
+
+/// Keeps the `k` best `(position, score)` hits, best first, ties broken by record id. Selecting
+/// before sorting avoids ordering candidates that are about to be dropped.
+fn keep_top(hits: &mut Vec<(usize, f32)>, k: usize, metas: &[VisibleMeta]) {
+    let order = |a: &(usize, f32), b: &(usize, f32)| {
+        b.1.total_cmp(&a.1)
+            .then(metas[a.0].record_id.cmp(&metas[b.0].record_id))
+    };
+    if hits.len() > k {
+        hits.select_nth_unstable_by(k, order);
+        hits.truncate(k);
+    }
+    hits.sort_unstable_by(order);
 }
 
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
@@ -243,7 +269,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         }
 
         let mut mem_allowed_mask = RoaringBitmap::new();
-        let mut mem_row_to_pos: HashMap<u32, usize> = HashMap::new();
+        // Row indexes are dense, so row -> visible position is an array, not a hash map.
+        let mut mem_row_to_pos: Vec<u32> = vec![NO_POS; self.next_row_idx as usize];
         let mut seg_positions: Vec<usize> = Vec::new();
         let need_graph = !q.graph_seed_ids.is_empty();
         let mut id_to_pos: HashMap<u64, usize> = if need_graph {
@@ -257,7 +284,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 RowSource::Memtable { .. } => {
                     if let Some(&row_idx) = self.version_to_row.get(&(vis.record_id, vis.lsn)) {
                         mem_allowed_mask.insert(row_idx);
-                        mem_row_to_pos.insert(row_idx, pos);
+                        mem_row_to_pos[row_idx as usize] = pos as u32;
                     }
                 }
                 RowSource::Segment { .. } => {
@@ -285,7 +312,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     );
                     vector_regime = Some(res.regime);
                     for (row_idx, score) in res.hits {
-                        if let Some(&pos) = mem_row_to_pos.get(&row_idx) {
+                        if let Some(pos) = position(&mem_row_to_pos, row_idx) {
                             vec_hits.push((pos, score));
                         }
                     }
@@ -485,32 +512,42 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                         }
                     }
                 }
-                vec_hits.sort_unstable_by(|a, b| {
-                    b.1.total_cmp(&a.1).then(
-                        visible_metas[a.0]
-                            .record_id
-                            .cmp(&visible_metas[b.0].record_id),
-                    )
-                });
-                vec_hits.truncate(candidate_k);
+                keep_top(&mut vec_hits, candidate_k, &visible_metas);
             }
         }
 
-        // Lazily build per-segment RoaringBitmaps only if BM25 or Graph stages need them.
-        let mut seg_allowed: HashMap<(BranchId, u64), (RoaringBitmap, HashMap<u32, usize>)> =
-            HashMap::new();
+        // Lazily build per-segment row -> position tables only if BM25 or Graph stages need them.
+        let mut seg_allowed: HashMap<(BranchId, u64), Vec<u32>> = HashMap::new();
         if !seg_positions.is_empty() && (q.text_query.is_some() || need_graph) {
-            for &pos in &seg_positions {
-                if let RowSource::Segment {
+            let mut rest = seg_positions.as_slice();
+            while let Some(&first) = rest.first() {
+                let RowSource::Segment {
                     branch_id,
                     segment_id,
-                    row_idx,
-                } = visible_metas[pos].source
-                {
-                    let entry = seg_allowed.entry((branch_id, segment_id)).or_default();
-                    entry.0.insert(row_idx);
-                    entry.1.insert(row_idx, pos);
+                    ..
+                } = visible_metas[first].source
+                else {
+                    rest = &rest[1..];
+                    continue;
+                };
+                // One lookup per run of rows from the same segment.
+                let run = rest
+                    .iter()
+                    .take_while(|&&pos| {
+                        matches!(visible_metas[pos].source, RowSource::Segment { branch_id: b, segment_id: s, .. } if b == branch_id && s == segment_id)
+                    })
+                    .count();
+                let table = seg_allowed.entry((branch_id, segment_id)).or_default();
+                for &pos in &rest[..run] {
+                    if let RowSource::Segment { row_idx, .. } = visible_metas[pos].source {
+                        let row = row_idx as usize;
+                        if row >= table.len() {
+                            table.resize(row + 1, NO_POS);
+                        }
+                        table[row] = pos as u32;
+                    }
                 }
+                rest = &rest[run..];
             }
         }
 
@@ -522,22 +559,27 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     self.bm25_index
                         .search_filtered(tq, &mem_allowed_mask, candidate_k)
                 {
-                    if let Some(&pos) = mem_row_to_pos.get(&row_idx) {
+                    if let Some(pos) = position(&mem_row_to_pos, row_idx) {
                         bm25_hits.push((pos, score));
                     }
                 }
             }
             if !seg_allowed.is_empty() {
-                let query_terms: HashSet<u64> = tq
+                // Sorted so that scores are summed in the same order on every run.
+                let mut query_terms: Vec<u64> = tq
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|t| !t.is_empty())
                     .map(fnv1a_64_lower)
                     .collect();
+                query_terms.sort_unstable();
+                query_terms.dedup();
                 if !query_terms.is_empty() {
-                    let mut seg_scores: HashMap<usize, f32> = HashMap::new();
+                    // Scores are never negative, so -1 marks a position with no match yet.
+                    let mut seg_scores: Vec<f32> = vec![-1.0; visible_metas.len()];
+                    let mut matched: Vec<usize> = Vec::new();
                     let k1 = 1.2f32;
                     let b = 0.75f32;
-                    for (&(b_id, seg_id), (seg_mask, row_to_pos)) in &seg_allowed {
+                    for (&(b_id, seg_id), row_to_pos) in &seg_allowed {
                         let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
                             continue;
                         };
@@ -554,31 +596,26 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                             let df = postings.len() as f32;
                             let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.0);
                             for (row_idx, tf) in postings {
-                                if !seg_mask.contains(row_idx) {
-                                    continue;
-                                }
-                                let Some(&pos) = row_to_pos.get(&row_idx) else {
+                                let Some(pos) = position(row_to_pos, row_idx) else {
                                     continue;
                                 };
                                 let dl = f32::from(bm25.doc_len(row_idx).unwrap_or(1)).max(1.0);
                                 let tf_f = f32::from(tf);
                                 let term_score = idf * (tf_f * (k1 + 1.0))
                                     / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                                *seg_scores.entry(pos).or_insert(0.0) += term_score;
+                                if seg_scores[pos] < 0.0 {
+                                    seg_scores[pos] = term_score;
+                                    matched.push(pos);
+                                } else {
+                                    seg_scores[pos] += term_score;
+                                }
                             }
                         }
                     }
-                    bm25_hits.extend(seg_scores);
+                    bm25_hits.extend(matched.into_iter().map(|pos| (pos, seg_scores[pos])));
                 }
             }
-            bm25_hits.sort_unstable_by(|a, b| {
-                b.1.total_cmp(&a.1).then(
-                    visible_metas[a.0]
-                        .record_id
-                        .cmp(&visible_metas[b.0].record_id),
-                )
-            });
-            bm25_hits.truncate(candidate_k);
+            keep_top(&mut bm25_hits, candidate_k, &visible_metas);
         }
 
         // Stage 2c: 1-hop graph neighborhood boost across memtable + direct `mmap` `graph.csr`.
@@ -593,7 +630,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     }
                 }
             }
-            for (&(b_id, seg_id), (seg_mask, row_to_pos)) in &seg_allowed {
+            for (&(b_id, seg_id), row_to_pos) in &seg_allowed {
                 let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
                     continue;
                 };
@@ -614,8 +651,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                         }
                     } else {
                         // Seed is external to this segment: scan allowed rows' forward CSR edges.
-                        for row_idx in seg_mask {
-                            let Some(&pos) = row_to_pos.get(&row_idx) else {
+                        for row_idx in 0..row_to_pos.len() as u32 {
+                            let Some(pos) = position(row_to_pos, row_idx) else {
                                 continue;
                             };
                             for edge in csr.fwd_edges(row_idx) {
@@ -748,6 +785,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use db_core::{branch_flags, AttrVal, Edge, MemoryStorageIo, MockClock, MAIN_BRANCH_ID};

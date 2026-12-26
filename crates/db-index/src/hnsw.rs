@@ -231,7 +231,17 @@ impl VectorIndex {
 
     fn prune_neighbors(&self, center: u32, adj: &mut Vec<u32>, max_deg: usize) {
         let q = &self.int8_arena[center as usize];
-        adj.sort_unstable_by(|&a, &b| self.score_i8(q, b).total_cmp(&self.score_i8(q, a)));
+        // Score each neighbor once: the sort compares each of them many times, and this runs on
+        // most links made during a build.
+        let mut scores: Vec<(u32, f32)> =
+            adj.iter().map(|&id| (id, self.score_i8(q, id))).collect();
+        scores.sort_unstable_by_key(|&(id, _)| id);
+        let score = |id: u32| {
+            scores
+                .binary_search_by_key(&id, |&(other, _)| other)
+                .map_or(f32::NEG_INFINITY, |i| scores[i].1)
+        };
+        adj.sort_unstable_by(|&a, &b| score(b).total_cmp(&score(a)));
         adj.truncate(max_deg);
     }
 
