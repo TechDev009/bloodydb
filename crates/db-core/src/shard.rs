@@ -426,6 +426,15 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             (flsn, pinned)
         };
 
+        // A crash in `create_branch` or `drop_branch` can leave a child manifest that `main` does
+        // not name. Reusing its ID would adopt that policy and WAL, so skip past it.
+        while self.io.exists(&Self::manifest_path(
+            &self.root,
+            self.shard_id,
+            self.next_branch_id,
+        )) {
+            self.next_branch_id += 1;
+        }
         let branch_id = self.next_branch_id;
         self.next_branch_id += 1;
 
@@ -1961,6 +1970,96 @@ mod dst_tests {
                 .and_then(|r| r.text),
             Some("live-4".to_string())
         );
+    }
+
+    /// Builds the on-disk state of a crash that left branch 1's files without `main` naming them,
+    /// reopens, forks again, and checks the new branch owes nothing to the leftover.
+    fn assert_fork_ignores_leftover(
+        crash: impl FnOnce(
+            &mut ShardEngine<Arc<MemoryStorageIo>, Arc<MockClock>>,
+            &Arc<MemoryStorageIo>,
+        ),
+    ) {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let open = || {
+            ShardEngine::open(
+                Arc::clone(&io),
+                Arc::clone(&clock),
+                PathBuf::from("/sim"),
+                0,
+                prod_main_policy(),
+            )
+            .unwrap()
+        };
+
+        let mut engine = open();
+        engine
+            .put(MAIN_BRANCH_ID, make_record(1, 7, "before".into(), 0))
+            .unwrap();
+        engine.flush_memtable(MAIN_BRANCH_ID).unwrap();
+        crash(&mut engine, &io);
+        drop(engine);
+
+        let mut engine = open();
+        assert_eq!(engine.branch_ids(), vec![MAIN_BRANCH_ID]);
+        engine
+            .put(MAIN_BRANCH_ID, make_record(2, 7, "after".into(), 0))
+            .unwrap();
+        let child = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+
+        let check = |engine: &ShardEngine<Arc<MemoryStorageIo>, Arc<MockClock>>| {
+            let policy = engine.branch_policy(child).unwrap();
+            assert_eq!(policy.parent_branch_id, MAIN_BRANCH_ID);
+            assert_eq!(policy.fork_lsn, 2);
+            assert_eq!(policy.expires_at_ns, 0);
+            assert_eq!(policy.tombstone_retention_ns, 0);
+            assert_eq!(policy.flags, branch_flags::ALLOW_DESTRUCTIVE);
+            assert!(engine.get_owned(child, 1, None).unwrap().is_some());
+            assert!(engine.get_owned(child, 2, None).unwrap().is_some());
+            assert!(engine.get_owned(child, 3, None).unwrap().is_none());
+        };
+        check(&engine);
+        drop(engine);
+        check(&open());
+    }
+
+    fn main_manifest() -> PathBuf {
+        PathBuf::from("/sim/shard_0_branch_0.manifest")
+    }
+
+    #[test]
+    fn fork_ignores_child_manifest_left_by_interrupted_create() {
+        assert_fork_ignores_leftover(|engine, io| {
+            let registered_len = io.read_all(&main_manifest()).unwrap().len() as u64;
+            engine.create_branch(MAIN_BRANCH_ID, 9_999, true).unwrap();
+            // Crash before `AddBranch` reached `main`'s MANIFEST.
+            io.set_len(&main_manifest(), registered_len).unwrap();
+        });
+    }
+
+    #[test]
+    fn fork_ignores_torn_child_manifest_header() {
+        assert_fork_ignores_leftover(|_, io| {
+            let path = PathBuf::from("/sim/shard_0_branch_1.manifest");
+            io.write_at(&path, 0, b"ADB_BRN1").unwrap();
+        });
+    }
+
+    #[test]
+    fn fork_ignores_files_left_by_interrupted_drop() {
+        assert_fork_ignores_leftover(|engine, io| {
+            let child = engine.create_branch(MAIN_BRANCH_ID, 9_999, true).unwrap();
+            engine
+                .put(child, make_record(3, 7, "dropped".into(), 0))
+                .unwrap();
+            // Crash after `DropBranch` and before the child's files were unlinked.
+            let mut main =
+                ManifestLog::open_or_create(Arc::clone(io), main_manifest(), prod_main_policy())
+                    .unwrap();
+            main.append(ManifestOp::DropBranch { branch_id: child })
+                .unwrap();
+        });
     }
 
     #[test]

@@ -610,6 +610,20 @@ pub fn ShardEngine.create_branch(
         }
     }
 
+    // A crash in `create_branch`, or in the Rust engine's `drop_branch`, can leave a child manifest
+    // that `main` does not name. Reusing its ID would adopt that policy and WAL, so skip past it.
+    while true {
+        let taken_path = manifest_path(e.root, e.shard_id, e.next_branch_id)
+        let taken = try {
+            std.sys.Fs.exists(taken_path)?
+        } catch {
+            err => fail bloodydb.error.from_io(taken_path, err),
+        }
+        if !taken {
+            break
+        }
+        e.next_branch_id = e.next_branch_id + 1u64
+    }
     let branch_id = e.next_branch_id
     e.next_branch_id = e.next_branch_id + 1u64
 
