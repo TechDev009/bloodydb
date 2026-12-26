@@ -17,35 +17,35 @@ Add `--uniform` for unstructured vectors. Without `BLOOD_BIN` or `QDRANT_BIN`, t
 
 ## Results, 2026-12-27
 
-BloodyDB `1ecbe7a`, Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
+BloodyDB `279e5a3`, Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
 0.1.9, Qdrant 1.21.0. 384 dimensions, clustered unit vectors, top 10, 200 queries. Engines ran one
-after another on a shared machine (1-minute load average 11 to 16), so compare orders of magnitude,
+after another on a shared machine (1-minute load average 15 to 23), so compare orders of magnitude,
 not small gaps.
 
 ### 10,000 records (p50, ms)
 
 | Query | Rust | Blood | SQLite | LanceDB | Chroma | Qdrant |
 |---|---|---|---|---|---|---|
-| Vector | 0.10 | 0.09 | 2.58 | 2.13 | 0.43 | 0.41 |
-| Vector, one tenant of 10 | 0.08 | 0.13 | 2.52 | 4.31 | 5.09 | 0.33 |
-| Text | 0.03 | 0.03 | 0.12 | 1.04 | - | - |
-| Hybrid | 0.12 | 0.12 | 3.26 | 2.68 | - | - |
-| Cold open | 3.7 | 10 | 5.6 | 8.7 | 10 | 1149 |
-| Bulk load (s) | 0.25 | 0.41 | 0.20 | 0.66 | 2.00 | 0.43 |
-| Single durable write | 4.01 | 4.01 | 14.15 | 1.86 | 2.57 | 0.26 |
+| Vector | 0.09 | 0.08 | 2.57 | 2.09 | 0.44 | 0.38 |
+| Vector, one tenant of 10 | 0.09 | 0.12 | 2.20 | 4.13 | 5.37 | 0.33 |
+| Text | 0.03 | 0.03 | 0.11 | 0.90 | - | - |
+| Hybrid | 0.12 | 0.11 | 2.81 | 2.57 | - | - |
+| Cold open | 3.6 | 9.3 | 6.2 | 8.0 | 12 | 1165 |
+| Bulk load (s) | 0.29 | 0.39 | 0.21 | 0.64 | 2.02 | 0.36 |
+| Single durable write | 4.08 | 4.12 | 4.04 | 1.73 | 2.86 | 0.22 |
 
 ### 100,000 records (p50, ms)
 
 | Query | Rust | Blood | SQLite | LanceDB | Chroma | Qdrant |
 |---|---|---|---|---|---|---|
-| Vector | 0.33 | 0.28 | 26.85 | 2.41 | 0.58 | 0.87 |
-| Vector, one tenant of 10 | 0.24 | 0.31 | 25.67 | 8.58 | 35.70 | 0.64 |
-| Text | 0.07 | 0.06 | 1.20 | 1.16 | - | - |
-| Hybrid | 0.42 | 0.35 | 29.29 | 3.44 | - | - |
-| Cold open | 22 | 76 | 31 | 32 | 82 | 1350 |
-| Bulk load (s) | 3.40 | 4.49 | 2.47 | 6.48 | 29.82 | 6.64 |
-| Single durable write | 4.04 | 4.02 | 4.11 | 1.73 | 2.77 | 0.29 |
-| Peak memory while loading (MB) | 1473 | 1654 | 239 | 1278 | 680 | 1646 |
+| Vector | 0.32 | 0.26 | 27.40 | 2.51 | 0.62 | 0.93 |
+| Vector, one tenant of 10 | 0.22 | 0.27 | 25.72 | 8.82 | 36.93 | 0.68 |
+| Text | 0.06 | 0.07 | 1.11 | 1.15 | - | - |
+| Hybrid | 0.38 | 0.33 | 31.37 | 3.40 | - | - |
+| Cold open | 26 | 71 | 31 | 37 | 90 | 1195 |
+| Bulk load (s) | 2.80 | 4.51 | 2.26 | 7.01 | 30.88 | 6.42 |
+| Single durable write | 4.05 | 4.04 | 4.05 | 1.51 | 2.67 | 0.26 |
+| Peak memory while loading (MB) | 1417 | 1080 | 241 | 1343 | 820 | 1567 |
 
 `-` means not measured by this harness. Recall@10 was 0.997 or higher for every engine.
 
