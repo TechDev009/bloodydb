@@ -18,9 +18,7 @@ pub fn read_u16_le(bytes: [u8], off: u64) -> Option<u16> {
     if off > bytes.len() || bytes.len() - off < 2u64 {
         return .None
     }
-    let b0 = bytes[off].to_u16()
-    let b1 = bytes[off + 1u64].to_u16()
-    .Some(b0 | (b1 << 8u16))
+    .Some(std.bytes.load_u16_le(bytes, off))
 }
 
 /// Bounds-checked little-endian `u32` reader (zero unsafe).
@@ -28,11 +26,7 @@ pub fn read_u32_le(bytes: [u8], off: u64) -> Option<u32> {
     if off > bytes.len() || bytes.len() - off < 4u64 {
         return .None
     }
-    let b0 = bytes[off].to_u32()
-    let b1 = bytes[off + 1u64].to_u32()
-    let b2 = bytes[off + 2u64].to_u32()
-    let b3 = bytes[off + 3u64].to_u32()
-    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+    .Some(std.bytes.load_u32_le(bytes, off))
 }
 
 /// Bounds-checked little-endian `u64` reader (zero unsafe).
@@ -40,9 +34,7 @@ pub fn read_u64_le(bytes: [u8], off: u64) -> Option<u64> {
     if off > bytes.len() || bytes.len() - off < 8u64 {
         return .None
     }
-    let lo = read_u32_le(bytes, off) ?? 0u32
-    let hi = read_u32_le(bytes, off + 4u64) ?? 0u32
-    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+    .Some(std.bytes.load_u64_le(bytes, off))
 }
 
 /// Computes IEEE 802.3 CRC32 (matches Rust `crc32fast::hash` / `db_primitives::checksum_crc32`).
@@ -213,6 +205,149 @@ fn words_to_hash32(s: [u32; 16]) -> [u8; 32] {
     out
 }
 
+// Four chunks are independent until their chaining values meet in the tree, so long inputs are
+// compressed four at a time, one chunk per SIMD lane.
+
+fn blake3_g4(mut state: [simd<u32, 4>; 16], a: u64, b: u64, c: u64, d: u64, mx: simd<u32, 4>, my: simd<u32, 4>) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx)
+    state[d] = (state[d] ^ state[a]).rotate_right(16u32)
+    state[c] = state[c].wrapping_add(state[d])
+    state[b] = (state[b] ^ state[c]).rotate_right(12u32)
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my)
+    state[d] = (state[d] ^ state[a]).rotate_right(8u32)
+    state[c] = state[c].wrapping_add(state[d])
+    state[b] = (state[b] ^ state[c]).rotate_right(7u32)
+}
+
+/// Chaining values of the four full chunks starting at `start`, the first being chunk `counter`.
+@overflow(wrap)
+fn blake3_chunks4(input: [u8], start: u64, counter: u64) -> [[u32; 8]; 4] {
+    let cv: [simd<u32, 4>; 8] = [
+        std.simd.u32x4.splat(0x6A09E667u32), std.simd.u32x4.splat(0xBB67AE85u32),
+        std.simd.u32x4.splat(0x3C6EF372u32), std.simd.u32x4.splat(0xA54FF53Au32),
+        std.simd.u32x4.splat(0x510E527Fu32), std.simd.u32x4.splat(0x9B05688Cu32),
+        std.simd.u32x4.splat(0x1F83D9ABu32), std.simd.u32x4.splat(0x5BE0CD19u32),
+    ]
+    let low: [u32; 4] = [0u32; 4]
+    let high: [u32; 4] = [0u32; 4]
+    let lane: u64 = 0u64
+    while lane < 4u64 {
+        low[lane] = ((counter + lane) & 0xFFFFFFFFu64).to_u32()
+        high[lane] = ((counter + lane) >> 32u64).to_u32()
+        lane = lane + 1u64
+    }
+    let m: [simd<u32, 4>; 16] = [std.simd.u32x4.splat(0u32); 16]
+    let block: u64 = 0u64
+    while block < 16u64 {
+        let at = start + block * 64u64
+        let w: u64 = 0u64
+        while w < 16u64 {
+            m[w] = std.simd.u32x4.from_array([
+                std.bytes.load_u32_le(input, at + w * 4u64),
+                std.bytes.load_u32_le(input, at + w * 4u64 + 1024u64),
+                std.bytes.load_u32_le(input, at + w * 4u64 + 2048u64),
+                std.bytes.load_u32_le(input, at + w * 4u64 + 3072u64),
+            ])
+            w = w + 1u64
+        }
+        let flags: u32 = if block == 0u64 { 1u32 } else if block == 15u64 { 2u32 } else { 0u32 }
+        let state: [simd<u32, 4>; 16] = [
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            std.simd.u32x4.splat(0x6A09E667u32), std.simd.u32x4.splat(0xBB67AE85u32),
+            std.simd.u32x4.splat(0x3C6EF372u32), std.simd.u32x4.splat(0xA54FF53Au32),
+            std.simd.u32x4.from_array(low), std.simd.u32x4.from_array(high),
+            std.simd.u32x4.splat(64u32), std.simd.u32x4.splat(flags),
+        ]
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[0], m[1])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[2], m[3])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[4], m[5])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[6], m[7])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[8], m[9])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[10], m[11])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[12], m[13])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[14], m[15])
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[2], m[6])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[3], m[10])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[7], m[0])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[4], m[13])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[1], m[11])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[12], m[5])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[9], m[14])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[15], m[8])
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[3], m[4])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[10], m[12])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[13], m[2])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[7], m[14])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[6], m[5])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[9], m[0])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[11], m[15])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[8], m[1])
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[10], m[7])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[12], m[9])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[14], m[3])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[13], m[15])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[4], m[0])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[11], m[2])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[5], m[8])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[1], m[6])
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[12], m[13])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[9], m[11])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[15], m[10])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[14], m[8])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[7], m[2])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[5], m[3])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[0], m[1])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[6], m[4])
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[9], m[14])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[11], m[5])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[8], m[12])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[15], m[1])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[13], m[3])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[0], m[10])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[2], m[6])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[4], m[7])
+        blake3_g4(mut state, 0u64, 4u64, 8u64, 12u64, m[11], m[15])
+        blake3_g4(mut state, 1u64, 5u64, 9u64, 13u64, m[5], m[0])
+        blake3_g4(mut state, 2u64, 6u64, 10u64, 14u64, m[1], m[9])
+        blake3_g4(mut state, 3u64, 7u64, 11u64, 15u64, m[8], m[6])
+        blake3_g4(mut state, 0u64, 5u64, 10u64, 15u64, m[14], m[10])
+        blake3_g4(mut state, 1u64, 6u64, 11u64, 12u64, m[2], m[12])
+        blake3_g4(mut state, 2u64, 7u64, 8u64, 13u64, m[3], m[4])
+        blake3_g4(mut state, 3u64, 4u64, 9u64, 14u64, m[7], m[13])
+        let i: u64 = 0u64
+        while i < 8u64 {
+            cv[i] = state[i] ^ state[i + 8u64]
+            i = i + 1u64
+        }
+        block = block + 1u64
+    }
+    let out: [[u32; 8]; 4] = [[0u32; 8]; 4]
+    let w: u64 = 0u64
+    while w < 8u64 {
+        let words = std.simd.u32x4.to_array(cv[w])
+        out[0][w] = words[0]
+        out[1][w] = words[1]
+        out[2][w] = words[2]
+        out[3][w] = words[3]
+        w = w + 1u64
+    }
+    out
+}
+
+/// Adds the chaining value of chunk number `total_chunks - 1` to the tree, joining the subtrees it
+/// completes. Not for the last chunk, which is joined at the root.
+fn blake3_push_chunk(mut stack: Vec<[u32; 8]>, cv: [u32; 8], total_chunks: u64, iv: [u32; 8]) {
+    let new_cv = cv
+    let total = total_chunks
+    while (total & 1u64) == 0u64 {
+        let left = stack.pop() ?? iv
+        let pwords = parent_block_words(left, new_cv)
+        new_cv = first_8_words(blake3_compress(iv, pwords, 0u64, 64u32, 4u32))
+        total = total >> 1u64
+    }
+    stack.push(new_cv)
+}
+
 /// Computes the standard 32-byte BLAKE3 hash of `input`.
 pub fn blake3_hash(input: [u8]) -> [u8; 32] {
     let iv: [u32; 8] = [
@@ -264,6 +399,17 @@ pub fn blake3_hash(input: [u8]) -> [u8; 32] {
     let chunk_counter: u64 = 0u64
     let offset: u64 = 0u64
 
+    while input.len() - offset > 4096u64 {
+        let cvs = blake3_chunks4(input, offset, chunk_counter)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            chunk_counter = chunk_counter + 1u64
+            blake3_push_chunk(mut stack, cvs[k], chunk_counter, iv)
+            k = k + 1u64
+        }
+        offset = offset + 4096u64
+    }
+
     while offset < input.len() {
         let rem_total = input.len() - offset
         let chunk_len = if rem_total > 1024u64 { 1024u64 } else { rem_total }
@@ -287,15 +433,7 @@ pub fn blake3_hash(input: [u8]) -> [u8; 32] {
 
         // Merge completed subtrees unless this is the very last chunk (handled at root).
         if offset < input.len() {
-            let total_chunks = chunk_counter
-            let new_cv = cv
-            while (total_chunks & 1u64) == 0u64 {
-                let left = stack.pop() ?? iv
-                let pwords = parent_block_words(left, new_cv)
-                new_cv = first_8_words(blake3_compress(iv, pwords, 0u64, 64u32, parent_flag))
-                total_chunks = total_chunks >> 1u64
-            }
-            stack.push(new_cv)
+            blake3_push_chunk(mut stack, cv, chunk_counter, iv)
         } else {
             // Final chunk: fold remaining stack entries into root.
             let right_cv = cv
