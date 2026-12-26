@@ -1122,6 +1122,85 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         }
     }
 
+    /// IDs of `branch_id`'s own and pinned segments, or `None` for a child branch, whose rows also
+    /// depend on its parent. Segments are immutable and IDs are not reused while the engine is open,
+    /// so equal lists mean equal segment rows.
+    pub fn standalone_segment_ids(&self, branch_id: BranchId) -> Result<Option<Vec<u64>>> {
+        let branch = self
+            .branches
+            .get(&branch_id)
+            .ok_or(DbError::BranchNotFound(branch_id))?;
+        if branch_id != MAIN_BRANCH_ID && branch.policy().parent_branch_id != branch_id {
+            return Ok(None);
+        }
+        Ok(Some(
+            branch
+                .segments
+                .iter()
+                .chain(&branch.pinned_segments)
+                .map(|seg| seg.meta.segment_id)
+                .collect(),
+        ))
+    }
+
+    /// The memtable rows of [`Self::filter_visible_meta`] for a branch without a parent.
+    pub fn visible_memtable_meta(
+        &self,
+        branch_id: BranchId,
+        filter: &MemFilter,
+    ) -> Result<Vec<VisibleMeta>> {
+        let branch = self
+            .branches
+            .get(&branch_id)
+            .ok_or(DbError::BranchNotFound(branch_id))?;
+        if branch.memtable.entry_count() == 0 {
+            return Ok(Vec::new());
+        }
+        let (snap, now_ns) = (branch.durable_lsn(), self.clock.now_ns());
+        Ok(Self::memtable_meta(
+            branch_id,
+            &branch.memtable,
+            filter,
+            snap,
+            now_ns,
+        ))
+    }
+
+    /// Every record ID written since `branch_id`'s last flush: its segment rows are superseded.
+    pub fn memtable_record_ids(
+        &self,
+        branch_id: BranchId,
+    ) -> Result<impl Iterator<Item = u64> + '_> {
+        Ok(self
+            .branches
+            .get(&branch_id)
+            .ok_or(DbError::BranchNotFound(branch_id))?
+            .memtable
+            .record_ids())
+    }
+
+    fn memtable_meta(
+        branch_id: BranchId,
+        memtable: &Memtable,
+        filter: &MemFilter,
+        snap: u64,
+        now_ns: u64,
+    ) -> Vec<VisibleMeta> {
+        memtable
+            .filter_visible_rows(filter, snap, now_ns)
+            .into_iter()
+            .filter_map(|row_idx| {
+                let rec = memtable.record_by_row(row_idx)?;
+                Some(VisibleMeta {
+                    record_id: rec.id,
+                    lsn: rec.lsn,
+                    created_at_ns: rec.created_at_ns,
+                    source: RowSource::Memtable { branch_id, row_idx },
+                })
+            })
+            .collect()
+    }
+
     /// Metadata-only Stage 1 `RoaringBitmap` + `RowMeta` scan across active memtables and flushed
     /// `mmap` segments. Never decodes `records.dat` payloads unless `filter.session_id.is_some()`.
     pub fn filter_visible_meta(
@@ -1147,24 +1226,13 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
 
             // 1. Active memtable rows.
             if !mem_empty {
-                let mask = branch.memtable.filter_visible_rows(filter, snap, now_ns);
-                for row_idx in mask {
-                    if let Some(rec) = branch.memtable.record_by_row(row_idx) {
-                        if seen_ids.insert(rec.id)
-                            && (is_top_branch
-                                || self.latest_visible_lsn(branch_id, rec.id, snapshot_lsn)?
-                                    == Some(rec.lsn))
-                        {
-                            out.push(VisibleMeta {
-                                record_id: rec.id,
-                                lsn: rec.lsn,
-                                created_at_ns: rec.created_at_ns,
-                                source: RowSource::Memtable {
-                                    branch_id: cur_id,
-                                    row_idx,
-                                },
-                            });
-                        }
+                for meta in Self::memtable_meta(cur_id, &branch.memtable, filter, snap, now_ns) {
+                    if seen_ids.insert(meta.record_id)
+                        && (is_top_branch
+                            || self.latest_visible_lsn(branch_id, meta.record_id, snapshot_lsn)?
+                                == Some(meta.lsn))
+                    {
+                        out.push(meta);
                     }
                 }
             }

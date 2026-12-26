@@ -8,10 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use db_core::{
-    BranchId, BranchPolicy, Clock, MemFilter, Record, Result, RowSource, ShardEngine, StorageIo,
-    VisibleMeta,
-};
+use db_core::{BranchId, BranchPolicy, Clock, MemFilter, Record, Result, ShardEngine, StorageIo};
 use db_index::{SearchRegime, SimdKernels, VectorIndex};
 use db_primitives::budget::BudgetedWriter;
 use db_primitives::fnv1a_64_lower;
@@ -19,6 +16,8 @@ use db_primitives::roaring::RoaringBitmap;
 
 use crate::bm25::Bm25Index;
 use crate::rrf_score;
+
+use crate::view::{self, View, ViewCache, NO_POS};
 
 /// The default [`HybridQuery::ef_base`].
 pub const DEFAULT_EF_BASE: usize = 64;
@@ -93,9 +92,6 @@ pub fn recency_decay(now_ns: u64, created_at_ns: u64, half_life_ns: u64) -> f32 
     (0.5f64.powf(half_lives)) as f32
 }
 
-/// Marks a row with no visible position in a dense row -> position table.
-const NO_POS: u32 = u32::MAX;
-
 #[inline]
 fn position(table: &[u32], row_idx: u32) -> Option<usize> {
     match table.get(row_idx as usize) {
@@ -106,10 +102,10 @@ fn position(table: &[u32], row_idx: u32) -> Option<usize> {
 
 /// Keeps the `k` best `(position, score)` hits, best first, ties broken by record id. Selecting
 /// before sorting avoids ordering candidates that are about to be dropped.
-fn keep_top(hits: &mut Vec<(usize, f32)>, k: usize, metas: &[VisibleMeta]) {
+fn keep_top(hits: &mut Vec<(usize, f32)>, k: usize, view: &View<'_>) {
     let order = |a: &(usize, f32), b: &(usize, f32)| {
         b.1.total_cmp(&a.1)
-            .then(metas[a.0].record_id.cmp(&metas[b.0].record_id))
+            .then(view.meta(a.0).record_id.cmp(&view.meta(b.0).record_id))
     };
     if hits.len() > k {
         hits.select_nth_unstable_by(k, order);
@@ -132,6 +128,7 @@ pub struct HybridCollection<S: StorageIo + Clone, C: Clock> {
     /// Forward/reverse 1-hop graph weights: `source_id -> Vec<(neighbor_id, weight)>`.
     graph_adj: HashMap<u64, Vec<(u64, f32)>>,
     next_row_idx: u32,
+    views: ViewCache,
 }
 
 impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
@@ -154,6 +151,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
             version_to_row: HashMap::new(),
             graph_adj: HashMap::new(),
             next_row_idx: 0,
+            views: ViewCache::default(),
         };
         // Hydrate ONLY the WAL-replayed active memtables (across `main` and active child branches)
         // into heap indexes; flushed `mmap` Segment Bundles (`vec.idx`, `text.bm25`, `graph.csr`)
@@ -261,10 +259,17 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         }
 
         // Stage 1: Metadata-only MVCC + TTL + RoaringBitmap pre-filter (zero payload decoding).
-        let visible_metas =
-            self.shard
-                .filter_visible_meta(q.branch_id, &q.filter, q.snapshot_lsn)?;
-        if visible_metas.is_empty() {
+        let mut held = None;
+        let view = view::visible(
+            &self.views,
+            &self.shard,
+            self.clock.now_ns(),
+            q.branch_id,
+            &q.filter,
+            q.snapshot_lsn,
+            &mut held,
+        )?;
+        if view.is_empty() {
             return Ok(HybridQueryResponse {
                 hits: Vec::new(),
                 vector_regime: None,
@@ -276,31 +281,17 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
 
         let mut mem_allowed_mask = RoaringBitmap::new();
         // Row indexes are dense, so row -> visible position is an array, not a hash map.
-        let mut mem_row_to_pos: Vec<u32> = vec![NO_POS; self.next_row_idx as usize];
-        let mut seg_positions: Vec<usize> = Vec::new();
-        let need_graph = !q.graph_seed_ids.is_empty();
-        let mut id_to_pos: HashMap<u64, usize> = if need_graph {
-            HashMap::with_capacity(visible_metas.len())
-        } else {
-            HashMap::new()
-        };
-
-        for (pos, vis) in visible_metas.iter().enumerate() {
-            match vis.source {
-                RowSource::Memtable { .. } => {
-                    if let Some(&row_idx) = self.version_to_row.get(&(vis.record_id, vis.lsn)) {
-                        mem_allowed_mask.insert(row_idx);
-                        mem_row_to_pos[row_idx as usize] = pos as u32;
-                    }
+        let mut mem_row_to_pos: Vec<u32> = Vec::new();
+        for (pos, vis) in view.memtable() {
+            if let Some(&row_idx) = self.version_to_row.get(&(vis.record_id, vis.lsn)) {
+                if mem_row_to_pos.is_empty() {
+                    mem_row_to_pos.resize(self.next_row_idx as usize, NO_POS);
                 }
-                RowSource::Segment { .. } => {
-                    seg_positions.push(pos);
-                }
-            }
-            if need_graph {
-                id_to_pos.insert(vis.record_id, pos);
+                mem_allowed_mask.insert(row_idx);
+                mem_row_to_pos[row_idx as usize] = pos as u32;
             }
         }
+        let need_graph = !q.graph_seed_ids.is_empty();
 
         let candidate_k = q.top_k.saturating_mul(4).max(q.top_k);
 
@@ -323,7 +314,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                         }
                     }
                 }
-                if !seg_positions.is_empty() {
+                if !view.segments.is_empty() {
                     // Lazily quantize the query once for 3-tier `1-bit POPCNT` -> `int8` -> `f16` funnel on mmap segments.
                     let mut query_quant: Option<(Vec<i8>, f32, f32, i32)> = None;
                     let mut query_bin: Option<Vec<u64>> = None;
@@ -334,37 +325,13 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                         / DEFAULT_EF_BASE;
                     let bin_k = rerank_k.saturating_mul(4).max(128);
 
-                    // `seg_positions` is grouped in contiguous `(branch_id, segment_id)` runs with ascending `row_idx`.
-                    let mut si = 0usize;
-                    while si < seg_positions.len() {
-                        let RowSource::Segment {
-                            branch_id: b_id,
-                            segment_id: seg_id,
-                            ..
-                        } = visible_metas[seg_positions[si]].source
-                        else {
-                            si += 1;
+                    for rows in &view.segments {
+                        let run = rows.rows.as_slice();
+                        if run.is_empty() {
                             continue;
-                        };
-                        let mut run_end = si + 1;
-                        while run_end < seg_positions.len() {
-                            if let RowSource::Segment {
-                                branch_id: nb,
-                                segment_id: nseg,
-                                ..
-                            } = visible_metas[seg_positions[run_end]].source
-                            {
-                                if nb == b_id && nseg == seg_id {
-                                    run_end += 1;
-                                    continue;
-                                }
-                            }
-                            break;
                         }
-                        let run = &seg_positions[si..run_end];
-                        si = run_end;
-
-                        let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
+                        let Some(seg) = self.shard.segment_by_id(rows.branch_id, rows.segment_id)
+                        else {
                             continue;
                         };
                         let Some(vec_reader) = seg.vec_index() else {
@@ -379,25 +346,17 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                             && run.len() > db_index::EXACT_SIMD_SCAN_THRESHOLD as usize
                             && run.len() >= vec_reader.row_count / 2
                         {
-                            let mut srows: Vec<u32> = Vec::with_capacity(run.len());
-                            for &pos in run {
-                                if let RowSource::Segment { row_idx, .. } =
-                                    visible_metas[pos].source
-                                {
-                                    srows.push(row_idx);
-                                }
-                            }
                             vector_regime.get_or_insert(SearchRegime::InlineFilteredHnsw);
                             let hnsw_hits = vec_reader.search_frozen_hnsw(
-                                &srows,
+                                run,
                                 vq,
                                 candidate_k,
                                 q.ef_base,
                                 self.simd.dot_i8,
                             );
                             for (hit_row, score) in hnsw_hits {
-                                if let Ok(idx) = srows.binary_search(&hit_row) {
-                                    vec_hits.push((run[idx], score));
+                                if let Some(pos) = position(&rows.row_to_pos, hit_row) {
+                                    vec_hits.push((pos, score));
                                 }
                             }
                             continue;
@@ -421,15 +380,12 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                                 });
                                 let mut hamming: Vec<(u32, usize, u32)> =
                                     Vec::with_capacity(run.len());
-                                for &pos in run {
-                                    if let RowSource::Segment { row_idx, .. } =
-                                        visible_metas[pos].source
+                                for &row_idx in run {
+                                    if let Some(dist) =
+                                        vec_reader.hamming_distance_bin(row_idx, q_bin)
                                     {
-                                        if let Some(dist) =
-                                            vec_reader.hamming_distance_bin(row_idx, q_bin)
-                                        {
-                                            hamming.push((row_idx, pos, dist));
-                                        }
+                                        let pos = rows.row_to_pos[row_idx as usize] as usize;
+                                        hamming.push((row_idx, pos, dist));
                                     }
                                 }
                                 if hamming.len() > bin_k {
@@ -439,10 +395,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                                 hamming.into_iter().map(|(r, p, _)| (r, p)).collect()
                             } else {
                                 run.iter()
-                                    .filter_map(|&pos| match visible_metas[pos].source {
-                                        RowSource::Segment { row_idx, .. } => Some((row_idx, pos)),
-                                        _ => None,
-                                    })
+                                    .map(|&row| (row, rows.row_to_pos[row as usize] as usize))
                                     .collect()
                             };
 
@@ -504,54 +457,16 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                                 }
                             }
                         } else {
-                            for &pos in run {
-                                if let RowSource::Segment { row_idx, .. } =
-                                    visible_metas[pos].source
-                                {
-                                    if let Some(score) = vec_reader.dot_f16_f32(row_idx, vq) {
-                                        vec_hits.push((pos, score));
-                                    }
+                            for &row_idx in run {
+                                if let Some(score) = vec_reader.dot_f16_f32(row_idx, vq) {
+                                    let pos = rows.row_to_pos[row_idx as usize] as usize;
+                                    vec_hits.push((pos, score));
                                 }
                             }
                         }
                     }
                 }
-                keep_top(&mut vec_hits, candidate_k, &visible_metas);
-            }
-        }
-
-        // Lazily build per-segment row -> position tables only if BM25 or Graph stages need them.
-        let mut seg_allowed: HashMap<(BranchId, u64), Vec<u32>> = HashMap::new();
-        if !seg_positions.is_empty() && (q.text_query.is_some() || need_graph) {
-            let mut rest = seg_positions.as_slice();
-            while let Some(&first) = rest.first() {
-                let RowSource::Segment {
-                    branch_id,
-                    segment_id,
-                    ..
-                } = visible_metas[first].source
-                else {
-                    rest = &rest[1..];
-                    continue;
-                };
-                // One lookup per run of rows from the same segment.
-                let run = rest
-                    .iter()
-                    .take_while(|&&pos| {
-                        matches!(visible_metas[pos].source, RowSource::Segment { branch_id: b, segment_id: s, .. } if b == branch_id && s == segment_id)
-                    })
-                    .count();
-                let table = seg_allowed.entry((branch_id, segment_id)).or_default();
-                for &pos in &rest[..run] {
-                    if let RowSource::Segment { row_idx, .. } = visible_metas[pos].source {
-                        let row = row_idx as usize;
-                        if row >= table.len() {
-                            table.resize(row + 1, NO_POS);
-                        }
-                        table[row] = pos as u32;
-                    }
-                }
-                rest = &rest[run..];
+                keep_top(&mut vec_hits, candidate_k, &view);
             }
         }
 
@@ -568,7 +483,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     }
                 }
             }
-            if !seg_allowed.is_empty() {
+            if !view.segments.is_empty() {
                 // Sorted so that scores are summed in the same order on every run.
                 let mut query_terms: Vec<u64> = tq
                     .split(|c: char| !c.is_alphanumeric())
@@ -579,12 +494,13 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 query_terms.dedup();
                 if !query_terms.is_empty() {
                     // Scores are never negative, so -1 marks a position with no match yet.
-                    let mut seg_scores: Vec<f32> = vec![-1.0; visible_metas.len()];
+                    let mut seg_scores: Vec<f32> = vec![-1.0; view.len()];
                     let mut matched: Vec<usize> = Vec::new();
                     let k1 = 1.2f32;
                     let b = 0.75f32;
-                    for (&(b_id, seg_id), row_to_pos) in &seg_allowed {
-                        let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
+                    for rows in view.segments.iter().filter(|r| !r.rows.is_empty()) {
+                        let Some(seg) = self.shard.segment_by_id(rows.branch_id, rows.segment_id)
+                        else {
                             continue;
                         };
                         let Some(bm25) = seg.bm25() else {
@@ -600,7 +516,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                             let df = postings.len() as f32;
                             let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.0);
                             for (row_idx, tf) in postings {
-                                let Some(pos) = position(row_to_pos, row_idx) else {
+                                let Some(pos) = position(&rows.row_to_pos, row_idx) else {
                                     continue;
                                 };
                                 let dl = f32::from(bm25.doc_len(row_idx).unwrap_or(1)).max(1.0);
@@ -619,23 +535,24 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     bm25_hits.extend(matched.into_iter().map(|pos| (pos, seg_scores[pos])));
                 }
             }
-            keep_top(&mut bm25_hits, candidate_k, &visible_metas);
+            keep_top(&mut bm25_hits, candidate_k, &view);
         }
 
         // Stage 2c: 1-hop graph neighborhood boost across memtable + direct `mmap` `graph.csr`.
         let mut graph_boosts: HashMap<usize, f32> = HashMap::new();
         if need_graph {
+            let id_to_pos = view.id_positions();
             for &seed_id in &q.graph_seed_ids {
                 if let Some(neighbors) = self.graph_adj.get(&seed_id) {
                     for &(nb_id, weight) in neighbors {
-                        if let Some(&nb_pos) = id_to_pos.get(&nb_id) {
+                        if let Some(nb_pos) = id_to_pos(nb_id) {
                             *graph_boosts.entry(nb_pos).or_insert(0.0) += weight * q.graph_weight;
                         }
                     }
                 }
             }
-            for (&(b_id, seg_id), row_to_pos) in &seg_allowed {
-                let Some(seg) = self.shard.segment_by_id(b_id, seg_id) else {
+            for rows in view.segments.iter().filter(|r| !r.rows.is_empty()) {
+                let Some(seg) = self.shard.segment_by_id(rows.branch_id, rows.segment_id) else {
                     continue;
                 };
                 let Some(csr) = seg.csr() else {
@@ -648,15 +565,15 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                             .into_iter()
                             .chain(csr.rev_edges(seed_row))
                         {
-                            if let Some(&nb_pos) = id_to_pos.get(&edge.target_record_id) {
+                            if let Some(nb_pos) = id_to_pos(edge.target_record_id) {
                                 *graph_boosts.entry(nb_pos).or_insert(0.0) +=
                                     edge.weight * q.graph_weight;
                             }
                         }
                     } else {
                         // Seed is external to this segment: scan allowed rows' forward CSR edges.
-                        for row_idx in 0..row_to_pos.len() as u32 {
-                            let Some(pos) = position(row_to_pos, row_idx) else {
+                        for &row_idx in rows.rows.iter() {
+                            let Some(pos) = position(&rows.row_to_pos, row_idx) else {
                                 continue;
                             };
                             for edge in csr.fwd_edges(row_idx) {
@@ -721,7 +638,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
             && q.vector_query.is_none()
             && q.graph_seed_ids.is_empty()
         {
-            for pos in 0..visible_metas.len().min(candidate_k) {
+            for pos in view.positions().take(candidate_k) {
                 fused.insert(
                     pos,
                     Acc {
@@ -738,10 +655,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         let now_ns = self.clock.now_ns();
         let mut hits: Vec<HybridHit> = Vec::with_capacity(fused.len());
         for (pos, acc) in fused {
-            let Some(meta) = visible_metas.get(pos) else {
-                continue;
-            };
-            let Some(rec) = self.shard.materialize_visible(meta)? else {
+            let Some(rec) = self.shard.materialize_visible(view.meta(pos))? else {
                 continue;
             };
             let decay = q
@@ -900,6 +814,98 @@ mod tests {
         let ctx = resp.compact_context.expect("compact context");
         assert!(ctx.contains("# bloodydb hits"));
         assert!(ctx.contains("bloodydb wal crash recovery"));
+    }
+
+    /// A query without a snapshot reuses the cached segment view and lays newer writes over it; one
+    /// pinned to the durable LSN lists every row again. They must answer alike.
+    #[test]
+    fn cached_view_matches_a_fresh_one_through_writes_flushes_and_expiry() {
+        let clock = Arc::new(MockClock::new(1_000));
+        let mut col = HybridCollection::open(
+            Arc::new(MemoryStorageIo::new()),
+            Arc::clone(&clock),
+            std::path::PathBuf::from("/view"),
+            0,
+            prod_policy(),
+            4,
+        )
+        .unwrap();
+
+        let mut seed = 7u64;
+        let mut next = move |bound: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % bound
+        };
+        let words = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let mut compared = 0;
+        for step in 0..600u64 {
+            let id = next(40);
+            match next(20) {
+                0 if step > 50 => {
+                    col.shard_mut().flush_memtable(MAIN_BRANCH_ID).unwrap();
+                }
+                1 | 2 => {
+                    col.shard_mut().delete(MAIN_BRANCH_ID, id).unwrap();
+                }
+                3 => {
+                    clock.advance_ns(200);
+                }
+                _ => {
+                    let rec = Record {
+                        id,
+                        lsn: 0,
+                        tenant_id: next(3) as u32,
+                        agent_id: 1,
+                        session_id: 1,
+                        created_at_ns: step,
+                        expires_at_ns: if next(8) == 0 {
+                            clock.now_ns() + next(600)
+                        } else {
+                            0
+                        },
+                        importance: 1.0,
+                        attrs: Default::default(),
+                        text: Some(format!(
+                            "{} {}",
+                            words[next(5) as usize],
+                            words[next(5) as usize]
+                        )),
+                        vector: Some((0..4).map(|_| next(100) as f32 / 50.0 - 1.0).collect()),
+                        edges: std::iter::once(Edge {
+                            target_id: next(40),
+                            kind: 1,
+                            weight: 1.0,
+                        })
+                        .collect(),
+                        blob_ref: None,
+                    };
+                    col.put(MAIN_BRANCH_ID, rec).unwrap();
+                }
+            }
+
+            let mut q = HybridQuery::new(MAIN_BRANCH_ID, 8);
+            if next(2) == 0 {
+                q.filter.tenant_id = Some(next(3) as u32);
+            }
+            match next(4) {
+                0 => q.vector_query = Some(vec![1.0, 0.5, -0.5, 0.0]),
+                1 => q.text_query = Some(words[next(5) as usize].into()),
+                2 => q.graph_seed_ids = vec![next(40)],
+                _ => {}
+            }
+            let answer = |q: &HybridQuery| -> Vec<(u64, u64, u32)> {
+                let hits = col.query(q).unwrap().hits;
+                hits.iter()
+                    .map(|h| (h.record.id, h.record.lsn, h.score.to_bits()))
+                    .collect()
+            };
+            let cached = answer(&q);
+            assert_eq!(answer(&q), cached, "step {step}: a cache hit differs");
+            q.snapshot_lsn = Some(col.shard().durable_lsn(MAIN_BRANCH_ID).unwrap());
+            assert_eq!(cached, answer(&q), "step {step}: {q:?}");
+            compared += usize::from(!cached.is_empty());
+        }
+        assert!(compared > 300, "only {compared} non-empty answers");
     }
 
     #[test]

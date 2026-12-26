@@ -38,7 +38,7 @@ impl MemEntry {
 }
 
 /// Structured metadata predicate evaluated against `RoaringBitmap` indexes before vector/BM25 scoring.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct MemFilter {
     pub tenant_id: Option<u32>,
     pub agent_id: Option<u32>,
@@ -271,6 +271,11 @@ impl Memtable {
             }
         }
         visible
+    }
+
+    /// Every record ID with any version here, tombstones included.
+    pub fn record_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.versions.keys().copied()
     }
 
     #[inline]
