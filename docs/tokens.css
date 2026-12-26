@@ -1,27 +1,29 @@
-/* Hallmark tokens · custom (vibe: "oxblood instrument panel, exact and quiet")
- * paper-band dark · display geometric-sans · accent warm crimson */
 :root {
-  --color-paper: oklch(14% 0.012 20);
-  --color-paper-2: oklch(17.5% 0.014 20);
-  --color-paper-3: oklch(22% 0.018 20);
-  --color-rule: oklch(30% 0.016 20);
-  --color-neutral: oklch(64% 0.012 30);
-  --color-muted: oklch(76% 0.010 40);
-  --color-ink: oklch(95% 0.006 60);
-  --color-accent: oklch(68% 0.20 25);
-  --color-accent-soft: oklch(34% 0.11 24);
-  --color-focus: oklch(80% 0.15 55);
+  --color-paper: oklch(11.5% 0.012 18);
+  --color-paper-2: oklch(15% 0.015 18);
+  --color-paper-3: oklch(19% 0.020 18);
+  --color-rule: oklch(96% 0.02 30 / 0.10);
+  --color-rule-strong: oklch(96% 0.02 30 / 0.20);
+  --color-neutral: oklch(64% 0.015 30);
+  --color-muted: oklch(78% 0.014 40);
+  --color-ink: oklch(96.5% 0.008 60);
+  --color-accent: oklch(66% 0.215 24);
+  --color-accent-hi: oklch(78% 0.15 32);
+  --color-accent-deep: oklch(38% 0.15 22);
+  --color-accent-soft: oklch(66% 0.215 24 / 0.16);
+  --color-focus: oklch(82% 0.14 60);
 
-  --font-display: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
   --font-body: "Geist", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --text-xs: 0.75rem;
   --text-sm: 0.875rem;
-  --text-md: 1.0625rem;
-  --text-lg: 1.3125rem;
-  --text-2xl: clamp(1.75rem, 2.4vw + 1rem, 2.625rem);
-  --text-display: clamp(2.5rem, 4vw + 1rem, 4rem);
+  --text-md: 1rem;
+  --text-lg: 1.1875rem;
+  --text-xl: 1.75rem;
+  --text-2xl: clamp(2.5rem, 4vw + 1rem, 4.25rem);
+  --text-display: clamp(3.75rem, 9.5vw, 8.75rem);
 
   --space-2xs: 0.25rem;
   --space-xs: 0.5rem;
@@ -30,13 +32,14 @@
   --space-lg: 1.5rem;
   --space-xl: 2.5rem;
   --space-2xl: 4rem;
-  --space-3xl: clamp(4.5rem, 9vw, 8rem);
+  --space-3xl: clamp(5rem, 11vw, 10rem);
 
-  --rule: 1px solid var(--color-rule);
-  --radius-sm: 6px;
-  --radius-md: 10px;
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 22px;
   --radius-pill: 999px;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-short: 160ms;
+  --dur-short: 180ms;
+  --dur-long: 800ms;
 }

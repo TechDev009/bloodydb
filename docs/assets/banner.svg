@@ -1,17 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="BloodyDB: agent memory, written twice">
-  <rect width="1280" height="360" rx="16" fill="#130c0d"/>
-  <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
-    <text x="72" y="152" font-size="88" font-weight="700" letter-spacing="-3" fill="#f4efec">Bloody<tspan fill="#f2545b">DB</tspan></text>
-    <text x="74" y="208" font-size="30" fill="#c2b6b3">Agent memory, written twice.</text>
-    <text x="74" y="290" font-size="20" fill="#968885">Rust and Blood engines. One on-disk format.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="BloodyDB: agent memory, written twice">
+  <defs>
+    <radialGradient id="a" cx="18%" cy="0%" r="75%"><stop offset="0" stop-color="#a3101f" stop-opacity=".85"/><stop offset="1" stop-color="#a3101f" stop-opacity="0"/></radialGradient>
+    <radialGradient id="b" cx="92%" cy="110%" r="70%"><stop offset="0" stop-color="#e0303c" stop-opacity=".6"/><stop offset="1" stop-color="#e0303c" stop-opacity="0"/></radialGradient>
+    <clipPath id="c"><rect width="1280" height="400" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#c)">
+    <rect width="1280" height="400" fill="#0b0607"/>
+    <rect width="1280" height="400" fill="url(#a)"/>
+    <rect width="1280" height="400" fill="url(#b)"/>
+    <g fill="none" stroke="#ff7a63" stroke-opacity=".16">
+      <path d="M-20 330C220 230 360 430 620 320S1040 150 1300 250"/>
+      <path d="M-20 362C230 262 380 450 640 346S1050 182 1300 284"/>
+      <path d="M-20 394C240 296 400 470 660 372S1060 214 1300 318"/>
+    </g>
   </g>
-  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" fill="#968885">
-    <text x="800" y="96" fill="#f4efec">rust</text>
-    <text x="800" y="132" fill="#f2545b">41 44 42 5f 57 41 4c 31</text>
-    <text x="800" y="162">01 00 00 00 00 00 00 00</text>
-    <text x="800" y="222" fill="#f4efec">blood</text>
-    <text x="800" y="258" fill="#f2545b">41 44 42 5f 57 41 4c 31</text>
-    <text x="800" y="288">01 00 00 00 00 00 00 00</text>
+  <g text-anchor="middle" font-family="'Instrument Serif', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif">
+    <text x="640" y="178" font-size="120" letter-spacing="-3" fill="#f7f2ef">BloodyDB</text>
+    <text x="640" y="246" font-size="42" fill="#ff977f">Agent memory, written twice.</text>
   </g>
-  <path d="M760 80v216" stroke="#3b2a2b" stroke-width="1"/>
+  <text x="640" y="312" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" letter-spacing="1" fill="#b9a8a5">rust  41 44 42 5f 57 41 4c 31  =  41 44 42 5f 57 41 4c 31  blood</text>
+  <rect x=".5" y=".5" width="1279" height="399" rx="24" fill="none" stroke="#fff" stroke-opacity=".1"/>
 </svg>
