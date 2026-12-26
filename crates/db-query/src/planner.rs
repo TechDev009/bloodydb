@@ -20,6 +20,9 @@ use db_primitives::roaring::RoaringBitmap;
 use crate::bm25::Bm25Index;
 use crate::rrf_score;
 
+/// The default [`HybridQuery::ef_base`].
+pub const DEFAULT_EF_BASE: usize = 64;
+
 /// Hybrid multi-modal query request.
 #[derive(Debug, Clone)]
 pub struct HybridQuery {
@@ -30,6 +33,9 @@ pub struct HybridQuery {
     pub vector_query: Option<Vec<f32>>,
     pub graph_seed_ids: Vec<u64>,
     pub top_k: usize,
+    /// How hard vector search looks, trading speed for recall. It widens the graph beam and, on
+    /// flushed rows that are scanned, the number of candidates rescored. Values below
+    /// [`DEFAULT_EF_BASE`] do not narrow the scan.
     pub ef_base: usize,
     pub vec_weight: f32,
     pub bm25_weight: f32,
@@ -48,7 +54,7 @@ impl HybridQuery {
             vector_query: None,
             graph_seed_ids: Vec::new(),
             top_k,
-            ef_base: 64,
+            ef_base: DEFAULT_EF_BASE,
             vec_weight: 1.0,
             bm25_weight: 1.0,
             graph_weight: 0.25,
@@ -321,7 +327,11 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                     // Lazily quantize the query once for 3-tier `1-bit POPCNT` -> `int8` -> `f16` funnel on mmap segments.
                     let mut query_quant: Option<(Vec<i8>, f32, f32, i32)> = None;
                     let mut query_bin: Option<Vec<u64>> = None;
-                    let rerank_k = candidate_k.saturating_mul(4).max(32);
+                    let rerank_k = candidate_k
+                        .saturating_mul(4)
+                        .max(32)
+                        .saturating_mul(q.ef_base.max(DEFAULT_EF_BASE))
+                        / DEFAULT_EF_BASE;
                     let bin_k = rerank_k.saturating_mul(4).max(128);
 
                     // `seg_positions` is grouped in contiguous `(branch_id, segment_id)` runs with ascending `row_idx`.
@@ -363,8 +373,11 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                         if vec_reader.dim != vq.len() {
                             continue;
                         }
+                        // The graph pays off only when most of the segment is visible. Under a
+                        // narrower filter a scan of the matching rows is faster and finds more.
                         if vec_reader.has_frozen_hnsw()
                             && run.len() > db_index::EXACT_SIMD_SCAN_THRESHOLD as usize
+                            && run.len() >= vec_reader.row_count / 2
                         {
                             let mut srows: Vec<u32> = Vec::with_capacity(run.len());
                             for &pos in run {
@@ -374,16 +387,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                                     srows.push(row_idx);
                                 }
                             }
-                            if vector_regime.is_none() {
-                                let sel =
-                                    (srows.len() as f64) / (vec_reader.row_count.max(1) as f64);
-                                vector_regime =
-                                    Some(if sel >= db_index::ACORN_SELECTIVITY_THRESHOLD {
-                                        SearchRegime::InlineFilteredHnsw
-                                    } else {
-                                        SearchRegime::AcornTwoHopHnsw
-                                    });
-                            }
+                            vector_regime.get_or_insert(SearchRegime::InlineFilteredHnsw);
                             let hnsw_hits = vec_reader.search_frozen_hnsw(
                                 &srows,
                                 vq,
@@ -1043,6 +1047,128 @@ mod tests {
         assert!(ctx.contains("updated memtable vector"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_and_compaction_build_a_graph_that_recall_settings_widen() {
+        const DIM: usize = 32;
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut unit = move || {
+            let mut v: Vec<f32> = (0..DIM)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect();
+            let norm = v.iter().map(|e| e * e).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|e| *e /= norm);
+            v
+        };
+        let mut col = HybridCollection::open(
+            Arc::new(MemoryStorageIo::new()),
+            Arc::new(MockClock::new(10_000)),
+            PathBuf::from("/graph"),
+            0,
+            prod_policy(),
+            DIM,
+        )
+        .expect("open");
+        let record = |id: u64, vector: Option<Vec<f32>>| Record {
+            id,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: 1,
+            session_id: 1,
+            created_at_ns: 1_000,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: Default::default(),
+            text: None,
+            vector,
+            edges: Default::default(),
+            blob_ref: None,
+        };
+        let mut stored: Vec<(u64, Vec<f32>)> = Vec::new();
+        let queries: Vec<Vec<f32>> = (0..20).map(|_| unit()).collect();
+        // Recall@10 over `queries`, plus the search regime the planner chose.
+        let recall = |col: &HybridCollection<_, _>, stored: &[(u64, Vec<f32>)], ef_base: usize| {
+            let mut found = 0usize;
+            let mut regime = None;
+            for query in &queries {
+                let mut exact: Vec<(f32, u64)> = stored
+                    .iter()
+                    .map(|(id, v)| (v.iter().zip(query).map(|(a, b)| a * b).sum(), *id))
+                    .collect();
+                exact.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let truth: HashSet<u64> = exact.iter().take(10).map(|e| e.1).collect();
+                let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
+                q.vector_query = Some(query.clone());
+                q.ef_base = ef_base;
+                let res = col.query(&q).expect("query");
+                found += res
+                    .hits
+                    .iter()
+                    .filter(|h| truth.contains(&h.record.id))
+                    .count();
+                regime = res.vector_regime;
+            }
+            (found as f64 / (10 * queries.len()) as f64, regime)
+        };
+        // Puts `count` vector records, plus one record without a vector every hundred.
+        let mut next_id = 0u64;
+        let mut fill =
+            |col: &mut HybridCollection<_, _>, stored: &mut Vec<(u64, Vec<f32>)>, count: usize| {
+                let mut batch = Vec::new();
+                for i in 0..count {
+                    next_id += 1;
+                    let vector = (i % 100 != 7).then(&mut unit);
+                    if let Some(v) = &vector {
+                        stored.push((next_id, v.clone()));
+                    }
+                    batch.push(record(next_id, vector));
+                }
+                col.put_batch(MAIN_BRANCH_ID, batch).expect("put batch");
+                col.shard_mut()
+                    .flush_memtable(MAIN_BRANCH_ID)
+                    .expect("flush");
+            };
+
+        fill(&mut col, &mut stored, 1_500);
+        let (small, regime) = recall(&col, &stored, DEFAULT_EF_BASE);
+        assert_eq!(
+            regime,
+            Some(SearchRegime::ExactSimdScan),
+            "no graph this small"
+        );
+        assert!(small >= 0.9, "scan recall {small}");
+
+        fill(&mut col, &mut stored, 4_000);
+        let (default, regime) = recall(&col, &stored, DEFAULT_EF_BASE);
+        assert_eq!(regime, Some(SearchRegime::InlineFilteredHnsw));
+        let (wide, _) = recall(&col, &stored, 2_000);
+        assert!(wide >= default, "wide {wide} below default {default}");
+        assert!(wide >= 0.97, "wide recall {wide}");
+
+        let mut narrow = HybridQuery::new(MAIN_BRANCH_ID, 10);
+        narrow.vector_query = Some(queries[0].clone());
+        narrow.filter.tenant_id = Some(1);
+        let all_rows = col.query(&narrow).expect("query").vector_regime;
+        assert_eq!(all_rows, Some(SearchRegime::InlineFilteredHnsw));
+        narrow.filter.tenant_id = Some(2);
+        assert!(col.query(&narrow).expect("query").hits.is_empty());
+
+        fill(&mut col, &mut stored, 2_500);
+        col.shard_mut()
+            .compact_l0_to_l1(MAIN_BRANCH_ID)
+            .expect("compact")
+            .expect("compaction ran");
+        let (compacted, regime) = recall(&col, &stored, 2_000);
+        assert_eq!(regime, Some(SearchRegime::InlineFilteredHnsw));
+        assert!(compacted >= 0.97, "compacted recall {compacted}");
+        let (huge, _) = recall(&col, &stored, usize::MAX);
+        assert!(huge >= compacted, "unbounded {huge}");
     }
 
     #[test]

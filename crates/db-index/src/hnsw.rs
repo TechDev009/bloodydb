@@ -154,6 +154,18 @@ impl VectorIndex {
         q.reconstruct_dot(d, raw)
     }
 
+    /// Takes the next row index without adding it to the graph: for a row that has no vector but
+    /// must keep node ids aligned with row indexes.
+    pub fn insert_unlinked(&mut self) -> u32 {
+        let id = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
+        let zero = vec![0.0; self.dim];
+        self.int8_arena.push(QuantizedInt8::from_f32(&zero));
+        self.bin_arena.push(BinaryVec::from_f32(&zero));
+        self.f16_arena.push(encode_f16_vec(&zero));
+        self.layer0.push(Vec::new());
+        id
+    }
+
     /// Inserts `vec` (assumed L2-normalized for cosine similarity) and returns its dense `row_idx`.
     pub fn insert(&mut self, vec: &[f32]) -> u32 {
         assert_eq!(vec.len(), self.dim, "vector dimension mismatch");
@@ -191,7 +203,7 @@ impl VectorIndex {
         // Link on layers `min(level, top_level)` down to 1.
         for l in (0..level.min(top_level)).rev() {
             let neighbors = self.search_layer_unfiltered(&q_clone, curr, EF_CONSTRUCTION, Some(l));
-            let selected: Vec<u32> = neighbors.iter().take(M_MAX).map(|n| n.id).collect();
+            let selected = self.select_diverse(&neighbors, M_MAX);
             if let Some(best) = neighbors.first() {
                 curr = best.id;
             }
@@ -210,7 +222,7 @@ impl VectorIndex {
 
         // Link on Layer 0.
         let l0_candidates = self.search_layer_unfiltered(&q_clone, curr, EF_CONSTRUCTION, None);
-        let selected_l0: Vec<u32> = l0_candidates.iter().take(M_MAX0).map(|n| n.id).collect();
+        let selected_l0 = self.select_diverse(&l0_candidates, M_MAX);
         self.layer0[id as usize] = selected_l0.clone();
         for nb in selected_l0 {
             let mut adj = std::mem::take(&mut self.layer0[nb as usize]);
@@ -231,18 +243,32 @@ impl VectorIndex {
 
     fn prune_neighbors(&self, center: u32, adj: &mut Vec<u32>, max_deg: usize) {
         let q = &self.int8_arena[center as usize];
-        // Score each neighbor once: the sort compares each of them many times, and this runs on
-        // most links made during a build.
-        let mut scores: Vec<(u32, f32)> =
-            adj.iter().map(|&id| (id, self.score_i8(q, id))).collect();
-        scores.sort_unstable_by_key(|&(id, _)| id);
-        let score = |id: u32| {
-            scores
-                .binary_search_by_key(&id, |&(other, _)| other)
-                .map_or(f32::NEG_INFINITY, |i| scores[i].1)
-        };
-        adj.sort_unstable_by(|&a, &b| score(b).total_cmp(&score(a)));
-        adj.truncate(max_deg);
+        let mut scored: Vec<ScoredNode> = adj
+            .iter()
+            .map(|&id| ScoredNode {
+                id,
+                score: self.score_i8(q, id),
+            })
+            .collect();
+        scored.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+        *adj = self.select_diverse(&scored, max_deg);
+    }
+
+    /// The HNSW neighbor-selection heuristic: walking `candidates` best first, keep one only if it
+    /// is closer to the node being linked than to every neighbor already kept. Taking simply the
+    /// closest ones links a cluster to itself and leaves the rest of the graph unreachable.
+    fn select_diverse(&self, candidates: &[ScoredNode], max_deg: usize) -> Vec<u32> {
+        let mut selected: Vec<u32> = Vec::with_capacity(max_deg);
+        for c in candidates {
+            if selected.len() == max_deg {
+                break;
+            }
+            let q = &self.int8_arena[c.id as usize];
+            if selected.iter().all(|&s| self.score_i8(q, s) < c.score) {
+                selected.push(c.id);
+            }
+        }
+        selected
     }
 
     fn neighbors_at(&self, id: u32, upper_layer: Option<usize>) -> &[u32] {
@@ -317,6 +343,28 @@ impl VectorIndex {
         let mut out: Vec<ScoredNode> = results.into_iter().map(|m| m.0).collect();
         out.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
         out
+    }
+
+    /// How much of an exact scan's top 10 the graph also returns at the default beam width, using
+    /// the nodes in `sample` as queries. Some data, such as vectors with no structure at all,
+    /// cannot be navigated; this tells the two apart before a graph is relied on.
+    pub fn graph_recall(&self, sample: &[u32], nodes: &RoaringBitmap) -> f64 {
+        let (mut found, mut wanted) = (0usize, 0usize);
+        for &id in sample {
+            let query = &self.int8_arena[id as usize];
+            // one extra result each, since the query node finds itself
+            let exact = self.exact_simd_scan(query, nodes, 11);
+            let near = self.hnsw_filtered_search(query, nodes, 64, false);
+            for truth in exact.iter().filter(|n| n.id != id).take(10) {
+                wanted += 1;
+                found += usize::from(near.iter().take(41).any(|n| n.id == truth.id));
+            }
+        }
+        if wanted == 0 {
+            1.0
+        } else {
+            found as f64 / wanted as f64
+        }
     }
 
     /// Executes the three-regime cost-based filtered vector search with exact `f16` top-4k reranking.
@@ -589,7 +637,8 @@ fn bitset_contains(bs: &[u64], id: u32) -> bool {
 #[inline]
 fn compute_dynamic_ef(k: usize, selectivity: f64, ef_base: usize) -> usize {
     let scaled = ((k as f64) / selectivity.max(1e-4).powf(0.6)).ceil() as usize;
-    scaled.max(ef_base).min(EF_MAX)
+    // `EF_MAX` bounds the automatic widening only; a larger `ef_base` is an explicit request.
+    scaled.min(EF_MAX).max(ef_base)
 }
 
 #[cfg(test)]
@@ -614,6 +663,50 @@ mod tests {
             *e *= inv;
         }
         v
+    }
+
+    /// Embeddings come in clusters. A graph that links each node only to its closest neighbors
+    /// splits into islands on such data, and no beam width can then reach the other ones.
+    #[test]
+    fn graph_recall_holds_on_clustered_vectors() {
+        const DIM: usize = 96;
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut noise = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 2001) as f32 / 1000.0 - 1.0
+        };
+        let unit = |v: Vec<f32>| {
+            let norm = v.iter().map(|e| e * e).sum::<f32>().sqrt();
+            v.into_iter().map(|e| e / norm).collect::<Vec<f32>>()
+        };
+        let centers: Vec<Vec<f32>> = (0..40)
+            .map(|_| unit((0..DIM).map(|_| noise()).collect()))
+            .collect();
+        let mut near =
+            |i: usize| unit(centers[i % 40].iter().map(|c| c + 0.05 * noise()).collect());
+        let vectors: Vec<Vec<f32>> = (0..6_000).map(&mut near).collect();
+        let queries: Vec<Vec<f32>> = (0..40).map(&mut near).collect();
+
+        let mut index = VectorIndex::new(DIM).with_exact_scan_threshold(0);
+        let all: RoaringBitmap = vectors.iter().map(|v| index.insert(v)).collect();
+        let mut found = 0;
+        for query in &queries {
+            let mut exact: Vec<(f32, u32)> = vectors
+                .iter()
+                .zip(0..)
+                .map(|(v, id)| (v.iter().zip(query).map(|(a, b)| a * b).sum(), id))
+                .collect();
+            exact.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            let hits = index.search_filtered(query, &all, 10, 64).hits;
+            found += hits
+                .iter()
+                .filter(|h| exact[..10].iter().any(|e| e.1 == h.0))
+                .count();
+        }
+        let recall = found as f64 / (10 * queries.len()) as f64;
+        assert!(recall >= 0.9, "recall@10 {recall}");
     }
 
     #[test]

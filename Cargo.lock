@@ -101,6 +101,7 @@ dependencies = [
 name = "db-core"
 version = "0.1.0"
 dependencies = [
+ "db-index",
  "db-primitives",
  "postcard",
  "serde",

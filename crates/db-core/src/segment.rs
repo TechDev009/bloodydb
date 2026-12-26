@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use db_index::{VectorIndex, EXACT_SIMD_SCAN_THRESHOLD};
 use db_primitives::roaring::RoaringBitmap;
 use db_primitives::{
     align_up, blake3, checksum_crc32, fnv1a_64_lower, read_u32_le, read_u64_le, IndexBacking,
@@ -20,6 +21,10 @@ use crate::error::{DbError, Result};
 use crate::io::StorageIo;
 use crate::memtable::hash_attr;
 use crate::record::Record;
+
+/// Queries sampled to judge a freshly built graph, and the recall below which it is discarded.
+const GRAPH_SAMPLE: usize = 64;
+const GRAPH_MIN_RECALL: f64 = 0.95;
 
 pub const SEG_META_MAGIC: &[u8; 8] = b"ADB_SEG1";
 pub const RECORDS_MAGIC: &[u8; 8] = b"ADB_REC1";
@@ -281,7 +286,12 @@ pub fn encode_segment_bundle(
                 VecRowInput::from_f32_slice(v, vec_dim)
             })
             .collect();
-        Some(encode_vec_file(dim_u16, &rows)?)
+        let mut bytes = encode_vec_file(dim_u16, &rows)?;
+        // `encode_vec_file` ends at `hnsw_off`, where the optional graph tail belongs.
+        if let Some(graph) = encode_graph(&entries, vec_dim) {
+            bytes.extend_from_slice(&graph);
+        }
+        Some(bytes)
     } else {
         None
     };
@@ -380,6 +390,40 @@ pub fn encode_segment_bundle(
         vec_bytes,
         csr_bytes,
     })
+}
+
+/// Builds the frozen HNSW tail of `vec.idx`, or nothing when the segment is better scanned: too
+/// few vectors for a graph ever to be read, or data the graph cannot navigate.
+///
+/// Node ids are row indexes, so rows without a usable vector still take a node, one that nothing
+/// links to.
+fn encode_graph(entries: &[SegmentInput], dim: usize) -> Option<Vec<u8>> {
+    let vectors: Vec<Option<&[f32]>> = entries
+        .iter()
+        .map(|e| {
+            let vector = e.record.as_ref().and_then(|r| r.vector.as_deref());
+            vector.filter(|v| v.len() == dim)
+        })
+        .collect();
+    let count = vectors.iter().flatten().count();
+    if count as u64 <= EXACT_SIMD_SCAN_THRESHOLD {
+        return None;
+    }
+    let mut index = VectorIndex::new(dim);
+    let mut linked = RoaringBitmap::new();
+    for vector in vectors {
+        match vector {
+            Some(v) => {
+                linked.insert(index.insert(v));
+            }
+            None => {
+                index.insert_unlinked();
+            }
+        }
+    }
+    let sample: Vec<u32> = linked.iter().step_by(count / GRAPH_SAMPLE).collect();
+    (index.graph_recall(&sample, &linked) >= GRAPH_MIN_RECALL)
+        .then(|| index.export_frozen_hnsw_tail())
 }
 
 /// Writes an encoded segment bundle to `seg_dir` via `StorageIo`, syncing each file and writing

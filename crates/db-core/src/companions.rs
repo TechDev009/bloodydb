@@ -684,7 +684,8 @@ impl VecSegmentReader {
         let selectivity = (allowed_rows.len() as f64) / (n_nodes.max(1) as f64);
         let acorn_two_hop = selectivity < 0.05;
         let scaled = ((top_k as f64) / selectivity.max(1e-4).powf(0.6)).ceil() as usize;
-        let ef = scaled.clamp(ef_base, 512);
+        // 512 bounds the automatic widening only; a larger `ef_base` is an explicit request.
+        let ef = scaled.min(512).max(ef_base);
 
         let words = n_nodes.div_ceil(64);
         let mut visited = vec![0u64; words];

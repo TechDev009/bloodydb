@@ -1145,8 +1145,9 @@ pub fn VecSegmentReader.search_frozen_hnsw(
     let s_clamped = if selectivity < 0.0001f64 { 0.0001f64 } else { selectivity }
     let scaled_f = std.f64.ceil(top_k.to_f64() / std.f64.pow(s_clamped, 0.6f64))
     let scaled = if scaled_f < 0.0f64 { 0u64 } else { scaled_f.to_u64() }
-    let ef0 = if scaled < ef_base { ef_base } else { scaled }
-    let ef = if ef0 > 512u64 { 512u64 } else { ef0 }
+    // 512 bounds the automatic widening only; a larger ef_base is an explicit request.
+    let capped = if scaled > 512u64 { 512u64 } else { scaled }
+    let ef = if capped < ef_base { ef_base } else { capped }
 
     let visited = seg_bitset_new(n_nodes)
     let allowed_bits = seg_bitset_new(n_nodes)

@@ -28,14 +28,15 @@ pub struct SearchResult {
     pub regime: SearchRegime,
 }
 
-/// Computes ACORN/HNSW dynamic `ef_search = clamp(ceil(k / max(S, 1e-4)^0.6), ef_base, 512)`.
+/// Computes ACORN/HNSW dynamic `ef_search = max(min(ceil(k / max(S, 1e-4)^0.6), 512), ef_base)`.
 pub fn compute_dynamic_ef(k: u64, selectivity: f64, ef_base: u64) -> u64 {
     let s = if selectivity < 0.0001f64 { 0.0001f64 } else { selectivity }
     let denom = std.f64.pow(s, 0.6f64)
     let scaled_f = std.f64.ceil(k.to_f64() / denom)
     let scaled = if scaled_f < 0.0f64 { 0u64 } else { scaled_f.to_u64() }
-    let with_floor = if scaled < ef_base { ef_base } else { scaled }
-    if with_floor > EF_MAX { EF_MAX } else { with_floor }
+    // EF_MAX bounds the automatic widening only; a larger ef_base is an explicit request.
+    let capped = if scaled > EF_MAX { EF_MAX } else { scaled }
+    if capped < ef_base { ef_base } else { capped }
 }
 
 // ============================================================================
@@ -254,13 +255,38 @@ fn prune_neighbors(idx: VectorIndex, center: u32, mut adj: Vec<u32>, max_deg: u6
         i = i + 1u64
     }
     sort_hits_desc(mut scored)
+    let kept = select_diverse(idx, scored, max_deg)
     adj.clear()
-    let limit = if scored.len() < max_deg { scored.len() } else { max_deg }
     let j: u64 = 0u64
-    while j < limit {
-        adj.push(scored[j].row_idx)
+    while j < kept.len() {
+        adj.push(kept[j])
         j = j + 1u64
     }
+}
+
+/// The HNSW neighbor-selection heuristic: walking `candidates` best first, keep one only if it is
+/// closer to the node being linked than to every neighbor already kept. Taking simply the closest
+/// ones links a cluster to itself and leaves the rest of the graph unreachable.
+fn select_diverse(idx: VectorIndex, candidates: Vec<VectorHit>, max_deg: u64) -> Vec<u32> {
+    let selected: Vec<u32> = Vec.with_capacity(max_deg)
+    let i: u64 = 0u64
+    while i < candidates.len() && selected.len() < max_deg {
+        let c = candidates[i]
+        let q = idx.int8_arena[c.row_idx.to_u64()]
+        let diverse = true
+        let j: u64 = 0u64
+        while diverse && j < selected.len() {
+            if score_i8(idx, q, selected[j]) >= c.score {
+                diverse = false
+            }
+            j = j + 1u64
+        }
+        if diverse {
+            selected.push(c.row_idx)
+        }
+        i = i + 1u64
+    }
+    selected
 }
 
 fn greedy_search_upper(idx: VectorIndex, q: bloodydb.quant.QuantizedInt8, start: u32, layer: u64) -> u32 {
@@ -443,13 +469,7 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bl
     while ul > 0u64 {
         ul = ul - 1u64
         let neighbors = search_layer_unfiltered(idx, q_ins, curr, EF_CONSTRUCTION, .Some(ul))
-        let take_n = if neighbors.len() < M_MAX { neighbors.len() } else { M_MAX }
-        let selected: Vec<u32> = Vec.with_capacity(take_n)
-        let si: u64 = 0u64
-        while si < take_n {
-            selected.push(neighbors[si].row_idx)
-            si = si + 1u64
-        }
+        let selected = select_diverse(idx, neighbors, M_MAX)
         if !neighbors.is_empty() {
             curr = neighbors[0].row_idx
         }
@@ -482,13 +502,7 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bl
 
     // Link on Layer 0
     let l0_candidates = search_layer_unfiltered(idx, q_ins, curr, EF_CONSTRUCTION, .None)
-    let take_l0 = if l0_candidates.len() < M_MAX0 { l0_candidates.len() } else { M_MAX0 }
-    let selected_l0: Vec<u32> = Vec.with_capacity(take_l0)
-    let li0: u64 = 0u64
-    while li0 < take_l0 {
-        selected_l0.push(l0_candidates[li0].row_idx)
-        li0 = li0 + 1u64
-    }
+    let selected_l0 = select_diverse(idx, l0_candidates, M_MAX)
     let l0_copy: Vec<u32> = Vec.with_capacity(selected_l0.len())
     let lc: u64 = 0u64
     while lc < selected_l0.len() {

@@ -27,9 +27,15 @@ After `meta.roar` + memtable delta bitmaps produce `allowed_mask: RoaringBitmap`
 | **3. ACORN 2-Hop Fallback** | $K > 2{,}000$ and $s < 0.05$ | Predicate-aware 2-hop neighbor expansion (ACORN-1 style) to bridge filtered-out nodes without disconnected stalls | `≥ 0.95` Recall@10, `2–5 ms` |
 
 ### Dynamic `ef_search` Scaling
-For regimes 2 and 3, scale the beam width inversely with selectivity (clamped to protect tail latency):
-$$\text{ef}_{\text{eff}} = \min\!\left(\text{ef}_{\max},\; \max\!\left(\text{ef}_{\text{base}},\; \left\lceil \frac{k}{s^{0.6}} \right\rceil\right)\right)$$
+For regimes 2 and 3, scale the beam width inversely with selectivity (the automatic widening is clamped to protect tail latency):
+$$\text{ef}_{\text{eff}} = \max\!\left(\text{ef}_{\text{base}},\; \min\!\left(\text{ef}_{\max},\; \left\lceil \frac{k}{s^{0.6}} \right\rceil\right)\right)$$
 Default bounds: `ef_base = 64`, `ef_max = 512`.
+
+---
+
+### Recall setting
+
+`HybridQuery::ef_base` (`ef_base` in the HTTP and gRPC query body) trades speed for recall. It sets the smallest graph beam, and on flushed rows that are scanned it scales the number of candidates rescored after the 1-bit pre-screen. The default is 64; lower values do not narrow a scan.
 
 ---
 
@@ -57,7 +63,13 @@ When selectivity $s < 0.05$, many direct neighbors of a candidate node `u` fail 
 - **Memory layout:** Contiguous `Vec<Int8Vec>` arena indexed by dense local `row_idx: u32`, with `Vec<SmallVec<[u32; 32]>>` for Layer 0 and a compact `HashMap<(u8, u32), SmallVec<[u32; 16]>>` for upper layers (`level >= 1`). Because each shard is single-threaded (thread-per-core), zero locks are needed during HNSW insertion.
 
 ### 4.2 Immutable Segment HNSW (`vec.idx` — `ADB_VEC1`)
-When a memtable flushes or compacts, the HNSW graph is serialized into a flat, zero-copy CSR structure inside `vec.idx` (`hnsw_off` section):
+When a memtable flushes or compacts, the Rust engine serializes an HNSW graph into a flat, zero-copy CSR structure inside `vec.idx` (`hnsw_off` section). The graph is optional:
+
+- It is written only for segments with more than 2,000 vectors, and only if it finds at least 95% of an exact scan's top 10 for 64 sampled vectors. Vectors with no structure fail this check, and their segments are scanned.
+- A query uses it only when at least half of the segment's rows pass the filter. Narrower filters scan the matching rows, which is faster and finds more.
+- The Blood engine reads the graph but does not write one.
+
+Neighbors are chosen with the HNSW diversity heuristic, so clustered vectors stay reachable.
 
 ```text
 [HnswHeader: 32 bytes]

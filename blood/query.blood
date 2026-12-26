@@ -710,14 +710,10 @@ pub fn HybridCollection.query(
                                     }
                                     let shits = if vr.has_frozen_hnsw()
                                         && srows.len() > bloodydb.hnsw.EXACT_SIMD_SCAN_THRESHOLD
+                                        && srows.len() >= vr.row_count / 2u64
                                     {
                                         if vector_regime is .None {
-                                            let sel = srows.len().to_f64() / vr.row_count.to_f64()
-                                            vector_regime = if sel < bloodydb.hnsw.ACORN_SELECTIVITY_THRESHOLD {
-                                                .Some(bloodydb.hnsw.SearchRegime.AcornTwoHopHnsw)
-                                            } else {
-                                                .Some(bloodydb.hnsw.SearchRegime.InlineFilteredHnsw)
-                                            }
+                                            vector_regime = .Some(bloodydb.hnsw.SearchRegime.InlineFilteredHnsw)
                                         }
                                         vr.search_frozen_hnsw(srows, vq, candidate_k, q.ef_base)
                                     } else {

@@ -113,6 +113,8 @@ When `max_tokens` is set, the query engine formats rows through `BudgetedWriter`
 
 Structured JSON / Arrow RecordBatch output remains available for programmatic SDKs.
 
+The `POST /v1/query` body accepts an optional `ef_base` to trade speed for recall in vector search (default 64, see [VECTOR_INDEX.md](VECTOR_INDEX.md)).
+
 ---
 
 ## 4. Real-Time Subscription Protocol (WebSocket & gRPC)

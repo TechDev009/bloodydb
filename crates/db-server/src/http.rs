@@ -95,6 +95,9 @@ struct QueryRequest {
     recency_half_life_ns: Option<u64>,
     #[serde(default)]
     snapshot_lsn: Option<u64>,
+    /// Recall setting, see `HybridQuery::ef_base`.
+    #[serde(default)]
+    ef_base: Option<usize>,
 }
 
 const fn default_top_k() -> usize {
@@ -489,6 +492,7 @@ fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
             q.max_tokens = payload.max_tokens;
             q.recency_half_life_ns = payload.recency_half_life_ns;
             q.snapshot_lsn = payload.snapshot_lsn;
+            q.ef_base = payload.ef_base.unwrap_or(q.ef_base);
             let res = {
                 let guard = service.lock().expect("service lock poisoned");
                 guard.query(&ctx, q)
@@ -860,6 +864,7 @@ fn handle_grpc_query<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     q.max_tokens = payload.max_tokens;
     q.recency_half_life_ns = payload.recency_half_life_ns;
     q.snapshot_lsn = payload.snapshot_lsn;
+    q.ef_base = payload.ef_base.unwrap_or(q.ef_base);
     let res = {
         let guard = service.lock().expect("service lock poisoned");
         guard.query(ctx, q)
