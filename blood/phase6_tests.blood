@@ -662,7 +662,13 @@ test "phase6: rows left out of the graph are still found and can be linked later
             d = d + 1u64
         }
         let _ = eager.insert(v)?
-        let _ = lazy.push(v)?
+        // Every other row is stored at once, the rest reserved and filled afterwards.
+        if i % 2u32 == 0u32 {
+            let _ = lazy.push(v)?
+        } else {
+            let row = lazy.reserve(true)
+            lazy.fill(row, v)?
+        }
         let _ = all.insert(i)
         i = i + 1u32
     }
@@ -676,6 +682,55 @@ test "phase6: rows left out of the graph are still found and can be linked later
     while k < a.len() {
         assert a[k] == b[k]
         k = k + 1u64
+    }
+}
+
+fn lazy_record(id: u64, x: f32, y: f32, z: f32) -> bloodydb.record.Record {
+    let v: Vec<f32> = Vec.new()
+    v.push(x); v.push(y); v.push(z); v.push(0.0f32)
+    bloodydb.record.Record {
+        id: id, lsn: 0u64, tenant_id: 1u32, agent_id: 1u32, session_id: 1u64,
+        created_at_ns: 1u64, expires_at_ns: 0u64, importance: 1.0f32,
+        attrs: Vec.new(),
+        text: .None,
+        vector: .Some(move v),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+}
+
+fn nearest_east(
+    mut col: bloodydb.query.HybridCollection,
+    snapshot: Option<u64>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    let q = bloodydb.query.HybridQuery.new(0u64, 1u64)
+    let vq: Vec<f32> = Vec.new()
+    vq.push(1.0f32); vq.push(0.0f32); vq.push(0.0f32); vq.push(0.0f32)
+    q.vector_query = .Some(move vq)
+    q.snapshot_lsn = snapshot
+    let res = col.query(q)?
+    res.hits[0u64].record.id
+}
+
+test "phase6: vectors written before and after a search are all found" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
+        let col = bloodydb.query.HybridCollection.open("/lazy", 0u16, fork_test_policy(), 4u64)?
+        let before = col.put(0u64, lazy_record(1u64, 1.0f32, 0.0f32, 0.0f32))?
+        // Overwritten before any search: the older version keeps its own vector.
+        let _ = col.put(0u64, lazy_record(1u64, 0.0f32, 1.0f32, 0.0f32))?
+        let _ = col.put(0u64, lazy_record(2u64, 0.6f32, 0.8f32, 0.0f32))?
+        assert col.unfilled.len() == 3u64
+        assert nearest_east(mut col, .None)? == 2u64
+        assert col.unfilled.is_empty()
+        assert nearest_east(mut col, .Some(before))? == 1u64
+
+        // Flushed before any search: those rows are left unfilled and the segment serves them.
+        let _ = col.put(0u64, lazy_record(3u64, 0.8f32, 0.6f32, 0.0f32))?
+        let _ = col.shard.flush_branch_to_segment(0u64, 0u8)?
+        let _ = col.put(0u64, lazy_record(4u64, 0.0f32, 0.0f32, 1.0f32))?
+        assert nearest_east(mut col, .None)? == 3u64
+        let _ = col.put(0u64, lazy_record(5u64, 0.9f32, 0.1f32, 0.0f32))?
+        assert nearest_east(mut col, .None)? == 5u64
     }
 }
 

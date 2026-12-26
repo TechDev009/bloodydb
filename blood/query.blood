@@ -364,28 +364,60 @@ fn assign_row(
     mut next_row_idx: u32,
     mut vectorless: Set<u64>,
     vec_dim: u64,
-    vector: Option<Vec<f32>>,
-) -> u32 fails { bloodydb.error.DbError } {
+    has_vector: bool,
+) -> u32 {
     let row: u32 = if vec_dim == 0u64 {
         next_row_idx
     } else {
-        match vector {
-            .Some(v) => if v.len() == vec_dim {
-                index.push(v)?
-            } else {
-                let at = index.push_unlinked()
-                let _ = vectorless.insert(at.to_u64())
-                at
-            },
-            .None => {
-                let at = index.push_unlinked()
-                let _ = vectorless.insert(at.to_u64())
-                at
-            },
+        let at = index.reserve(has_vector)
+        if !has_vector {
+            let _ = vectorless.insert(at.to_u64())
         }
+        at
     }
     next_row_idx = row + 1u32
     row
+}
+
+fn has_vector_of(vector: Option<Vec<f32>>, dim: u64) -> bool {
+    match vector {
+        .Some(v) => v.len() == dim,
+        .None => false,
+    }
+}
+
+/// A memtable row whose vector is not in the index yet; its record holds it.
+@derive(Copy)
+pub struct Unfilled {
+    pub branch_id: u64,
+    pub record_id: u64,
+    pub lsn: u64,
+    pub row_idx: u32,
+}
+
+/// Quantizes the vectors of the rows written since the last vector search.
+fn fill_vectors(
+    shard: bloodydb.shard.ShardEngine,
+    mut index: bloodydb.hnsw.VectorIndex,
+    unfilled: Vec<Unfilled>,
+) fails { bloodydb.error.DbError } {
+    let i: u64 = 0u64
+    while i < unfilled.len() {
+        let row = unfilled[i]
+        // A row flushed or dropped since it was written is no longer searched here.
+        if shard.branches.get_view(row.branch_id) is .Some(branch) {
+            if branch.memtable.find_row(row.record_id, row.lsn) is .Some(at) {
+                if branch.memtable.entries[at.to_u64()] is .Put(rec) {
+                    if rec.lsn == row.lsn {
+                        if rec.vector is .Some(v) {
+                            index.fill(row.row_idx, v)?
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
 }
 
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
@@ -393,7 +425,10 @@ fn assign_row(
 pub struct HybridCollection {
     pub shard: bloodydb.shard.ShardEngine,
     pub vec_dim: u64,
+    /// Built by the first query that needs it: quantized vectors, then the graph. Until then each
+    /// vector is held once, by its record.
     pub vector_index: bloodydb.hnsw.VectorIndex,
+    pub unfilled: Vec<Unfilled>,
     pub bm25_index: Bm25Index,
     pub version_to_row: Map<u64, u32>,
     pub graph_adj: Map<u64, Vec<GraphAdjEntry>>,
@@ -416,6 +451,7 @@ pub fn HybridCollection.open(
     let graph_adj: Map<u64, Vec<GraphAdjEntry>> = Map.new()
     let next_row_idx: u32 = 0u32
     let vectorless: Set<u64> = Set.new()
+    let unfilled: Vec<Unfilled> = Vec.new()
 
     // Hydrate only the active WAL-replayed memtables across `main` and active child branches;
     // flushed segments are scored directly on disk via `vec.idx`, `text.bm25`, and `graph.csr`.
@@ -427,7 +463,11 @@ pub fn HybridCollection.open(
             let mi: u64 = 0u64
             while mi < branch.memtable.entries.len() {
                 if branch.memtable.entries[mi] is .Put(rec) {
-                    let row_idx = assign_row(mut vector_index, mut next_row_idx, mut vectorless, vec_dim, rec.vector)?
+                    let has_vector = vec_dim > 0u64 && has_vector_of(rec.vector, vec_dim)
+                    let row_idx = assign_row(mut vector_index, mut next_row_idx, mut vectorless, vec_dim, has_vector)
+                    if has_vector {
+                        unfilled.push(Unfilled { branch_id: bid, record_id: rec.id, lsn: rec.lsn, row_idx })
+                    }
                 if rec.text is .Some(txt) {
                         bm25_index.insert(row_idx, txt)
                     }
@@ -450,6 +490,7 @@ pub fn HybridCollection.open(
         shard: move shard,
         vec_dim,
         vector_index: move vector_index,
+        unfilled: move unfilled,
         bm25_index: move bm25_index,
         version_to_row: move version_to_row,
         graph_adj: move graph_adj,
@@ -479,18 +520,7 @@ pub fn HybridCollection.put(
         .Some(t) => .Some(t.clone()),
         .None => .None,
     }
-    let vec_opt: Option<Vec<f32>> = match rec.vector {
-        .Some(v) => {
-            let vc: Vec<f32> = Vec.with_capacity(v.len())
-            let i: u64 = 0u64
-            while i < v.len() {
-                vc.push(v[i])
-                i = i + 1u64
-            }
-            .Some(move vc)
-        },
-        .None => .None,
-    }
+    let has_vector = col.vec_dim > 0u64 && has_vector_of(rec.vector, col.vec_dim)
     let edges_copy: Vec<bloodydb.record.Edge> = Vec.with_capacity(rec.edges.len())
     let ei: u64 = 0u64
     while ei < rec.edges.len() {
@@ -500,7 +530,10 @@ pub fn HybridCollection.put(
 
     let lsn = col.shard.put(branch_id, move rec)?
 
-    let row_idx = assign_row(mut col.vector_index, mut col.next_row_idx, mut col.vectorless, col.vec_dim, vec_opt)?
+    let row_idx = assign_row(mut col.vector_index, mut col.next_row_idx, mut col.vectorless, col.vec_dim, has_vector)
+    if has_vector {
+        col.unfilled.push(Unfilled { branch_id, record_id: rec_id, lsn, row_idx })
+    }
 
     if text_opt is .Some(txt) {
         col.bm25_index.insert(row_idx, txt)
@@ -530,7 +563,7 @@ pub fn HybridCollection.put_batch(
     let count = records.len()
     let ids: Vec<u64> = Vec.with_capacity(count)
     let texts: Vec<Option<str>> = Vec.with_capacity(count)
-    let vecs: Vec<Option<Vec<f32>>> = Vec.with_capacity(count)
+    let vectored: Vec<bool> = Vec.with_capacity(count)
     let edges_all: Vec<Vec<bloodydb.record.Edge>> = Vec.with_capacity(count)
 
     let i: u64 = 0u64
@@ -541,19 +574,7 @@ pub fn HybridCollection.put_batch(
             .None => .None,
         }
         texts.push(move topt)
-        let vopt: Option<Vec<f32>> = match records[i].vector {
-            .Some(v) => {
-                let vc: Vec<f32> = Vec.with_capacity(v.len())
-                let vi: u64 = 0u64
-                while vi < v.len() {
-                    vc.push(v[vi])
-                    vi = vi + 1u64
-                }
-                .Some(move vc)
-            },
-            .None => .None,
-        }
-        vecs.push(move vopt)
+        vectored.push(col.vec_dim > 0u64 && has_vector_of(records[i].vector, col.vec_dim))
         let ec: Vec<bloodydb.record.Edge> = Vec.with_capacity(records[i].edges.len())
         let ei: u64 = 0u64
         while ei < records[i].edges.len() {
@@ -571,7 +592,10 @@ pub fn HybridCollection.put_batch(
     while j < count {
         let rec_id = ids[j]
         let lsn = start_lsn + j
-        let row_idx = assign_row(mut col.vector_index, mut col.next_row_idx, mut col.vectorless, col.vec_dim, vecs[j])?
+        let row_idx = assign_row(mut col.vector_index, mut col.next_row_idx, mut col.vectorless, col.vec_dim, vectored[j])
+        if vectored[j] {
+            col.unfilled.push(Unfilled { branch_id, record_id: rec_id, lsn, row_idx })
+        }
         if texts[j] is .Some(txt) {
             col.bm25_index.insert(row_idx, txt)
         }
@@ -697,6 +721,10 @@ pub fn HybridCollection.query(
                 wi = wi + 1u64
             }
             if !with_vector.is_empty() && !col.vector_index.is_empty() {
+                if !col.unfilled.is_empty() {
+                    fill_vectors(col.shard, mut col.vector_index, col.unfilled)?
+                    col.unfilled = Vec.new()
+                }
                 if col.vector_index.needs_link(with_vector) {
                     col.vector_index.link_pending(with_vector)
                 }

@@ -464,6 +464,41 @@ pub fn VectorIndex.push(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bloo
     id
 }
 
+/// Like `push`, for a row whose vector is held elsewhere: it takes its row index and graph level
+/// now, and no quantized copy is made until `fill` provides the vector. A row must be filled before
+/// a search or a link may reach it. With `has_vector` false the row is never filled or linked.
+pub fn VectorIndex.reserve(mut idx: VectorIndex, has_vector: bool) -> u32 {
+    let id = idx.int8_arena.len().to_u32()
+    idx.int8_arena.push(bloodydb.quant.QuantizedInt8 {
+        scale: 0.0f32,
+        center: 0.0f32,
+        min_val: 0.0f32,
+        dim: 0u64,
+        sum_q: 0i32,
+        data: Vec.new(),
+    })
+    idx.bin_arena.push(bloodydb.quant.BinaryVec { dim: 0u64, words: Vec.new() })
+    idx.f16_arena.push(Vec.new())
+    idx.layer0.push(Vec.new())
+    if has_vector {
+        let level = sample_level(mut idx)
+        idx.pending.push(PendingNode { id, level })
+        let _ = idx.unlinked.insert(id.to_u64())
+    }
+    id
+}
+
+/// Quantizes the vector of a row taken with `reserve`.
+pub fn VectorIndex.fill(mut idx: VectorIndex, row: u32, vec: Vec<f32>) fails { bloodydb.error.DbError } {
+    if vec.len() != idx.dim {
+        fail bloodydb.error.DbError.Codec { msg: "vector dimension mismatch" }
+    }
+    let at = row.to_u64()
+    idx.int8_arena[at] = bloodydb.quant.QuantizedInt8.from_f32(vec)
+    idx.bin_arena[at] = bloodydb.quant.BinaryVec.from_f32(vec)
+    idx.f16_arena[at] = bloodydb.quant.encode_f16_vec(vec)
+}
+
 /// Takes the next row index without ever adding it to the graph: for a row that has no vector but
 /// must keep node ids aligned with row indexes.
 pub fn VectorIndex.push_unlinked(mut idx: VectorIndex) -> u32 {
