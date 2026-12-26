@@ -130,6 +130,7 @@ dependencies = [
  "db-index",
  "db-primitives",
  "postcard",
+ "rayon",
  "serde",
  "smallvec",
  "thiserror",
