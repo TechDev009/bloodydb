@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DbError, Result};
 use crate::io::{Clock, StorageIo};
 use crate::manifest::{ManifestLog, ManifestOp, ManifestState, SegmentRef};
+use crate::wal::Durability;
 use db_primitives::roaring::RoaringBitmap;
 
 use crate::memtable::{hash_attr, MemFilter, Memtable};
@@ -102,6 +103,7 @@ pub struct ShardEngine<S: StorageIo + Clone, C: Clock> {
     branches: HashMap<BranchId, BranchRuntime<S>>,
     next_branch_id: BranchId,
     next_segment_id: u64,
+    durability: Durability,
 }
 
 impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
@@ -175,6 +177,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             branches,
             next_branch_id: max_branch_id + 1,
             next_segment_id: max_seg_id + 1,
+            durability: Durability::Full,
         })
     }
 
@@ -466,6 +469,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                     .push(SegmentReader::open(&self.io, &dir)?);
             }
         }
+        rt.wal.set_durability(self.durability);
         rt.pinned_segments.sort_unstable_by(|a, b| {
             b.meta
                 .max_lsn
@@ -478,6 +482,27 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         }
         self.branches.insert(branch_id, rt);
         Ok(branch_id)
+    }
+
+    /// How far a write has got when it is acknowledged, on every branch. The default is
+    /// [`Durability::Full`]; going back to it syncs what was written in the meantime.
+    pub fn set_durability(&mut self, durability: Durability) -> Result<()> {
+        if durability == Durability::Full && self.durability != Durability::Full {
+            self.sync()?;
+        }
+        self.durability = durability;
+        for branch in self.branches.values_mut() {
+            branch.wal.set_durability(durability);
+        }
+        Ok(())
+    }
+
+    /// Puts every acknowledged write on stable storage.
+    pub fn sync(&mut self) -> Result<()> {
+        for branch in self.branches.values() {
+            branch.wal.sync()?;
+        }
+        Ok(())
     }
 
     /// Drops a non-`main` child branch and runs branch-aware union GC to unlink any segment
@@ -571,6 +596,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             max_lsn: bundle.meta.max_lsn,
             record_count: bundle.meta.record_count,
         };
+        // The encoded files are as large as the memtable; free them before reading them back.
+        drop(bundle);
         let reader = SegmentReader::open(&self.io, &seg_dir)?;
 
         // Pre-create and sync the rotated WAL file BEFORE mutating MANIFEST for crash safety.
@@ -599,6 +626,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 checkpoint_lsn,
             })?;
             branch.wal = new_wal;
+            branch.wal.set_durability(self.durability);
             branch.wal_seq = next_wal_seq;
             branch.segments.insert(0, reader);
             branch.memtable = Memtable::new();
@@ -732,7 +760,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                         record_id,
                         lsn,
                         tombstone: false,
-                        record,
+                        record: record.map(std::sync::Arc::new),
                     });
                 }
             }
@@ -757,6 +785,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 max_lsn: bundle.meta.max_lsn,
                 record_count: bundle.meta.record_count,
             };
+            drop(bundle);
             let reader = SegmentReader::open(&self.io, &seg_dir)?;
             (Some(seg_ref), Some(reader))
         };
@@ -1461,7 +1490,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             if !entry.tombstone {
                 if let Some(rec) = entry.record {
                     if rec.expires_at_ns == 0 || rec.expires_at_ns > now_ns {
-                        out.push(rec);
+                        out.push(std::sync::Arc::unwrap_or_clone(rec));
                     }
                 }
             }

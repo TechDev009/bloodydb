@@ -225,7 +225,7 @@ pub struct WalRecoveryReport {
     pub truncated_tail_bytes: u64,
 }
 
-fn write_at_and_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+fn write_at_and_sync(path: str, offset: u64, data: [u8], sync: bool) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
     } catch {
@@ -242,10 +242,12 @@ fn write_at_and_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fa
     if written != data.len() {
         fail bloodydb.error.DbError.Io { path: path.clone(), msg: "short write" }
     }
-    try {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    } catch {
-        e => fail bloodydb.error.from_io(path, e),
+    if sync {
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        } catch {
+            e => fail bloodydb.error.from_io(path, e),
+        }
     }
 }
 
@@ -266,23 +268,36 @@ fn truncate_and_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { blood
     }
 }
 
+/// How far a write has got by the time it is acknowledged.
+@derive(Copy)
+pub enum Durability {
+    /// On stable storage.
+    Full,
+    /// Handed to the operating system and not synced. A write survives a crash of the process, but
+    /// a crash of the operating system or a power loss can lose the most recent ones. Flushed
+    /// segments and manifests are synced all the same.
+    Buffered,
+}
+
 /// Group-commit WAL writer using Blood's typed `std.sys.Fs` capability.
 pub struct WalWriter {
     pub path: str,
     pub write_offset: u64,
     pub last_lsn: u64,
     pub staging: std.bytes.Bytes,
+    pub durability: Durability,
 }
 
 pub fn WalWriter.create(path: str, header: WalFileHeader) -> WalWriter needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let encoded_hdr = header.encode_padded_4k()
-    write_at_and_sync(path, 0u64, encoded_hdr)?
+    write_at_and_sync(path, 0u64, encoded_hdr, true)?
     let init_lsn = if header.base_lsn > 0u64 { header.base_lsn - 1u64 } else { 0u64 }
     WalWriter {
         path: path.clone(),
         write_offset: WAL_HEADER_PADDED_LEN,
         last_lsn: init_lsn,
         staging: std.bytes.Bytes.with_capacity(4096u64),
+        durability: .Full,
     }
 }
 
@@ -292,6 +307,7 @@ pub fn WalWriter.open_at(path: str, write_offset: u64, last_lsn: u64) -> WalWrit
         write_offset,
         last_lsn,
         staging: std.bytes.Bytes.with_capacity(4096u64),
+        durability: .Full,
     }
 }
 
@@ -321,10 +337,31 @@ pub fn WalWriter.commit_batch(mut w: WalWriter) -> u64 needs { std.sys.Fs } fail
         return w.last_lsn
     }
     let len = w.staging.len()
-    write_at_and_sync(w.path, w.write_offset, w.staging.view_of())?
+    let sync = match w.durability {
+        .Full => true,
+        .Buffered => false,
+    }
+    write_at_and_sync(w.path, w.write_offset, w.staging.view_of(), sync)?
     w.write_offset = w.write_offset + len
     w.staging.clear()
     w.last_lsn
+}
+
+/// Puts every frame written so far on stable storage.
+pub fn WalWriter.sync(w: WalWriter) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let fd = try {
+        std.sys.Fs.open(w.path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        e => fail bloodydb.error.from_io(w.path, e),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    }
+    try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail bloodydb.error.from_io(w.path, e),
+    }
 }
 
 /// Scans a WAL file from offset 4096, verifying header CRC, frame CRCs, and strict `prev_lsn` chain.

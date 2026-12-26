@@ -251,52 +251,91 @@ impl VecRowInput {
     }
 }
 
-/// Encodes 64-byte aligned `int8`, `1-bit`, and `f16` vector matrices into `vec.idx` (`ADB_VEC1`).
-pub fn encode_vec_file(dim: u16, rows: &[VecRowInput]) -> Result<Vec<u8>> {
-    let dim_usize = usize::from(dim);
-    let row_count = u32::try_from(rows.len())
-        .map_err(|_| DbError::Codec("vec.idx row_count overflows u32".into()))?;
-    let int8_stride = align_up(8 + dim_usize, 64);
-    let bin_words_len = dim_usize.div_ceil(64);
-    let bin_stride = align_up(bin_words_len * 8, 64);
-    let f16_stride = dim_usize * 2;
+/// A `vec.idx` being written one row at a time, so no second copy of the vectors is built first.
+pub(crate) struct VecFile {
+    out: Vec<u8>,
+    dim_usize: usize,
+    int8_off: usize,
+    int8_stride: usize,
+    bin_words_len: usize,
+    bin_off: usize,
+    bin_stride: usize,
+    f16_off: usize,
+    f16_stride: usize,
+}
 
-    let int8_off = align_up(VEC_HEADER_LEN, 64);
-    let bin_off = align_up(int8_off + rows.len() * int8_stride, 64);
-    let f16_off = align_up(bin_off + rows.len() * bin_stride, 64);
-    let hnsw_off = align_up(f16_off + rows.len() * f16_stride, 64);
+impl VecFile {
+    /// Lays out a file of `count` rows, with room for `spare` more bytes after them.
+    pub(crate) fn new(dim: u16, count: usize, spare: usize) -> Result<Self> {
+        let dim_usize = usize::from(dim);
+        let row_count = u32::try_from(count)
+            .map_err(|_| DbError::Codec("vec.idx row_count overflows u32".into()))?;
+        let int8_stride = align_up(8 + dim_usize, 64);
+        let bin_words_len = dim_usize.div_ceil(64);
+        let bin_stride = align_up(bin_words_len * 8, 64);
+        let f16_stride = dim_usize * 2;
 
-    let mut out = vec![0u8; hnsw_off];
-    out[0..8].copy_from_slice(VEC_MAGIC);
-    out[8..10].copy_from_slice(&dim.to_le_bytes());
-    out[10] = 1; // quant_kind: 1 = int8 + 1-bit + f16
-    out[11] = 1; // metric: 1 = cosine / dot
-    out[12..16].copy_from_slice(&row_count.to_le_bytes());
-    out[16..24].copy_from_slice(&(int8_off as u64).to_le_bytes());
-    out[24..32].copy_from_slice(&(bin_off as u64).to_le_bytes());
-    out[32..40].copy_from_slice(&(f16_off as u64).to_le_bytes());
-    out[40..48].copy_from_slice(&(hnsw_off as u64).to_le_bytes());
+        let int8_off = align_up(VEC_HEADER_LEN, 64);
+        let bin_off = align_up(int8_off + count * int8_stride, 64);
+        let f16_off = align_up(bin_off + count * bin_stride, 64);
+        let hnsw_off = align_up(f16_off + count * f16_stride, 64);
 
-    for (idx, row) in rows.iter().enumerate() {
-        let i8_base = int8_off + idx * int8_stride;
-        out[i8_base..i8_base + 4].copy_from_slice(&row.scale.to_le_bytes());
-        out[i8_base + 4..i8_base + 8].copy_from_slice(&row.min_val.to_le_bytes());
-        for (j, &q) in row.int8_vec.iter().take(dim_usize).enumerate() {
-            out[i8_base + 8 + j] = q as u8;
+        let mut out = Vec::with_capacity(hnsw_off + spare);
+        out.resize(hnsw_off, 0u8);
+        out[0..8].copy_from_slice(VEC_MAGIC);
+        out[8..10].copy_from_slice(&dim.to_le_bytes());
+        out[10] = 1; // quant_kind: 1 = int8 + 1-bit + f16
+        out[11] = 1; // metric: 1 = cosine / dot
+        out[12..16].copy_from_slice(&row_count.to_le_bytes());
+        out[16..24].copy_from_slice(&(int8_off as u64).to_le_bytes());
+        out[24..32].copy_from_slice(&(bin_off as u64).to_le_bytes());
+        out[32..40].copy_from_slice(&(f16_off as u64).to_le_bytes());
+        out[40..48].copy_from_slice(&(hnsw_off as u64).to_le_bytes());
+
+        Ok(Self {
+            out,
+            dim_usize,
+            int8_off,
+            int8_stride,
+            bin_words_len,
+            bin_off,
+            bin_stride,
+            f16_off,
+            f16_stride,
+        })
+    }
+
+    pub(crate) fn put(&mut self, idx: usize, row: &VecRowInput) {
+        let i8_base = self.int8_off + idx * self.int8_stride;
+        self.out[i8_base..i8_base + 4].copy_from_slice(&row.scale.to_le_bytes());
+        self.out[i8_base + 4..i8_base + 8].copy_from_slice(&row.min_val.to_le_bytes());
+        for (j, &q) in row.int8_vec.iter().take(self.dim_usize).enumerate() {
+            self.out[i8_base + 8 + j] = q as u8;
         }
 
-        let bin_base = bin_off + idx * bin_stride;
-        for (j, &w) in row.bin_words.iter().take(bin_words_len).enumerate() {
-            out[bin_base + j * 8..bin_base + j * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        let bin_base = self.bin_off + idx * self.bin_stride;
+        for (j, &w) in row.bin_words.iter().take(self.bin_words_len).enumerate() {
+            self.out[bin_base + j * 8..bin_base + j * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
 
-        let f16_base = f16_off + idx * f16_stride;
-        for (j, &h) in row.f16_vec.iter().take(dim_usize).enumerate() {
-            out[f16_base + j * 2..f16_base + j * 2 + 2].copy_from_slice(&h.to_le_bytes());
+        let f16_base = self.f16_off + idx * self.f16_stride;
+        for (j, &h) in row.f16_vec.iter().take(self.dim_usize).enumerate() {
+            self.out[f16_base + j * 2..f16_base + j * 2 + 2].copy_from_slice(&h.to_le_bytes());
         }
     }
 
-    Ok(out)
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+/// Encodes 64-byte aligned `int8`, `1-bit`, and `f16` vector matrices into `vec.idx` (`ADB_VEC1`).
+pub fn encode_vec_file(dim: u16, rows: &[VecRowInput]) -> Result<Vec<u8>> {
+    let mut file = VecFile::new(dim, rows.len(), 0)?;
+    for (idx, row) in rows.iter().enumerate() {
+        file.put(idx, row);
+    }
+    Ok(file.finish())
 }
 
 /// Zero-copy view into an optional frozen CSR HNSW tail appended at `hnsw_off` inside `vec.idx`.

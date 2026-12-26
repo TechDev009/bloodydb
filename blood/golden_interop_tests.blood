@@ -70,7 +70,7 @@ fn make_vec_row(v0: f32, v1: f32, v2: f32, v3: f32) -> bloodydb.companions.VecRo
 }
 
 test "interop: Blood generates golden binaries and verifies 100% byte equality with Rust" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
     // Relative to the package directory, which is where `blood test` runs.
     let rust_dir = "../golden_vectors/rust_out"
     let blood_dir = "../golden_vectors/blood_out"

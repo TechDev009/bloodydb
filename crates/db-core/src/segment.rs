@@ -7,6 +7,7 @@
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use db_index::{VectorIndex, EXACT_SIMD_SCAN_THRESHOLD};
 use db_primitives::roaring::RoaringBitmap;
@@ -15,8 +16,8 @@ use db_primitives::{
 };
 
 use crate::companions::{
-    encode_bm25_file, encode_csr_file, encode_vec_file, Bm25SegmentReader, CsrEdge,
-    CsrSegmentReader, VecRowInput, VecSegmentReader,
+    encode_bm25_file, encode_csr_file, Bm25SegmentReader, CsrEdge, CsrSegmentReader, VecFile,
+    VecRowInput, VecSegmentReader,
 };
 use crate::error::{DbError, Result};
 use crate::io::StorageIo;
@@ -73,7 +74,8 @@ pub struct SegmentInput {
     pub record_id: u64,
     pub lsn: u64,
     pub tombstone: bool,
-    pub record: Option<Record>,
+    /// Shared with the memtable, so a flush does not copy every record.
+    pub record: Option<Arc<Record>>,
 }
 
 /// Fixed 48-byte metadata row returned by `SegmentReader::row_meta`.
@@ -101,6 +103,9 @@ pub struct EncodedSegmentBundle {
     pub csr_bytes: Option<Vec<u8>>,
 }
 
+/// Vector rows quantized per parallel pass while writing `vec.idx`.
+const VEC_ROWS_PER_PASS: usize = 4096;
+
 /// Builds `records.dat`, `meta.roar`, optional `text.bm25`/`vec.idx`/`graph.csr`, and `segment.meta`.
 pub fn encode_segment_bundle(
     segment_id: u64,
@@ -117,9 +122,21 @@ pub fn encode_segment_bundle(
     let mut min_ts_ns = u64::MAX;
     let mut max_ts_ns = 0u64;
 
-    let mut id_index = Vec::with_capacity(record_count * ID_INDEX_ENTRY_LEN);
-    let mut row_metas = Vec::with_capacity(record_count * ROW_META_LEN);
-    let mut arena = Vec::<u8>::new();
+    // `records.dat` is written straight into its final buffer: the header and the two fixed-width
+    // tables first, filled in place, then the payload arena.
+    let id_index_off = RECORDS_HEADER_LEN;
+    let row_meta_off = id_index_off + record_count * ID_INDEX_ENTRY_LEN;
+    let arena_off = row_meta_off + record_count * ROW_META_LEN;
+    let mut arena_bound = 0usize;
+    for rec in entries.iter().filter_map(|e| e.record.as_deref()) {
+        arena_bound += align_up(
+            postcard::experimental::serialized_size(rec)
+                .map_err(|e| DbError::Codec(format!("record encode failed: {e}")))?,
+            8,
+        );
+    }
+    let mut records_bytes = Vec::with_capacity(arena_off + arena_bound + 4);
+    records_bytes.resize(arena_off, 0u8);
     let mut roar_map: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
 
     for (idx, entry) in entries.iter().enumerate() {
@@ -128,9 +145,11 @@ pub fn encode_segment_bundle(
         max_lsn = max_lsn.max(entry.lsn);
 
         let flags = u32::from(entry.tombstone);
-        id_index.extend_from_slice(&entry.record_id.to_le_bytes());
-        id_index.extend_from_slice(&row_idx.to_le_bytes());
-        id_index.extend_from_slice(&flags.to_le_bytes());
+        let id_at = id_index_off + idx * ID_INDEX_ENTRY_LEN;
+        let id_slot = &mut records_bytes[id_at..id_at + ID_INDEX_ENTRY_LEN];
+        id_slot[0..8].copy_from_slice(&entry.record_id.to_le_bytes());
+        id_slot[8..12].copy_from_slice(&row_idx.to_le_bytes());
+        id_slot[12..16].copy_from_slice(&flags.to_le_bytes());
 
         let (created_at_ns, expires_at_ns, tenant_id, agent_id, payload_off, payload_len) =
             if let Some(rec) = &entry.record {
@@ -142,15 +161,14 @@ pub fn encode_segment_bundle(
                     roar_map.entry(h).or_default().insert(row_idx);
                 }
 
-                let aligned = align_up(arena.len(), 8);
-                arena.resize(aligned, 0);
+                let aligned = align_up(records_bytes.len() - arena_off, 8);
+                records_bytes.resize(arena_off + aligned, 0);
                 let off = u32::try_from(aligned)
                     .map_err(|_| DbError::Codec("segment arena offset overflows u32".into()))?;
-                let bytes = postcard::to_allocvec(rec)
+                records_bytes = postcard::to_extend(&**rec, records_bytes)
                     .map_err(|e| DbError::Codec(format!("record encode failed: {e}")))?;
-                let len = u32::try_from(bytes.len())
+                let len = u32::try_from(records_bytes.len() - arena_off - aligned)
                     .map_err(|_| DbError::Codec("record payload overflows u32".into()))?;
-                arena.extend_from_slice(&bytes);
                 (
                     rec.created_at_ns,
                     rec.expires_at_ns,
@@ -163,14 +181,16 @@ pub fn encode_segment_bundle(
                 (0, 0, 0, 0, 0, 0)
             };
 
-        row_metas.extend_from_slice(&entry.record_id.to_le_bytes());
-        row_metas.extend_from_slice(&entry.lsn.to_le_bytes());
-        row_metas.extend_from_slice(&created_at_ns.to_le_bytes());
-        row_metas.extend_from_slice(&expires_at_ns.to_le_bytes());
-        row_metas.extend_from_slice(&tenant_id.to_le_bytes());
-        row_metas.extend_from_slice(&agent_id.to_le_bytes());
-        row_metas.extend_from_slice(&payload_off.to_le_bytes());
-        row_metas.extend_from_slice(&payload_len.to_le_bytes());
+        let meta_at = row_meta_off + idx * ROW_META_LEN;
+        let meta_slot = &mut records_bytes[meta_at..meta_at + ROW_META_LEN];
+        meta_slot[0..8].copy_from_slice(&entry.record_id.to_le_bytes());
+        meta_slot[8..16].copy_from_slice(&entry.lsn.to_le_bytes());
+        meta_slot[16..24].copy_from_slice(&created_at_ns.to_le_bytes());
+        meta_slot[24..32].copy_from_slice(&expires_at_ns.to_le_bytes());
+        meta_slot[32..36].copy_from_slice(&tenant_id.to_le_bytes());
+        meta_slot[36..40].copy_from_slice(&agent_id.to_le_bytes());
+        meta_slot[40..44].copy_from_slice(&payload_off.to_le_bytes());
+        meta_slot[44..48].copy_from_slice(&payload_len.to_le_bytes());
     }
 
     if record_count == 0 {
@@ -180,30 +200,17 @@ pub fn encode_segment_bundle(
         min_ts_ns = 0;
     }
 
-    // Pad payload arena to 8 bytes.
-    let arena_aligned = align_up(arena.len(), 8);
-    arena.resize(arena_aligned, 0);
-
-    // Assemble records.dat (`ADB_REC1`).
-    let id_index_off = RECORDS_HEADER_LEN as u64;
-    let row_meta_off = id_index_off + id_index.len() as u64;
-    let arena_off = row_meta_off + row_metas.len() as u64;
-    let arena_len = arena.len() as u64;
-
-    let mut records_bytes =
-        Vec::with_capacity(RECORDS_HEADER_LEN + id_index.len() + row_metas.len() + arena.len() + 4);
-    records_bytes.extend_from_slice(RECORDS_MAGIC);
-    records_bytes.extend_from_slice(&record_count_u32.to_le_bytes());
-    records_bytes.extend_from_slice(&0u32.to_le_bytes()); // _pad
-    records_bytes.extend_from_slice(&id_index_off.to_le_bytes());
-    records_bytes.extend_from_slice(&row_meta_off.to_le_bytes());
-    records_bytes.extend_from_slice(&arena_off.to_le_bytes());
-    records_bytes.extend_from_slice(&arena_len.to_le_bytes());
-    records_bytes.extend_from_slice(&[0u8; 16]); // _reserved
-    debug_assert_eq!(records_bytes.len(), RECORDS_HEADER_LEN);
-    records_bytes.extend_from_slice(&id_index);
-    records_bytes.extend_from_slice(&row_metas);
-    records_bytes.extend_from_slice(&arena);
+    // Pad the payload arena to 8 bytes, then fill in the header.
+    let arena_len = align_up(records_bytes.len() - arena_off, 8);
+    records_bytes.resize(arena_off + arena_len, 0);
+    let arena_len = arena_len as u64;
+    let header = &mut records_bytes[..RECORDS_HEADER_LEN];
+    header[0..8].copy_from_slice(RECORDS_MAGIC);
+    header[8..12].copy_from_slice(&record_count_u32.to_le_bytes());
+    header[16..24].copy_from_slice(&(id_index_off as u64).to_le_bytes());
+    header[24..32].copy_from_slice(&(row_meta_off as u64).to_le_bytes());
+    header[32..40].copy_from_slice(&(arena_off as u64).to_le_bytes());
+    header[40..48].copy_from_slice(&arena_len.to_le_bytes());
     let rec_crc = checksum_crc32(&records_bytes);
     records_bytes.extend_from_slice(&rec_crc.to_le_bytes());
 
@@ -284,16 +291,26 @@ pub fn encode_segment_bundle(
         }
         let dim_u16 = u16::try_from(vec_dim)
             .map_err(|_| DbError::Codec("vector dim overflows u16".into()))?;
-        let rows: Vec<VecRowInput> = entries
-            .par_iter()
-            .map(|e| {
-                let v = e.record.as_ref().and_then(|r| r.vector.as_deref());
-                VecRowInput::from_f32_slice(v, vec_dim)
-            })
-            .collect();
-        let mut bytes = encode_vec_file(dim_u16, &rows)?;
-        // `encode_vec_file` ends at `hnsw_off`, where the optional graph tail belongs.
-        if let Some(graph) = encode_graph(&entries, vec_dim) {
+        // The graph first: building it takes its own copy of the vectors, freed before the file's.
+        let graph = encode_graph(&entries, vec_dim);
+        let spare = graph.as_ref().map_or(0, Vec::len);
+        let mut file = VecFile::new(dim_u16, record_count, spare)?;
+        // Quantized a slice of rows at a time, so they never all exist twice.
+        for (chunk, rows) in entries.chunks(VEC_ROWS_PER_PASS).enumerate() {
+            let quantized: Vec<VecRowInput> = rows
+                .par_iter()
+                .map(|e| {
+                    let v = e.record.as_ref().and_then(|r| r.vector.as_deref());
+                    VecRowInput::from_f32_slice(v, vec_dim)
+                })
+                .collect();
+            for (at, row) in quantized.iter().enumerate() {
+                file.put(chunk * VEC_ROWS_PER_PASS + at, row);
+            }
+        }
+        let mut bytes = file.finish();
+        // The file ends at `hnsw_off`, where the optional graph tail belongs.
+        if let Some(graph) = graph {
             bytes.extend_from_slice(&graph);
         }
         Ok(Some(bytes))
@@ -865,13 +882,13 @@ mod tests {
                 record_id: 30,
                 lsn: 12,
                 tombstone: false,
-                record: Some(sample_record(30, 1, "note", "alpha")),
+                record: Some(Arc::new(sample_record(30, 1, "note", "alpha"))),
             },
             SegmentInput {
                 record_id: 10,
                 lsn: 10,
                 tombstone: false,
-                record: Some(sample_record(10, 1, "task", "beta")),
+                record: Some(Arc::new(sample_record(10, 1, "task", "beta"))),
             },
             SegmentInput {
                 record_id: 20,
@@ -917,7 +934,7 @@ mod tests {
                 record_id: 1,
                 lsn: 1,
                 tombstone: false,
-                record: Some(sample_record(1, 1, "note", "hello")),
+                record: Some(Arc::new(sample_record(1, 1, "note", "hello"))),
             }],
         )
         .expect("encode");
@@ -939,7 +956,7 @@ mod tests {
                 record_id: 42,
                 lsn: 5,
                 tombstone: false,
-                record: Some(sample_record(42, 1, "note", "zero-copy mmap")),
+                record: Some(Arc::new(sample_record(42, 1, "note", "zero-copy mmap"))),
             }],
         )
         .expect("encode");
@@ -985,13 +1002,13 @@ mod tests {
                     record_id: 10,
                     lsn: 1,
                     tombstone: false,
-                    record: Some(r1),
+                    record: Some(Arc::new(r1)),
                 },
                 SegmentInput {
                     record_id: 20,
                     lsn: 2,
                     tombstone: false,
-                    record: Some(r2),
+                    record: Some(Arc::new(r2)),
                 },
             ],
         )

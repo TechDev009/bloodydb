@@ -88,7 +88,7 @@ test "phase6: frozen CSR HNSW vec.idx roundtrip gives identical filtered search 
 }
 
 test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final file, and halts on non-final corruption" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
         let policy = bloodydb.record.BranchPolicy {
             branch_id: bloodydb.record.MAIN_BRANCH_ID,
@@ -160,7 +160,7 @@ test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final f
 }
 
 test "phase6: cold reboot hybrid query scores flushed segments (zero hydration) + WAL memtable" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5000u64.to_i64() })
         let policy = bloodydb.record.BranchPolicy {
             branch_id: bloodydb.record.MAIN_BRANCH_ID,
@@ -420,7 +420,7 @@ fn check_fresh_fork(eng: bloodydb.shard.ShardEngine, child: u64)
 /// Reopens a shard holding branch 1's files without `main` naming them, forks again, and checks the
 /// new branch owes nothing to the leftover.
 fn assert_fork_ignores_leftover(root: str)
-    needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError }
 {
     let eng = bloodydb.shard.ShardEngine.open(root, 0u16, fork_test_policy())?
     assert eng.branch_ids().len() == 1u64
@@ -431,7 +431,7 @@ fn assert_fork_ignores_leftover(root: str)
 }
 
 fn flushed_shard(root: str) -> bloodydb.shard.ShardEngine
-    needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError }
 {
     let eng = bloodydb.shard.ShardEngine.open(root, 0u16, fork_test_policy())?
     let _ = eng.put(0u64, fork_test_record(1u64))?
@@ -440,7 +440,7 @@ fn flushed_shard(root: str) -> bloodydb.shard.ShardEngine
 }
 
 test "phase6: a fork ignores the child manifest left by an interrupted create" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         let eng = flushed_shard("/fork_half_create")?
         let main_path = "/fork_half_create/shard_0_branch_0.manifest"
         let registered_len = std.sys.Fs.read(main_path)?.len()
@@ -459,7 +459,7 @@ test "phase6: a fork ignores the child manifest left by an interrupted create" {
 }
 
 test "phase6: a fork ignores a torn child manifest header" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         let _ = flushed_shard("/fork_torn_header")?
         let torn = std.bytes.Bytes.with_capacity(8u64)
         torn.push_str("ADB_BRN1")
@@ -471,7 +471,7 @@ test "phase6: a fork ignores a torn child manifest header" {
 /// Databases written by older builds can already hold the WAL of a dropped branch: a child flush
 /// crashed before removing it and the Rust engine's drop skipped it. `flushes` picks its `file_seq`.
 fn assert_fork_ignores_wal_of_dropped_branch(root: str, flushes: u64)
-    needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError, std.sys.IoError }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError, std.sys.IoError }
 {
     let eng = bloodydb.shard.ShardEngine.open(root, 0u16, fork_test_policy())?
     let _ = eng.put(0u64, fork_test_record(1u64))?
@@ -514,19 +514,19 @@ fn assert_fork_ignores_wal_of_dropped_branch(root: str, flushes: u64)
 }
 
 test "phase6: a fork ignores the first WAL of a dropped branch" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         assert_fork_ignores_wal_of_dropped_branch("/fork_orphan_first_wal", 1u64)?
     }
 }
 
 test "phase6: a fork ignores a later WAL of a dropped branch" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         assert_fork_ignores_wal_of_dropped_branch("/fork_orphan_later_wal", 2u64)?
     }
 }
 
 test "phase6: a fork ignores the files left by an interrupted drop" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         let eng = flushed_shard("/fork_half_drop")?
         let child = eng.create_branch(0u64, 9999u64, 7u64, true)?
         let _ = eng.put(child, fork_test_record(3u64))?
@@ -540,7 +540,7 @@ test "phase6: a fork ignores the files left by an interrupted drop" {
 
 /// (id, lsn, score) of every hit, for comparing two answers exactly.
 fn view_answer(mut col: bloodydb.query.HybridCollection, move q: bloodydb.query.HybridQuery) -> str
-    needs { std.sys.Clock } fails { bloodydb.error.DbError }
+    needs { std.tasks.Tasks, std.sys.Clock } fails { bloodydb.error.DbError }
 {
     let res = col.query(q)?
     let out = std.bytes.Bytes.new()
@@ -574,7 +574,7 @@ fn view_query(shape: u64, tenant: u64, seed_id: u64, snapshot: Option<u64>) -> b
 /// A query without a snapshot reuses the cached segment view and lays newer writes over it; one
 /// pinned to the durable LSN lists every row again. They must answer alike.
 test "phase6: a cached view answers like a fresh one through writes and flushes" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         let col = bloodydb.query.HybridCollection.open("/view_cache", 0u16, fork_test_policy(), 4u64)?
         let words: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon"]
         let seed: u64 = 7u64
@@ -621,7 +621,7 @@ test "phase6: a cached view answers like a fresh one through writes and flushes"
 }
 
 test "phase6: rows stay distinct when some records have no vector" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         let col = bloodydb.query.HybridCollection.open("/mixed_rows", 0u16, fork_test_policy(), 4u64)?
         let plain = fork_test_record(1u64)
         plain.text = .Some("walnut")
@@ -646,35 +646,127 @@ test "phase6: rows stay distinct when some records have no vector" {
 }
 
 test "phase6: rows left out of the graph are still found and can be linked later" {
-    let eager = bloodydb.hnsw.VectorIndex.new(8u64)
-    eager.set_exact_scan_threshold(50u64)
-    let lazy = bloodydb.hnsw.VectorIndex.new(8u64)
-    lazy.set_exact_scan_threshold(50u64)
-    let all = bloodydb.primitives.RoaringBitmap.new()
-    let seed: u64 = 7u64
-    let i: u32 = 0u32
-    while i < 300u32 {
-        let v: Vec<f32> = Vec.new()
-        let d: u64 = 0u64
-        while d < 8u64 {
-            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
-            v.push((seed >> 40u64).to_f32() / 16777216.0f32 - 0.5f32)
-            d = d + 1u64
+    provide { std.tasks.PoolTasks } {
+        let pushed = bloodydb.hnsw.VectorIndex.new(8u64)
+        pushed.set_exact_scan_threshold(50u64)
+        let lazy = bloodydb.hnsw.VectorIndex.new(8u64)
+        lazy.set_exact_scan_threshold(50u64)
+        let all = bloodydb.primitives.RoaringBitmap.new()
+        let seed: u64 = 7u64
+        let i: u32 = 0u32
+        // Two waves, so the second is linked into a graph that already exists.
+        while i < 600u32 {
+            let v: Vec<f32> = Vec.new()
+            let d: u64 = 0u64
+            while d < 8u64 {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+                v.push((seed >> 40u64).to_f32() / 16777216.0f32 - 0.5f32)
+                d = d + 1u64
+            }
+            let _ = pushed.push(v)?
+            // Every other row is stored at once, the rest reserved and filled afterwards.
+            if i % 2u32 == 0u32 {
+                let _ = lazy.push(v)?
+            } else {
+                let row = lazy.reserve(true)
+                lazy.fill(row, v)?
+            }
+            let _ = all.insert(i)
+            i = i + 1u32
+            if i == 300u32 || i == 600u32 {
+                assert lazy.needs_link(all)
+                pushed.link_pending(all)
+                lazy.link_pending(all)
+                assert !lazy.needs_link(all)
+            }
         }
-        let _ = eager.insert(v)?
-        let _ = lazy.push(v)?
-        let _ = all.insert(i)
-        i = i + 1u32
+        let a = pushed.export_frozen_vec_idx()?
+        let b = lazy.export_frozen_vec_idx()?
+        assert a.len() == b.len()
+        let k: u64 = 0u64
+        while k < a.len() {
+            assert a[k] == b[k]
+            k = k + 1u64
+        }
+        let sample: Vec<u32> = Vec.new()
+        let s: u32 = 0u32
+        while s < 600u32 {
+            sample.push(s)
+            s = s + 20u32
+        }
+        assert lazy.graph_recall(sample, all) >= 0.95f64
     }
-    assert lazy.needs_link(all)
-    lazy.link_pending(all)
-    assert !lazy.needs_link(all)
-    let a = eager.export_frozen_vec_idx()?
-    let b = lazy.export_frozen_vec_idx()?
-    assert a.len() == b.len()
-    let k: u64 = 0u64
-    while k < a.len() {
-        assert a[k] == b[k]
-        k = k + 1u64
+}
+
+fn lazy_record(id: u64, x: f32, y: f32, z: f32) -> bloodydb.record.Record {
+    let v: Vec<f32> = Vec.new()
+    v.push(x); v.push(y); v.push(z); v.push(0.0f32)
+    bloodydb.record.Record {
+        id: id, lsn: 0u64, tenant_id: 1u32, agent_id: 1u32, session_id: 1u64,
+        created_at_ns: 1u64, expires_at_ns: 0u64, importance: 1.0f32,
+        attrs: Vec.new(),
+        text: .None,
+        vector: .Some(move v),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+}
+
+fn nearest_east(
+    mut col: bloodydb.query.HybridCollection,
+    snapshot: Option<u64>,
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    let q = bloodydb.query.HybridQuery.new(0u64, 1u64)
+    let vq: Vec<f32> = Vec.new()
+    vq.push(1.0f32); vq.push(0.0f32); vq.push(0.0f32); vq.push(0.0f32)
+    q.vector_query = .Some(move vq)
+    q.snapshot_lsn = snapshot
+    let res = col.query(q)?
+    res.hits[0u64].record.id
+}
+
+test "phase6: vectors written before and after a search are all found" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
+        let col = bloodydb.query.HybridCollection.open("/lazy", 0u16, fork_test_policy(), 4u64)?
+        let before = col.put(0u64, lazy_record(1u64, 1.0f32, 0.0f32, 0.0f32))?
+        // Overwritten before any search: the older version keeps its own vector.
+        let _ = col.put(0u64, lazy_record(1u64, 0.0f32, 1.0f32, 0.0f32))?
+        let _ = col.put(0u64, lazy_record(2u64, 0.6f32, 0.8f32, 0.0f32))?
+        assert col.unfilled.len() == 3u64
+        assert nearest_east(mut col, .None)? == 2u64
+        assert col.unfilled.is_empty()
+        assert nearest_east(mut col, .Some(before))? == 1u64
+
+        // Flushed before any search: those rows are left unfilled and the segment serves them.
+        let _ = col.put(0u64, lazy_record(3u64, 0.8f32, 0.6f32, 0.0f32))?
+        let _ = col.shard.flush_branch_to_segment(0u64, 0u8)?
+        let _ = col.put(0u64, lazy_record(4u64, 0.0f32, 0.0f32, 1.0f32))?
+        assert nearest_east(mut col, .None)? == 3u64
+        let _ = col.put(0u64, lazy_record(5u64, 0.9f32, 0.1f32, 0.0f32))?
+        assert nearest_east(mut col, .None)? == 5u64
+    }
+}
+
+test "phase6: buffered writes are kept across a reopen, on new and rotated logs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
+        let engine = bloodydb.shard.ShardEngine.open("/buffered", 0u16, fork_test_policy())?
+        engine.set_durability(.Buffered)?
+        let _ = engine.put(0u64, fork_test_record(1u64))?
+        let _ = engine.flush_branch_to_segment(0u64, 0u8)?
+        let _ = engine.put(0u64, fork_test_record(2u64))?
+        let child = engine.create_branch(0u64, 0u64, 0u64, false)?
+        let _ = engine.put(child, fork_test_record(3u64))?
+        if engine.branches.get_view(child) is .Some(branch) {
+            assert branch.wal.durability is .Buffered
+        }
+        if engine.branches.get_view(0u64) is .Some(main) {
+            assert main.wal.durability is .Buffered
+        }
+        engine.sync()?
+        engine.set_durability(.Full)?
+
+        let reopened = bloodydb.shard.ShardEngine.open("/buffered", 0u16, fork_test_policy())?
+        assert reopened.durable_lsn(0u64)? == engine.durable_lsn(0u64)?
+        assert reopened.durable_lsn(child)? == engine.durable_lsn(child)?
     }
 }

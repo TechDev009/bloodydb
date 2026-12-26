@@ -179,38 +179,120 @@ pub fn decode_segment_meta(bytes: [u8]) -> SegmentMeta fails { bloodydb.error.Db
     }
 }
 
-/// Builds `records.dat` (`ADB_REC1`), `meta.roar` (`ADB_ROR1`), and `segment.meta` (`ADB_SEG1`).
+/// Rows of a graph read back to check that it can be navigated.
+const GRAPH_SAMPLE: u64 = 64u64
+const GRAPH_MIN_RECALL: f64 = 0.95f64
+
+/// The frozen graph tail of `vec.idx`, or nothing when the segment is better scanned: too few
+/// vectors for a graph ever to be read, or data the graph cannot navigate.
+///
+/// Node ids are row indexes, so rows without a usable vector still take a node, one that nothing
+/// links to.
+fn encode_graph(
+    keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+    dim: u64,
+) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
+    let count: u64 = 0u64
+    let r: u64 = 0u64
+    while r < keys.len() {
+        if usable_vector(entries[keys[r].at], dim) {
+            count = count + 1u64
+        }
+        r = r + 1u64
+    }
+    if count <= bloodydb.hnsw.EXACT_SIMD_SCAN_THRESHOLD {
+        return .None
+    }
+    let index = bloodydb.hnsw.VectorIndex.new(dim)
+    let linked = bloodydb.primitives.RoaringBitmap.new()
+    let sample: Vec<u32> = Vec.new()
+    let step = if count / GRAPH_SAMPLE == 0u64 { 1u64 } else { count / GRAPH_SAMPLE }
+    let seen: u64 = 0u64
+    r = 0u64
+    while r < keys.len() {
+        if usable_vector(entries[keys[r].at], dim) {
+            if entries[keys[r].at] is .Put(rec) {
+                if rec.vector is .Some(v) {
+                    let id = index.push(v)?
+                    let _ = linked.insert(id)
+                    if seen % step == 0u64 {
+                        sample.push(id)
+                    }
+                    seen = seen + 1u64
+                }
+            }
+        } else {
+            let _ = index.push_unlinked()
+        }
+        r = r + 1u64
+    }
+    index.build()
+    if index.graph_recall(sample, linked) >= GRAPH_MIN_RECALL {
+        .Some(index.export_hnsw_tail())
+    } else {
+        .None
+    }
+}
+
+fn usable_vector(entry: bloodydb.memtable.MemEntry, dim: u64) -> bool {
+    if entry is .Put(rec) {
+        if rec.vector is .Some(v) {
+            return v.len() == dim
+        }
+    }
+    false
+}
+
+/// Where a segment row comes from. `at` indexes the borrowed entries holding its record.
+@derive(Copy)
+pub struct RowKey {
+    pub record_id: u64,
+    pub lsn: u64,
+    pub tombstone: bool,
+    pub at: u64,
+}
+
+/// Builds `records.dat` (`ADB_REC1`), `meta.roar` (`ADB_ROR1`), the companion indexes and
+/// `segment.meta` (`ADB_SEG1`).
 pub fn encode_segment_bundle(
     segment_id: u64,
     level: u8,
     move entries: Vec<SegmentInput>,
-) -> EncodedSegmentBundle fails { bloodydb.error.DbError } {
-    encode_segment_bundle_with_hnsw(segment_id, level, move entries, false)?
+) -> EncodedSegmentBundle needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
+    let keys: Vec<RowKey> = Vec.with_capacity(entries.len())
+    let owned: Vec<bloodydb.memtable.MemEntry> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        let SegmentInput { record_id, lsn, tombstone, record } = move entry
+        keys.push(RowKey { record_id, lsn, tombstone, at: owned.len() })
+        match move record {
+            .Some(rec) => owned.push(.Put(move rec)),
+            .None => owned.push(.Tombstone { record_id, lsn, created_at_ns: 0u64 }),
+        }
+    }
+    encode_entries(segment_id, level, move keys, owned)?
 }
 
-/// Builds a full Segment Bundle, optionally embedding a frozen CSR HNSW graph tail in `vec.idx`.
-pub fn encode_segment_bundle_with_hnsw(
+/// `encode_segment_bundle` over records that stay where they are.
+pub fn encode_entries(
     segment_id: u64,
     level: u8,
-    move entries: Vec<SegmentInput>,
-    build_hnsw: bool,
-) -> EncodedSegmentBundle fails { bloodydb.error.DbError } {
+    move mut_keys: Vec<RowKey>,
+    entries: [bloodydb.memtable.MemEntry],
+) -> EncodedSegmentBundle needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
     // Sort by (record_id ASC, lsn DESC) matching Rust reference
-    entries.sort_by { (a: SegmentInput, b: SegmentInput) -> Ordering =>
-        if a.record_id < b.record_id {
-            Ordering.Less
-        } else if a.record_id > b.record_id {
-            Ordering.Greater
-        } else if a.lsn > b.lsn {
-            Ordering.Less
-        } else if a.lsn < b.lsn {
-            Ordering.Greater
+    let keys = move mut_keys
+    keys.sort_by { (a: RowKey, b: RowKey) -> Ordering =>
+        if a.record_id != b.record_id {
+            a.record_id.cmp(b.record_id)
+        } else if a.lsn != b.lsn {
+            b.lsn.cmp(a.lsn)
         } else {
-            Ordering.Equal
+            a.at.cmp(b.at)
         }
     }
 
-    let record_count = entries.len()
+    let record_count = keys.len()
     let record_count_u32 = record_count.to_u32()
 
     let min_lsn: u64 = 0xFFFFFFFFFFFFFFFFu64
@@ -218,25 +300,36 @@ pub fn encode_segment_bundle_with_hnsw(
     let min_ts_ns: u64 = 0xFFFFFFFFFFFFFFFFu64
     let max_ts_ns: u64 = 0u64
 
-    let id_index = std.bytes.Bytes.with_capacity(record_count * ID_INDEX_ENTRY_LEN)
-    let row_metas = std.bytes.Bytes.with_capacity(record_count * ROW_META_LEN)
-    let arena = std.bytes.Bytes.new()
+    let id_index_off = RECORDS_HEADER_LEN
+    let row_meta_off = id_index_off + record_count * ID_INDEX_ENTRY_LEN
+    let arena_off = row_meta_off + record_count * ROW_META_LEN
+    let arena_bound: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < record_count {
+        if entries[keys[bi].at] is .Put(rec) {
+            arena_bound = arena_bound + bloodydb.record.encoded_len_bound(rec)
+        }
+        bi = bi + 1u64
+    }
+    let rec_buf = std.bytes.Bytes.with_capacity(arena_off + arena_bound + 12u64)
+    rec_buf.resize(arena_off, 0u8)
     let roar_map: Map<u64, bloodydb.primitives.RoaringBitmap> = Map.new()
 
     let idx: u64 = 0u64
     while idx < record_count {
         let row_idx = idx.to_u32()
-        let entry_id = entries[idx].record_id
-        let entry_lsn = entries[idx].lsn
-        let is_tomb = entries[idx].tombstone
+        let entry_id = keys[idx].record_id
+        let entry_lsn = keys[idx].lsn
+        let is_tomb = keys[idx].tombstone
 
         if entry_lsn < min_lsn { min_lsn = entry_lsn }
         if entry_lsn > max_lsn { max_lsn = entry_lsn }
 
         let flags: u32 = if is_tomb { 1u32 } else { 0u32 }
-        id_index.push_u64_le(entry_id)
-        id_index.push_u32_le(row_idx)
-        id_index.push_u32_le(flags)
+        let id_at = id_index_off + idx * ID_INDEX_ENTRY_LEN
+        rec_buf.put_u64_le(id_at, entry_id)
+        rec_buf.put_u32_le(id_at + 8u64, row_idx)
+        rec_buf.put_u32_le(id_at + 12u64, flags)
 
         let created_at_ns: u64 = 0u64
         let expires_at_ns: u64 = 0u64
@@ -245,7 +338,7 @@ pub fn encode_segment_bundle_with_hnsw(
         let payload_off: u32 = 0u32
         let payload_len: u32 = 0u32
 
-        if entries[idx].record is .Some(rec) {
+        if entries[keys[idx].at] is .Put(rec) {
             created_at_ns = rec.created_at_ns
             expires_at_ns = rec.expires_at_ns
             tenant_id = rec.tenant_id
@@ -265,22 +358,22 @@ pub fn encode_segment_bundle_with_hnsw(
                 a = a + 1u64
             }
 
-            let aligned = bloodydb.primitives.align_up(arena.len(), 8u64)
-            arena.resize(aligned, 0u8)
+            let aligned = bloodydb.primitives.align_up(rec_buf.len() - arena_off, 8u64)
+            rec_buf.resize(arena_off + aligned, 0u8)
             payload_off = aligned.to_u32()
-            let encoded = bloodydb.record.encode_record(rec)
-            payload_len = encoded.len().to_u32()
-            arena.push_bytes(encoded)
+            bloodydb.record.encode_record_into(rec, mut rec_buf)
+            payload_len = (rec_buf.len() - arena_off - aligned).to_u32()
         }
 
-        row_metas.push_u64_le(entry_id)
-        row_metas.push_u64_le(entry_lsn)
-        row_metas.push_u64_le(created_at_ns)
-        row_metas.push_u64_le(expires_at_ns)
-        row_metas.push_u32_le(tenant_id)
-        row_metas.push_u32_le(agent_id)
-        row_metas.push_u32_le(payload_off)
-        row_metas.push_u32_le(payload_len)
+        let meta_at = row_meta_off + idx * ROW_META_LEN
+        rec_buf.put_u64_le(meta_at, entry_id)
+        rec_buf.put_u64_le(meta_at + 8u64, entry_lsn)
+        rec_buf.put_u64_le(meta_at + 16u64, created_at_ns)
+        rec_buf.put_u64_le(meta_at + 24u64, expires_at_ns)
+        rec_buf.put_u32_le(meta_at + 32u64, tenant_id)
+        rec_buf.put_u32_le(meta_at + 36u64, agent_id)
+        rec_buf.put_u32_le(meta_at + 40u64, payload_off)
+        rec_buf.put_u32_le(meta_at + 44u64, payload_len)
 
         idx = idx + 1u64
     }
@@ -292,31 +385,21 @@ pub fn encode_segment_bundle_with_hnsw(
         min_ts_ns = 0u64
     }
 
-    let arena_aligned = bloodydb.primitives.align_up(arena.len(), 8u64)
-    arena.resize(arena_aligned, 0u8)
+    let arena_len = bloodydb.primitives.align_up(rec_buf.len() - arena_off, 8u64)
+    rec_buf.resize(arena_off + arena_len, 0u8)
 
-    // Assemble records.dat (`ADB_REC1`)
-    let id_index_off = RECORDS_HEADER_LEN
-    let row_meta_off = id_index_off + id_index.len()
-    let arena_off = row_meta_off + row_metas.len()
-    let arena_len = arena.len()
-
-    let rec_buf = std.bytes.Bytes.with_capacity(
-        RECORDS_HEADER_LEN + id_index.len() + row_metas.len() + arena.len() + 4u64
-    )
-    rec_buf.push_str("ADB_REC1")
-    rec_buf.push_u32_le(record_count_u32)
-    rec_buf.push_u32_le(0u32) // _pad
-    rec_buf.push_u64_le(id_index_off)
-    rec_buf.push_u64_le(row_meta_off)
-    rec_buf.push_u64_le(arena_off)
-    rec_buf.push_u64_le(arena_len)
-    // 16 bytes _reserved
-    rec_buf.push_u64_le(0u64)
-    rec_buf.push_u64_le(0u64)
-    rec_buf.push_bytes(id_index.view_of())
-    rec_buf.push_bytes(row_metas.view_of())
-    rec_buf.push_bytes(arena.view_of())
+    // records.dat header (`ADB_REC1`); bytes 48..64 are reserved and stay zero.
+    let magic = "ADB_REC1"
+    let m: u64 = 0u64
+    while m < 8u64 {
+        rec_buf.set(m, magic.byte(m))
+        m = m + 1u64
+    }
+    rec_buf.put_u32_le(8u64, record_count_u32)
+    rec_buf.put_u64_le(16u64, id_index_off)
+    rec_buf.put_u64_le(24u64, row_meta_off)
+    rec_buf.put_u64_le(32u64, arena_off)
+    rec_buf.put_u64_le(40u64, arena_len)
     let rec_crc = bloodydb.primitives.checksum_crc32(rec_buf.view_of())
     rec_buf.push_u32_le(rec_crc)
     let records_bytes = std.bytes.Bytes.into_vec(move rec_buf)
@@ -365,7 +448,7 @@ pub fn encode_segment_bundle_with_hnsw(
     let has_edges = false
     let ci: u64 = 0u64
     while ci < record_count {
-        if entries[ci].record is .Some(rec) {
+        if entries[keys[ci].at] is .Put(rec) {
             if rec.text is .Some(_) { has_text = true }
             if vec_dim == 0u64 {
                 if rec.vector is .Some(v) {
@@ -383,7 +466,7 @@ pub fn encode_segment_bundle_with_hnsw(
         let r: u64 = 0u64
         while r < record_count {
             let dl: u16 = 0u16
-            if entries[r].record is .Some(rec) {
+            if entries[keys[r].at] is .Put(rec) {
                 if rec.text is .Some(txt) {
                     let toks = bloodydb.companions.tokenize_text(txt)
                     dl = if toks.len() > 65535u64 { 65535u16 } else { toks.len().to_u16() }
@@ -420,48 +503,29 @@ pub fn encode_segment_bundle_with_hnsw(
     }
 
     let vec_bytes: Option<Vec<u8>> = if vec_dim > 0u64 {
-        if build_hnsw {
-            let vidx = bloodydb.hnsw.VectorIndex.new(vec_dim)
-            let r: u64 = 0u64
-            while r < record_count {
-                let vec_in: Vec<f32> = Vec.with_capacity(vec_dim)
-                let copied = false
-                if entries[r].record is .Some(rec) {
-                    if rec.vector is .Some(v) {
-                        if v.len() == vec_dim {
-                            let vi: u64 = 0u64
-                            while vi < vec_dim {
-                                vec_in.push(v[vi])
-                                vi = vi + 1u64
-                            }
-                            copied = true
-                        }
-                    }
-                }
-                if !copied {
-                    let z: u64 = 0u64
-                    while z < vec_dim {
-                        vec_in.push(0.0f32)
-                        z = z + 1u64
-                    }
-                }
-                let _ = vidx.insert(vec_in)?
-                r = r + 1u64
+        // The graph first: building it takes its own copy of the vectors, freed before the file's.
+        let tail = encode_graph(keys, entries, vec_dim)?
+        let spare = if tail is .Some(t) { t.len() } else { 0u64 }
+        let file = bloodydb.companions.VecFile.new(vec_dim.to_u16(), record_count, spare)
+        let r: u64 = 0u64
+        while r < record_count {
+            let opt_v: Option<Vec<f32>> = match entries[keys[r].at] {
+                .Put(rec) => rec.vector,
+                .Tombstone { .. } => .None,
             }
-            .Some(vidx.export_frozen_vec_idx()?)
-        } else {
-            let vrows: Vec<bloodydb.companions.VecRowInput> = Vec.with_capacity(record_count)
-            let r: u64 = 0u64
-            while r < record_count {
-                let opt_v: Option<Vec<f32>> = match entries[r].record {
-                    .Some(rec) => rec.vector,
-                    .None => .None,
-                }
-                vrows.push(bloodydb.companions.VecRowInput.from_f32_slice(opt_v, vec_dim))
-                r = r + 1u64
-            }
-            .Some(bloodydb.companions.encode_vec_file(vec_dim.to_u16(), vrows)?)
+            file.put(r, bloodydb.companions.VecRowInput.from_f32_slice(opt_v, vec_dim))
+            r = r + 1u64
         }
+        let bytes = file.into_vec()
+        // The file ends at `hnsw_off`, where the optional graph tail belongs.
+        if tail is .Some(t) {
+            let i: u64 = 0u64
+            while i < t.len() {
+                bytes.push(t[i])
+                i = i + 1u64
+            }
+        }
+        .Some(move bytes)
     } else {
         .None
     }
@@ -470,8 +534,8 @@ pub fn encode_segment_bundle_with_hnsw(
         let id_to_row: Map<u64, u64> = Map.new()
         let r: u64 = 0u64
         while r < record_count {
-            if id_to_row.lookup(entries[r].record_id) is .None {
-                id_to_row.insert(entries[r].record_id, r)
+            if id_to_row.lookup(keys[r].record_id) is .None {
+                id_to_row.insert(keys[r].record_id, r)
             }
             r = r + 1u64
         }
@@ -485,7 +549,7 @@ pub fn encode_segment_bundle_with_hnsw(
         }
         let ei: u64 = 0u64
         while ei < record_count {
-            if entries[ei].record is .Some(rec) {
+            if entries[keys[ei].at] is .Put(rec) {
                 let ej: u64 = 0u64
                 while ej < rec.edges.len() {
                     let edge = rec.edges[ej]
@@ -514,8 +578,8 @@ pub fn encode_segment_bundle_with_hnsw(
     }
 
     // Build segment.meta (`ADB_SEG1`) with BLAKE3 hashes
-    let rec_hash = bloodydb.primitives.blake3_hash(records_bytes)
-    let roar_hash = bloodydb.primitives.blake3_hash(roaring_bytes)
+    let rec_hash = bloodydb.primitives.blake3_hash_threaded(records_bytes)
+    let roar_hash = bloodydb.primitives.blake3_hash_threaded(roaring_bytes)
     let files: Vec<SegmentFileEntry> = Vec.new()
     files.push(SegmentFileEntry {
         file_kind: FILE_KIND_RECORDS,
@@ -531,21 +595,21 @@ pub fn encode_segment_bundle_with_hnsw(
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_BM25,
             byte_len: b.len(),
-            blake3: bloodydb.primitives.blake3_hash(b),
+            blake3: bloodydb.primitives.blake3_hash_threaded(b),
         })
     }
     if vec_bytes is .Some(b) {
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_VEC,
             byte_len: b.len(),
-            blake3: bloodydb.primitives.blake3_hash(b),
+            blake3: bloodydb.primitives.blake3_hash_threaded(b),
         })
     }
     if csr_bytes is .Some(b) {
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_CSR,
             byte_len: b.len(),
-            blake3: bloodydb.primitives.blake3_hash(b),
+            blake3: bloodydb.primitives.blake3_hash_threaded(b),
         })
     }
 
@@ -667,7 +731,7 @@ pub fn SegmentReader.from_bytes(
     move meta_bytes: Vec<u8>,
     move records_bytes: Vec<u8>,
     move roaring_bytes: Vec<u8>,
-) -> SegmentReader fails { bloodydb.error.DbError } {
+) -> SegmentReader needs { std.tasks.Tasks } fails { bloodydb.error.DbError } {
     let meta = decode_segment_meta(meta_bytes)?
 
     // Verify BLAKE3 hashes for companion files
@@ -679,7 +743,7 @@ pub fn SegmentReader.from_bytes(
             if records_bytes.len() != f.byte_len {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat size mismatch" }
             }
-            let h = bloodydb.primitives.blake3_hash(records_bytes)
+            let h = bloodydb.primitives.blake3_hash_threaded(records_bytes)
             if !bytes32_eq(h, f.blake3) {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat blake3 mismatch" }
             }
@@ -688,7 +752,7 @@ pub fn SegmentReader.from_bytes(
             if roaring_bytes.len() != f.byte_len {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "meta.roar size mismatch" }
             }
-            let h = bloodydb.primitives.blake3_hash(roaring_bytes)
+            let h = bloodydb.primitives.blake3_hash_threaded(roaring_bytes)
             if !bytes32_eq(h, f.blake3) {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "meta.roar blake3 mismatch" }
             }
@@ -739,7 +803,7 @@ pub fn SegmentReader.from_bytes(
     }
 }
 
-pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
     let mpath = std.path.join(seg_dir, "segment.meta")
     let rpath = std.path.join(seg_dir, "records.dat")
     let bpath = std.path.join(seg_dir, "meta.roar")
@@ -755,21 +819,21 @@ pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.sys.Fs } fa
         if f.file_kind == FILE_KIND_BM25 {
             let p = std.path.join(seg_dir, "text.bm25")
             let bytes = try { std.sys.Fs.read(p)? } catch { e => fail bloodydb.error.from_io(p, e) }
-            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash(bytes), f.blake3) {
+            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash_threaded(bytes), f.blake3) {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "text.bm25 blake3/size mismatch" }
             }
             reader.bm25 = .Some(bloodydb.companions.Bm25SegmentReader.from_bytes(move bytes)?)
         } else if f.file_kind == FILE_KIND_VEC {
             let p = std.path.join(seg_dir, "vec.idx")
             let bytes = try { std.sys.Fs.read(p)? } catch { e => fail bloodydb.error.from_io(p, e) }
-            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash(bytes), f.blake3) {
+            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash_threaded(bytes), f.blake3) {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "vec.idx blake3/size mismatch" }
             }
             reader.vec_index = .Some(bloodydb.companions.VecSegmentReader.from_bytes(move bytes)?)
         } else if f.file_kind == FILE_KIND_CSR {
             let p = std.path.join(seg_dir, "graph.csr")
             let bytes = try { std.sys.Fs.read(p)? } catch { e => fail bloodydb.error.from_io(p, e) }
-            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash(bytes), f.blake3) {
+            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash_threaded(bytes), f.blake3) {
                 fail bloodydb.error.DbError.InvalidSegment { msg: "graph.csr blake3/size mismatch" }
             }
             reader.csr = .Some(bloodydb.companions.CsrSegmentReader.from_bytes(move bytes)?)

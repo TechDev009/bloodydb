@@ -115,6 +115,21 @@ fn keep_top(hits: &mut Vec<(usize, f32)>, k: usize, view: &View<'_>) {
     hits.sort_unstable_by(order);
 }
 
+/// A memtable row whose vector is not in the index yet; its record holds it.
+struct Unfilled {
+    branch_id: BranchId,
+    record_id: u64,
+    lsn: u64,
+    row_idx: u32,
+}
+
+/// The memtable's vector index. Both halves of it, quantized vectors and graph, are built by the
+/// first query that needs them: until then each vector is held once, by its record.
+struct MemVectors {
+    index: VectorIndex,
+    unfilled: Vec<Unfilled>,
+}
+
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
 /// and 1-hop graph adjacency.
 pub struct HybridCollection<S: StorageIo + Clone, C: Clock> {
@@ -122,8 +137,8 @@ pub struct HybridCollection<S: StorageIo + Clone, C: Clock> {
     clock: C,
     vec_dim: usize,
     simd: SimdKernels,
-    /// Behind a lock because the graph is built by the first query that needs it.
-    vector_index: RwLock<VectorIndex>,
+    /// Behind a lock because queries build it.
+    vectors: RwLock<MemVectors>,
     bm25_index: Bm25Index,
     /// Maps `(record_id, lsn)` -> dense `row_idx` in `vector_index` and `bm25_index`.
     version_to_row: HashMap<(u64, u64), u32>,
@@ -150,7 +165,10 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
             clock,
             vec_dim,
             simd: SimdKernels::detect(),
-            vector_index: RwLock::new(VectorIndex::new(vec_dim)),
+            vectors: RwLock::new(MemVectors {
+                index: VectorIndex::new(vec_dim),
+                unfilled: Vec::new(),
+            }),
             bm25_index: Bm25Index::new(),
             version_to_row: HashMap::new(),
             graph_adj: HashMap::new(),
@@ -168,7 +186,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 .into_iter()
                 .cloned()
                 .collect();
-            col.index_records(&existing);
+            col.index_records(branch_id, &existing);
         }
         Ok(col)
     }
@@ -188,20 +206,35 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
 
     /// Adds records to the in-memory indexes. A row has one index in both the vector and the BM25
     /// index, so with vectors enabled a record without one still takes a graph node.
-    fn index_records<'a>(&mut self, records: impl IntoIterator<Item = &'a Record>) {
+    fn index_records<'a>(
+        &mut self,
+        branch_id: BranchId,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) {
         let new: Vec<&Record> = records
             .into_iter()
             .filter(|r| !self.version_to_row.contains_key(&(r.id, r.lsn)))
             .collect();
         let first = if self.vec_dim > 0 {
-            let vectors: Vec<Option<&[f32]>> = new
+            let dim = self.vec_dim;
+            let has_vector: Vec<bool> = new
                 .iter()
-                .map(|r| r.vector.as_deref().filter(|v| v.len() == self.vec_dim))
+                .map(|r| r.vector.as_ref().is_some_and(|v| v.len() == dim))
                 .collect();
-            let index = self.vector_index.get_mut().expect("vector index lock");
-            let first = index.push_batch(&vectors);
-            let without = (first..).zip(&vectors).filter(|(_, v)| v.is_none());
-            self.vectorless.extend(without.map(|(row, _)| row));
+            let vectors = self.vectors.get_mut().expect("vector index lock");
+            let first = vectors.index.reserve_batch(&has_vector);
+            for ((row_idx, record), has) in (first..).zip(&new).zip(has_vector) {
+                if has {
+                    vectors.unfilled.push(Unfilled {
+                        branch_id,
+                        record_id: record.id,
+                        lsn: record.lsn,
+                        row_idx,
+                    });
+                } else {
+                    self.vectorless.insert(row_idx);
+                }
+            }
             first
         } else {
             self.next_row_idx
@@ -232,7 +265,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
     pub fn put(&mut self, branch_id: BranchId, mut record: Record) -> Result<u64> {
         let lsn = self.shard.put(branch_id, record.clone())?;
         record.lsn = lsn;
-        self.index_records([&record]);
+        self.index_records(branch_id, [&record]);
         Ok(lsn)
     }
 
@@ -247,13 +280,40 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         for (idx, rec) in records.iter_mut().enumerate() {
             rec.lsn = start_lsn + (idx as u64);
         }
-        self.index_records(&records);
+        self.index_records(branch_id, &records);
         Ok(end_lsn)
     }
 
     pub fn set_exact_scan_threshold(&mut self, threshold: u64) {
-        let index = self.vector_index.get_mut().expect("vector index lock");
-        index.set_exact_scan_threshold(threshold);
+        let vectors = self.vectors.get_mut().expect("vector index lock");
+        vectors.index.set_exact_scan_threshold(threshold);
+    }
+
+    /// Quantizes the vectors of the rows written since the last vector search.
+    fn fill_vectors(&self, vectors: &mut MemVectors) -> Result<()> {
+        if vectors.unfilled.is_empty() {
+            return Ok(());
+        }
+        let branches = self.shard.branch_ids();
+        let mut rows: Vec<(u32, &[f32])> = Vec::with_capacity(vectors.unfilled.len());
+        for row in &vectors.unfilled {
+            // A row flushed or dropped since it was written is no longer searched here.
+            if !branches.contains(&row.branch_id) {
+                continue;
+            }
+            let found = self
+                .shard
+                .get(row.branch_id, row.record_id, Some(row.lsn))?;
+            if let Some(vector) = found
+                .filter(|r| r.lsn == row.lsn)
+                .and_then(|r| r.vector.as_deref())
+            {
+                rows.push((row.row_idx, vector));
+            }
+        }
+        vectors.index.fill_batch(&rows);
+        vectors.unfilled = Vec::new();
+        Ok(())
     }
 
     /// Executes the full 5-stage hybrid query pipeline.
@@ -309,16 +369,22 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         if let Some(vq) = &q.vector_query {
             if self.vec_dim > 0 && vq.len() == self.vec_dim {
                 let with_vector = &mem_allowed_mask - &self.vectorless;
-                let mut index = self.vector_index.read().expect("vector index lock");
-                if !with_vector.is_empty() && !index.is_empty() {
-                    if index.needs_link(&with_vector) {
-                        drop(index);
-                        self.vector_index
-                            .write()
-                            .expect("vector index lock")
-                            .link_pending(&with_vector);
-                        index = self.vector_index.read().expect("vector index lock");
+                let mut held = self.vectors.read().expect("vector index lock");
+                if !with_vector.is_empty()
+                    && (!held.unfilled.is_empty() || held.index.needs_link(&with_vector))
+                {
+                    drop(held);
+                    {
+                        let mut vectors = self.vectors.write().expect("vector index lock");
+                        self.fill_vectors(&mut vectors)?;
+                        if vectors.index.needs_link(&with_vector) {
+                            vectors.index.link_pending(&with_vector);
+                        }
                     }
+                    held = self.vectors.read().expect("vector index lock");
+                }
+                let index = &held.index;
+                if !with_vector.is_empty() && !index.is_empty() {
                     let res = index.search_filtered(vq, &with_vector, candidate_k, q.ef_base);
                     vector_regime = Some(res.regime);
                     for (row_idx, score) in res.hits {
@@ -919,6 +985,62 @@ mod tests {
             compared += usize::from(!cached.is_empty());
         }
         assert!(compared > 300, "only {compared} non-empty answers");
+    }
+
+    #[test]
+    fn vectors_written_before_and_after_a_search_are_all_found() {
+        let mut col = HybridCollection::open(
+            Arc::new(MemoryStorageIo::new()),
+            Arc::new(MockClock::new(1_000)),
+            std::path::PathBuf::from("/lazy"),
+            0,
+            prod_policy(),
+            4,
+        )
+        .unwrap();
+        let record = |id: u64, vector: [f32; 4]| Record {
+            id,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: 1,
+            session_id: 1,
+            created_at_ns: 1,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: Default::default(),
+            text: None,
+            vector: Some(vector.to_vec()),
+            edges: Default::default(),
+            blob_ref: None,
+        };
+        let nearest = |col: &HybridCollection<_, _>, snapshot: Option<u64>| -> u64 {
+            let mut q = HybridQuery::new(MAIN_BRANCH_ID, 1);
+            q.vector_query = Some(vec![1.0, 0.0, 0.0, 0.0]);
+            q.snapshot_lsn = snapshot;
+            col.query(&q).unwrap().hits[0].record.id
+        };
+
+        let before = col
+            .put(MAIN_BRANCH_ID, record(1, [1.0, 0.0, 0.0, 0.0]))
+            .unwrap();
+        // Overwritten before any search: the older version keeps its own vector.
+        col.put(MAIN_BRANCH_ID, record(1, [0.0, 1.0, 0.0, 0.0]))
+            .unwrap();
+        col.put(MAIN_BRANCH_ID, record(2, [0.6, 0.8, 0.0, 0.0]))
+            .unwrap();
+        assert_eq!(nearest(&col, None), 2);
+        assert_eq!(nearest(&col, Some(before)), 1);
+
+        // Flushed before any search: those rows are left unfilled and the segment serves them.
+        col.put(MAIN_BRANCH_ID, record(3, [0.8, 0.6, 0.0, 0.0]))
+            .unwrap();
+        col.shard_mut().flush_memtable(MAIN_BRANCH_ID).unwrap();
+        col.put(MAIN_BRANCH_ID, record(4, [0.0, 0.0, 1.0, 0.0]))
+            .unwrap();
+        assert_eq!(nearest(&col, None), 3);
+        col.put(MAIN_BRANCH_ID, record(5, [0.9, 0.1, 0.0, 0.0]))
+            .unwrap();
+        assert_eq!(nearest(&col, None), 5);
     }
 
     #[test]

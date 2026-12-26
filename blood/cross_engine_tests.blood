@@ -128,7 +128,7 @@ fn segment_exists(dir: str, seg: u64) -> bool needs { std.sys.Fs } fails { blood
 }
 
 /// `main` -> child 1 -> grandchild 2, then optionally a compaction of both parents.
-fn write_branch_stage(dir: str, compact: bool) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+fn write_branch_stage(dir: str, compact: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     clear(dir)?
     let db = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
     let first: Vec<bloodydb.record.Record> = Vec.new()
@@ -211,7 +211,7 @@ fn check_branch_fixture(
     dir: str,
     scratch: str,
     compacted: bool,
-) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     copy_db(dir, scratch)?
     let db = bloodydb.shard.ShardEngine.open(scratch, 0u16, policy())?
     assert_branches(db, compacted)?
@@ -229,7 +229,7 @@ fn check_branch_fixture(
     assert visible(reopened, 2u64)? == "1:1:one;3:3:three;4:5:four b1;5:7:five b2;"
 }
 
-fn write_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+fn write_stage(dir: str, stage: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     clear(dir)?
     let db = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
     let first: Vec<bloodydb.record.Record> = Vec.new()
@@ -266,7 +266,7 @@ fn assert_row(
     assert db.get(0u64, id, .None)? is .Some(r) && r.lsn == lsn && r.text is .Some(t) && t == text
 }
 
-fn assert_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+fn assert_stage(dir: str, stage: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let db = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
     assert_row(db, 1u64, 1u64, "one")?
     if stage == 0u64 {
@@ -285,7 +285,7 @@ fn assert_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails 
     }
 }
 
-fn open_fails(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+fn open_fails(dir: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     try {
         let _ = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
         false
@@ -296,7 +296,7 @@ fn open_fails(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
 
 test "cross engine: Blood writes database fixtures and reads Rust's" {
     provide { std.sys.Host } {
-    provide { std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
         let names: Vec<str> = Vec.new()
         names.push("flush")
@@ -348,7 +348,7 @@ test "cross engine: Blood writes database fixtures and reads Rust's" {
 }
 
 test "cross engine: a segment folder the manifest references must exist" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
         write_stage("/missing", 0u64)?
         bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path("/missing", 0u16, 1u64))?
@@ -357,7 +357,7 @@ test "cross engine: a segment folder the manifest references must exist" {
 }
 
 test "cross engine: legacy segment folders are renamed and new segment IDs do not collide" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
         write_stage("/legacy", 1u64)?
         let first = bloodydb.shard.segment_dir_path("/legacy", 0u16, 1u64)

@@ -38,6 +38,8 @@ flowchart LR
 ## What works today
 
 - Append-only WAL with CRC32 framing and crash recovery, MVCC memtable, TTL.
+- Writes are synced to disk before they return. Library users can opt into buffered writes
+  (`set_durability`): much faster, but a power loss or OS crash can lose recent writes.
 - Immutable `mmap` segment bundles, L0 -> L1 -> L2 compaction, zero-copy branches.
 - Hybrid search: Roaring pre-filter, filtered vector search (exact SIMD / HNSW / ACORN),
   BM25, 1-hop graph boost, reciprocal rank fusion, recency decay.

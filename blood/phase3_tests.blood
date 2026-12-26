@@ -109,7 +109,7 @@ test "phase3: BudgetedWriter enforces MAX_TOKENS ceiling and appends omitted foo
 }
 
 test "phase3: 5-stage HybridCollection fuses vector, BM25, graph boost, decay, and MAX_TOKENS" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 10000i64 })
         let col = bloodydb.query.HybridCollection.open("/hybrid", 0u16, prod_policy(), 4u64)?
 
@@ -157,7 +157,7 @@ test "phase3: 5-stage HybridCollection fuses vector, BM25, graph boost, decay, a
 }
 
 test "phase3: MVCC branch isolation and tombstone shadowing in HybridCollection" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5000i64 })
         let col = bloodydb.query.HybridCollection.open("/hybrid_mvcc", 0u16, prod_policy(), 4u64)?
 

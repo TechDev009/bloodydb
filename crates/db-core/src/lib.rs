@@ -38,5 +38,6 @@ pub use tiering::{
     COLUMNAR_IPC_MAGIC,
 };
 pub use wal::{
-    recover_wal_file, WalFileHeader, WalFrame, WalOp, WalRecoveryReport, WalWriter, WAL_MAGIC,
+    recover_wal_file, Durability, WalFileHeader, WalFrame, WalOp, WalRecoveryReport, WalWriter,
+    WAL_MAGIC,
 };

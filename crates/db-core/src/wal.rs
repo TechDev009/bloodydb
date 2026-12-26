@@ -187,6 +187,18 @@ impl WalFrame {
     }
 }
 
+/// How far a write has got by the time it is acknowledged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// On stable storage.
+    #[default]
+    Full,
+    /// Handed to the operating system and not synced. A write survives a crash of the process, but
+    /// a crash of the operating system or a power loss can lose the most recent ones. Flushed
+    /// segments and manifests are synced all the same.
+    Buffered,
+}
+
 /// Group-commit WAL writer for a single shard.
 pub struct WalWriter<S: StorageIo> {
     io: S,
@@ -194,6 +206,7 @@ pub struct WalWriter<S: StorageIo> {
     write_offset: u64,
     last_lsn: u64,
     staging: Vec<u8>,
+    durability: Durability,
 }
 
 impl<S: StorageIo> WalWriter<S> {
@@ -207,6 +220,7 @@ impl<S: StorageIo> WalWriter<S> {
             write_offset: WAL_HEADER_PADDED_LEN as u64,
             last_lsn: header.base_lsn.saturating_sub(1),
             staging: Vec::with_capacity(64 * 1024),
+            durability: Durability::Full,
         })
     }
 
@@ -218,7 +232,17 @@ impl<S: StorageIo> WalWriter<S> {
             write_offset,
             last_lsn,
             staging: Vec::with_capacity(64 * 1024),
+            durability: Durability::Full,
         }
+    }
+
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
+    }
+
+    /// Puts every frame written so far on stable storage.
+    pub fn sync(&self) -> Result<()> {
+        self.io.sync_file(&self.path)
     }
 
     #[inline]
@@ -247,14 +271,17 @@ impl<S: StorageIo> WalWriter<S> {
         Ok(lsn)
     }
 
-    /// Flushes all staged frames in a single write + `fdatasync`, returning the durable LSN.
+    /// Writes all staged frames in one go and, under [`Durability::Full`], syncs them. Returns the
+    /// last LSN written.
     pub fn commit_batch(&mut self) -> Result<u64> {
         if self.staging.is_empty() {
             return Ok(self.last_lsn);
         }
         self.io
             .write_at(&self.path, self.write_offset, &self.staging)?;
-        self.io.sync_file(&self.path)?;
+        if self.durability == Durability::Full {
+            self.io.sync_file(&self.path)?;
+        }
         self.write_offset += self.staging.len() as u64;
         self.staging.clear();
         Ok(self.last_lsn)
@@ -363,12 +390,66 @@ pub(crate) fn wal_has_frames<S: StorageIo>(io: &S, path: &Path) -> Result<bool> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use super::*;
     use crate::io::MemoryStorageIo;
 
     struct SharedMem(Arc<MemoryStorageIo>);
+
+    /// Counts syncs.
+    struct Counting(Arc<MemoryStorageIo>, Arc<AtomicUsize>);
+
+    impl StorageIo for Counting {
+        fn read_all(&self, path: &Path) -> Result<Vec<u8>> {
+            self.0.read_all(path)
+        }
+        fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<()> {
+            self.0.write_at(path, offset, data)
+        }
+        fn set_len(&self, path: &Path, len: u64) -> Result<()> {
+            self.0.set_len(path, len)
+        }
+        fn sync_file(&self, _path: &Path) -> Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.0.exists(path)
+        }
+    }
+
+    #[test]
+    fn buffered_writes_are_not_synced_until_asked() {
+        let mem = Arc::new(MemoryStorageIo::new());
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let path = PathBuf::from("wal_0_1.log");
+        let hdr = WalFileHeader {
+            version: WAL_VERSION,
+            shard_id: 0,
+            flags: 0,
+            file_seq: 1,
+            base_lsn: 1,
+            created_at_ns: 1,
+        };
+        let io = Counting(Arc::clone(&mem), Arc::clone(&syncs));
+        let mut writer = WalWriter::create(io, path.clone(), hdr).unwrap();
+        let commit = |writer: &mut WalWriter<Counting>| {
+            writer.stage_record(WalOp::Put, 0, b"rec".to_vec()).unwrap();
+            writer.commit_batch().unwrap();
+            syncs.load(Ordering::SeqCst)
+        };
+
+        let created = syncs.load(Ordering::SeqCst);
+        assert_eq!(commit(&mut writer), created + 1);
+        writer.set_durability(Durability::Buffered);
+        assert_eq!(commit(&mut writer), created + 1);
+        writer.sync().unwrap();
+        assert_eq!(syncs.load(Ordering::SeqCst), created + 2);
+        let report = recover_wal_file(&*mem, &path, 0, true).unwrap();
+        assert_eq!(report.last_valid_lsn, 2);
+    }
 
     impl StorageIo for SharedMem {
         fn read_all(&self, path: &Path) -> Result<Vec<u8>> {

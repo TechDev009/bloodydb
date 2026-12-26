@@ -113,7 +113,7 @@ fn make_bench_vec(seed: u64, dim: u64) -> Vec<f32> {
 }
 
 @overflow(wrap)
-fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
     write_line("=== BloodyDB (Blood) Benchmark ===")
     write_line("records=${n_records} dim=${dim} queries=${n_queries}")
 
@@ -222,7 +222,7 @@ fn bench_regime_queries(
     tenant_id: u32,
     dim: u64,
     n_queries: u64,
-) needs { std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
     let q_latencies: Vec<u64> = Vec.with_capacity(n_queries)
     let total_q_ns: u64 = 0u64
     let regime_name = "none"
@@ -265,7 +265,7 @@ fn run_scale_benchmark(
     dim: u64,
     batch_size: u64,
     n_queries: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
     write_line("=== BloodyDB (Blood) Group-Commit + 10k 3-Regime Benchmark ===")
     write_line("records=${n_records} dim=${dim} batch_size=${batch_size} queries=${n_queries}")
 
@@ -509,7 +509,7 @@ fn cmp_record(vectors: Vec<u8>, texts: Vec<str>, i: u64, dim: u64, tenants: u64,
     }
 }
 
-fn cmp_phase(phase: str, data: str, dbdir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError, std.sys.IoError } {
+fn cmp_phase(phase: str, data: str, dbdir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError, std.sys.IoError } {
     let meta = cmp_lines(std.path.join(data, "meta.txt"))?
     let dim = parse_u64_default(meta[0], 0u64)
     let tenants = parse_u64_default(meta[1], 10u64)
@@ -637,7 +637,7 @@ fn join_from(toks: Vec<str>, start_idx: u64) -> str {
 
 /// Batch line protocol over stdin/stdout: reads until EOF, then runs each command in order
 /// against one open `Database`. Not a long-running interactive server.
-fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+fn run_serve_loop(dir: str, num_shards: u16) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
     let db = bloodydb.router.Database.open(dir, num_shards, default_main_policy(), 4u64)?
     write_line("{\"ok\":true,\"event\":\"ready\",\"dir\":${std.json.encode(dir)},\"shards\":${num_shards}}")
 
@@ -743,7 +743,7 @@ fn print_usage() needs { std.sys.Stdio } {
 
 /// Exit status: 0 success, 1 operation failed, 2 usage error.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 0u64 {
             print_usage()

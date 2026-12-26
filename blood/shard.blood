@@ -37,6 +37,7 @@ pub struct ShardEngine {
     pub branches: Map<u64, BranchRuntime>,
     pub next_branch_id: u64,
     pub next_segment_id: u64,
+    pub durability: bloodydb.wal.Durability,
 }
 
 fn manifest_path(root: str, shard_id: u16, branch_id: u64) -> str {
@@ -92,7 +93,7 @@ fn open_segments(
     shard_id: u16,
     refs: Map<u64, bloodydb.manifest.SegmentRef>,
     mut out: Vec<bloodydb.segment.SegmentReader>,
-) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
     let keys = refs.keys_view()
     let sorted: Vec<bloodydb.manifest.SegmentRef> = Vec.with_capacity(keys.len())
     let i: u64 = 0u64
@@ -121,7 +122,7 @@ fn open_branch_runtime(
     root: str,
     shard_id: u16,
     default_policy: bloodydb.record.BranchPolicy,
-) -> BranchRuntime needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> BranchRuntime needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     try {
         std.sys.Fs.make_dir_all(root)?
     } catch {
@@ -225,7 +226,7 @@ pub fn ShardEngine.open(
     root: str,
     shard_id: u16,
     main_policy: bloodydb.record.BranchPolicy,
-) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> ShardEngine needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let main_rt = open_branch_runtime(root, shard_id, main_policy)?
 
     // New IDs must clear everything any branch manifest references.
@@ -279,6 +280,7 @@ pub fn ShardEngine.open(
         branches: move branches,
         next_branch_id: max_branch_id + 1u64,
         next_segment_id: max_seg_id + 1u64,
+        durability: .Full,
     }
 }
 
@@ -431,12 +433,47 @@ pub fn ShardEngine.rotate_wal(
         },
     }
     branch.wal = move new_wal
+    branch.wal.durability = e.durability
     branch.wal_file_seq = next_seq
     e.branches.insert(branch_id, move branch)
     next_seq
 }
 
-/// Durable single-record write to `branch_id`, returning its assigned LSN.
+/// How far a write has got when it is acknowledged, on every branch. The default is `.Full`; going
+/// back to it syncs what was written in the meantime.
+pub fn ShardEngine.set_durability(
+    mut e: ShardEngine,
+    durability: bloodydb.wal.Durability,
+) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    if durability is .Full {
+        e.sync()?
+    }
+    e.durability = durability
+    let ids = e.branch_ids()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if e.branches.remove(ids[i]) is .Some(branch) {
+            branch.wal.durability = e.durability
+            e.branches.insert(ids[i], move branch)
+        }
+        i = i + 1u64
+    }
+}
+
+/// Puts every acknowledged write on stable storage.
+pub fn ShardEngine.sync(e: ShardEngine) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let ids = e.branch_ids()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if e.branches.get_view(ids[i]) is .Some(branch) {
+            branch.wal.sync()?
+        }
+        i = i + 1u64
+    }
+}
+
+/// Single-record write to `branch_id`, durable unless `set_durability` says otherwise, returning
+/// its assigned LSN.
 pub fn ShardEngine.put(
     mut e: ShardEngine,
     branch_id: u64,
@@ -578,7 +615,7 @@ pub fn ShardEngine.create_branch(
     expires_at_ns: u64,
     tombstone_retention_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let needs_flush = match e.branches.get_view(parent_branch_id) {
         .Some(p) => p.memtable.entries.len() > 0u64,
         .None => fail bloodydb.error.DbError.BranchNotFound { branch_id: parent_branch_id },
@@ -663,9 +700,13 @@ pub fn ShardEngine.create_branch(
         },
     }
     e.branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main)
+    rt.wal.durability = e.durability
     e.branches.insert(branch_id, move rt)
     branch_id
 }
+
+/// Frees an encoded segment's buffers.
+fn release_bundle(move bundle: bloodydb.segment.EncodedSegmentBundle) {}
 
 /// Flushes a branch's memtable to an immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`)
 /// and records it durably in the branch's `ADB_BRN1` manifest.
@@ -673,7 +714,7 @@ pub fn ShardEngine.flush_branch_to_segment(
     mut e: ShardEngine,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
         .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
@@ -681,32 +722,22 @@ pub fn ShardEngine.flush_branch_to_segment(
     let seg_id = e.next_segment_id
     e.next_segment_id = e.next_segment_id + 1u64
 
-    let inputs: Vec<bloodydb.segment.SegmentInput> = Vec.with_capacity(branch.memtable.entries.len())
+    let keys: Vec<bloodydb.segment.RowKey> = Vec.with_capacity(branch.memtable.entries.len())
     let i: u64 = 0u64
     while i < branch.memtable.entries.len() {
         match branch.memtable.entries[i] {
             .Put(rec) => {
-                inputs.push(bloodydb.segment.SegmentInput {
-                    record_id: rec.id,
-                    lsn: rec.lsn,
-                    tombstone: false,
-                    record: .Some(rec.clone()),
-                })
+                keys.push(bloodydb.segment.RowKey { record_id: rec.id, lsn: rec.lsn, tombstone: false, at: i })
             },
             .Tombstone { record_id, lsn, .. } => {
-                inputs.push(bloodydb.segment.SegmentInput {
-                    record_id,
-                    lsn,
-                    tombstone: true,
-                    record: .None,
-                })
+                keys.push(bloodydb.segment.RowKey { record_id, lsn, tombstone: true, at: i })
             },
         }
         i = i + 1u64
     }
 
     let bundle = try {
-        bloodydb.segment.encode_segment_bundle(seg_id, level, move inputs)?
+        bloodydb.segment.encode_entries(seg_id, level, move keys, branch.memtable.entries)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -742,6 +773,8 @@ pub fn ShardEngine.flush_branch_to_segment(
         }
         // The rotated WAL exists before the manifest points at it.
         let new_wal = bloodydb.wal.WalWriter.create(next_path, hdr)?
+        // The encoded files are on disk; let go of them before reading them back.
+        release_bundle(move bundle)
         let reader = bloodydb.segment.SegmentReader.open(sdir)?
         let first_seq = branch.manifest.state.wal_file_seq
         branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(sref))?
@@ -768,6 +801,7 @@ pub fn ShardEngine.flush_branch_to_segment(
     branch.own_segments = branch.own_segments + 1u64
     branch.memtable = bloodydb.memtable.Memtable.new()
     branch.wal = move new_wal
+    branch.wal.durability = e.durability
     branch.wal_file_seq = next_seq
     e.branches.insert(branch_id, move branch)
 
@@ -1457,7 +1491,7 @@ fn collect_child_fork_barriers(
 pub fn ShardEngine.compact_branch(
     mut e: ShardEngine,
     branch_id: u64,
-) -> CompactionReport needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> CompactionReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let barriers = collect_child_fork_barriers(e, branch_id, now_ns)
 
@@ -1684,6 +1718,7 @@ pub fn ShardEngine.compact_branch(
             })?
             di = di + 1u64
         }
+        release_bundle(move bundle)
         bloodydb.segment.SegmentReader.open(sdir)?
     } catch {
         err => {

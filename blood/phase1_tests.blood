@@ -202,7 +202,7 @@ test "ADB_BRN1 manifest roundtrip and torn-tail clipping" {
 }
 
 test "ShardEngine: MVCC branching, TTL, destructive guards, segment flush & union GC" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
         let main_pol = bloodydb.record.BranchPolicy {
             branch_id: 0u64,
@@ -340,6 +340,7 @@ test "property: WAL torn-tail crash recovery preserves all acknowledged frames" 
 }
 
 test "property: immutable segment bundle roundtrip preserves records and Roaring attrs" {
+    provide { std.tasks.PoolTasks } {
     verify.property(
         verify.TrialOptions { seed: 1337u64, trials: 30u64, name: "segment_roundtrip" },
     ) { mut t =>
@@ -393,6 +394,7 @@ test "property: immutable segment bundle roundtrip preserves records and Roaring
             _ => false,
         }
     }
+    }
 }
 
 test "property: branch fork and child tombstone visibility never mutate parent" {
@@ -401,7 +403,7 @@ test "property: branch fork and child tombstone visibility never mutate parent" 
     ) { mut t =>
         let pre_count = t.uint_span(1u64, 5u64)
         let del_id = t.uint_span(1u64, pre_count)
-        let ok = provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let ok = provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
             try {
                 let main_pol = bloodydb.record.BranchPolicy {
                     branch_id: 0u64,
@@ -439,7 +441,7 @@ test "property: branch fork and child tombstone visibility never mutate parent" 
 }
 
 test "dst: seeded ShardEngine crash-recovery preserves acknowledged writes across torn tail" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         let main_pol = bloodydb.record.BranchPolicy {
             branch_id: 0u64,
             parent_branch_id: 0u64,
@@ -483,17 +485,26 @@ test "dst: seeded ShardEngine crash-recovery preserves acknowledged writes acros
 test "phase1: blake3 matches the standard library at every tree shape" {
     let all: Vec<u8> = Vec.new()
     let i: u64 = 0u64
-    while i < 70000u64 {
+    while i < 4200000u64 {
         all.push(((i * 31u64 + i / 1000u64) % 251u64).to_u8())
         i = i + 1u64
     }
-    let lengths: [u64; 16] = [
+    let lengths: [u64; 20] = [
         0u64, 1u64, 1023u64, 1024u64, 1025u64, 4096u64, 4097u64, 5120u64,
         8192u64, 8193u64, 12289u64, 16385u64, 32768u64, 49153u64, 65537u64, 70000u64,
+        2097153u64, 3145728u64, 3145729u64, 4200000u64,
     ]
     let k: u64 = 0u64
-    while k < 16u64 {
+    while k < 20u64 {
         let ours = bloodydb.primitives.blake3_hash(all[0u64..lengths[k]])
+        provide { std.tasks.PoolTasks } {
+            let threaded = bloodydb.primitives.blake3_hash_threaded(all[0u64..lengths[k]])
+            let t: u64 = 0u64
+            while t < 32u64 {
+                assert threaded[t] == ours[t]
+                t = t + 1u64
+            }
+        }
         let theirs = std.hash.blake3(all[0u64..lengths[k]])
         let b: u64 = 0u64
         while b < 32u64 {
