@@ -243,7 +243,7 @@ fn write_at_and_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fa
         fail bloodydb.error.DbError.Io { path: path.clone(), msg: "short write" }
     }
     try {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } catch {
         e => fail bloodydb.error.from_io(path, e),
     }
@@ -260,7 +260,7 @@ fn truncate_and_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { blood
     }
     try {
         std.sys.Fs.truncate(fd, new_len)?
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } catch {
         e => fail bloodydb.error.from_io(path, e),
     }
