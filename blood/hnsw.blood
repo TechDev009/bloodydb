@@ -621,6 +621,306 @@ fn link_node(mut idx: VectorIndex, id: u32, level: u64) {
     }
 }
 
+// Building on all cores: each group of nodes searches the graph in parallel, then the edges back
+// are applied one target at a time, also in parallel. The result does not depend on the number of
+// threads.
+
+const GROUP_MAX: u64 = 256u64
+/// Groups smaller than this are not worth handing to other threads.
+const PARALLEL_FROM: u64 = 8u64
+
+struct LayerLinks {
+    pub layer: u64,
+    pub neighbors: Vec<u32>,
+}
+
+struct Links {
+    pub upper: Vec<LayerLinks>,
+    pub layer0: Vec<u32>,
+}
+
+/// An edge back to `source`. Layer 0 is the base layer, `l + 1` is upper layer `l`.
+@derive(Copy)
+struct BackEdge {
+    pub layer: u64,
+    pub target: u32,
+    pub source: u32,
+    pub order: u64,
+}
+
+struct Merged {
+    pub layer: u64,
+    pub target: u32,
+    pub neighbors: Vec<u32>,
+}
+
+/// Chooses the neighbors of `group[at]`, among the graph and the nodes of its group that will be
+/// linked before it.
+fn plan_links(idx: VectorIndex, group: Vec<PendingNode>, at: u64) -> Links {
+    let id = group[at].id
+    let level = group[at].level
+    let q = idx.int8_arena[id.to_u64()]
+    let curr: u32 = idx.entry_point ?? id
+    let top_level = idx.upper_layers.len()
+
+    let l = top_level
+    while l > level {
+        l = l - 1u64
+        curr = greedy_search_upper(idx, q, curr, l)
+    }
+
+    let upper: Vec<LayerLinks> = Vec.new()
+    let ul = if level < top_level { level } else { top_level }
+    while ul > 0u64 {
+        ul = ul - 1u64
+        let neighbors = choose(idx, group, at, curr, .Some(ul))
+        if neighbors.best is .Some(best) {
+            curr = best
+        }
+        upper.push(LayerLinks { layer: ul, neighbors: copy_u32(neighbors.selected) })
+    }
+    let base = choose(idx, group, at, curr, .None)
+    Links { upper: move upper, layer0: copy_u32(base.selected) }
+}
+
+struct Chosen {
+    pub best: Option<u32>,
+    pub selected: Vec<u32>,
+}
+
+fn choose(
+    idx: VectorIndex,
+    group: Vec<PendingNode>,
+    at: u64,
+    entry: u32,
+    layer: Option<u64>,
+) -> Chosen {
+    let q = idx.int8_arena[group[at].id.to_u64()]
+    let candidates = search_layer_unfiltered(idx, q, entry, EF_CONSTRUCTION, layer)
+    let best: Option<u32> = if candidates.is_empty() { .None } else { .Some(candidates[0u64].row_idx) }
+    let p: u64 = 0u64
+    while p < at {
+        // Upper layer `l` holds the nodes above level `l`.
+        let on_layer = match layer {
+            .Some(l) => group[p].level > l,
+            .None => true,
+        }
+        if on_layer {
+            let peer = group[p].id
+            candidates.push(VectorHit { row_idx: peer, score: score_i8(idx, q, peer) })
+        }
+        p = p + 1u64
+    }
+    sort_hits_desc(mut candidates)
+    if candidates.len() > EF_CONSTRUCTION {
+        candidates.truncate(EF_CONSTRUCTION)
+    }
+    Chosen { best, selected: select_diverse(idx, candidates, M_MAX) }
+}
+
+fn copy_u32(v: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// The neighbor list of `edges[from]`'s target once every edge back to it, `edges[from..]` while
+/// the target is the same, has been added.
+fn merge_back(idx: VectorIndex, edges: Vec<BackEdge>, from: u64) -> Merged {
+    let layer = edges[from].layer
+    let target = edges[from].target
+    let max_deg = if layer == 0u64 { M_MAX0 } else { M_MAX }
+    let adj: Vec<u32> = if layer == 0u64 {
+        copy_u32(idx.layer0[target.to_u64()])
+    } else if idx.upper_layers[layer - 1u64].get_view(target) is .Some(nbs) {
+        copy_u32(nbs)
+    } else {
+        Vec.new()
+    }
+    let e = from
+    while e < edges.len() && edges[e].layer == layer && edges[e].target == target {
+        let source = edges[e].source
+        if !vec_contains_u32(adj, source) {
+            adj.push(source)
+            if adj.len() > max_deg {
+                prune_neighbors(idx, target, mut adj, max_deg)
+            }
+        }
+        e = e + 1u64
+    }
+    Merged { layer, target, neighbors: move adj }
+}
+
+fn set_neighbors(mut idx: VectorIndex, layer: u64, node: u32, move neighbors: Vec<u32>) {
+    if layer == 0u64 {
+        idx.layer0[node.to_u64()] = move neighbors
+    } else {
+        let _ = idx.upper_layers[layer - 1u64].insert(node, move neighbors)
+    }
+}
+
+fn link_group(mut idx: VectorIndex, group: Vec<PendingNode>, move plans: Vec<Links>) needs { std.tasks.Tasks } {
+    let back: Vec<BackEdge> = Vec.new()
+    let at: u64 = 0u64
+    for plan in move plans {
+        let id = group[at].id
+        let u: u64 = 0u64
+        while u < plan.upper.len() {
+            let layer = plan.upper[u].layer + 1u64
+            let n: u64 = 0u64
+            while n < plan.upper[u].neighbors.len() {
+                back.push(BackEdge { layer, target: plan.upper[u].neighbors[n], source: id, order: back.len() })
+                n = n + 1u64
+            }
+            set_neighbors(mut idx, layer, id, copy_u32(plan.upper[u].neighbors))
+            u = u + 1u64
+        }
+        let n: u64 = 0u64
+        while n < plan.layer0.len() {
+            back.push(BackEdge { layer: 0u64, target: plan.layer0[n], source: id, order: back.len() })
+            n = n + 1u64
+        }
+        set_neighbors(mut idx, 0u64, id, copy_u32(plan.layer0))
+        at = at + 1u64
+    }
+    // Each target sees its sources in the order they were linked.
+    back.sort_by { (a: BackEdge, b: BackEdge) -> Ordering =>
+        if a.layer != b.layer {
+            a.layer.cmp(b.layer)
+        } else if a.target != b.target {
+            a.target.cmp(b.target)
+        } else {
+            a.order.cmp(b.order)
+        }
+    }
+    let starts: Vec<u64> = Vec.new()
+    let e: u64 = 0u64
+    while e < back.len() {
+        if e == 0u64 || back[e].layer != back[e - 1u64].layer || back[e].target != back[e - 1u64].target {
+            starts.push(e)
+        }
+        e = e + 1u64
+    }
+    let merged: Vec<Merged> = std.tasks.par_map(starts, |from: u64| -> Merged { merge_back(idx, back, from) })
+    for m in move merged {
+        set_neighbors(mut idx, m.layer, m.target, copy_u32(m.neighbors))
+    }
+}
+
+/// Links every pending row of an index that has nothing linked yet, on all cores.
+pub fn VectorIndex.build(mut idx: VectorIndex) needs { std.tasks.Tasks } {
+    if idx.pending.is_empty() || idx.entry_point is .Some(_) {
+        return
+    }
+    let first_id = idx.pending[0u64].id
+    let first_level = idx.pending[0u64].level
+    while idx.upper_layers.len() < first_level {
+        idx.upper_layers.push(Map.new())
+    }
+    idx.entry_point = .Some(first_id)
+    let li: u64 = 0u64
+    while li < first_level {
+        let _ = idx.upper_layers[li].insert(first_id, Vec.new())
+        li = li + 1u64
+    }
+
+    let next: u64 = 1u64
+    let linked: u64 = 1u64
+    while next < idx.pending.len() {
+        // A group may not outgrow the graph it searches.
+        let size = if linked / 4u64 == 0u64 {
+            1u64
+        } else if linked / 4u64 > GROUP_MAX {
+            GROUP_MAX
+        } else {
+            linked / 4u64
+        }
+        let group: Vec<PendingNode> = Vec.with_capacity(size)
+        let positions: Vec<u64> = Vec.with_capacity(size)
+        while group.len() < size && next < idx.pending.len() {
+            let id = idx.pending[next].id
+            let level = idx.pending[next].level
+            while idx.upper_layers.len() < level {
+                idx.upper_layers.push(Map.new())
+            }
+            positions.push(group.len())
+            group.push(PendingNode { id, level })
+            next = next + 1u64
+        }
+        let plans: Vec<Links> = if group.len() < PARALLEL_FROM {
+            let out: Vec<Links> = Vec.with_capacity(group.len())
+            let i: u64 = 0u64
+            while i < group.len() {
+                out.push(plan_links(idx, group, i))
+                i = i + 1u64
+            }
+            move out
+        } else {
+            std.tasks.par_map(positions, |at: u64| -> Links { plan_links(idx, group, at) })
+        }
+        link_group(mut idx, group, move plans)
+        linked = linked + group.len()
+    }
+    idx.pending = Vec.new()
+    idx.unlinked = Set.new()
+}
+
+/// How much of an exact scan's top 10 the graph also returns at the default beam width, using the
+/// rows in `sample` as queries. Some data, such as vectors with no structure at all, cannot be
+/// navigated; this tells the two apart before a graph is relied on.
+pub fn VectorIndex.graph_recall(
+    idx: VectorIndex,
+    sample: Vec<u32>,
+    nodes: bloodydb.primitives.RoaringBitmap,
+) -> f64 needs { std.tasks.Tasks } {
+    let counts: Vec<Recall> = std.tasks.par_map(sample, |id: u32| -> Recall { recall_of(idx, id, nodes) })
+    let found: u64 = 0u64
+    let wanted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < counts.len() {
+        found = found + counts[i].found
+        wanted = wanted + counts[i].wanted
+        i = i + 1u64
+    }
+    if wanted == 0u64 { 1.0f64 } else { found.to_f64() / wanted.to_f64() }
+}
+
+@derive(Copy)
+struct Recall {
+    pub found: u64,
+    pub wanted: u64,
+}
+
+fn recall_of(idx: VectorIndex, id: u32, nodes: bloodydb.primitives.RoaringBitmap) -> Recall {
+    let query = idx.int8_arena[id.to_u64()]
+    // One extra result each, since the query node finds itself.
+    let exact = exact_simd_scan(idx, query, nodes, 11u64)
+    let near = hnsw_filtered_search(idx, query, nodes, 64u64, false)
+    let near_len = if near.len() < 41u64 { near.len() } else { 41u64 }
+    let found: u64 = 0u64
+    let wanted: u64 = 0u64
+    let t: u64 = 0u64
+    while t < exact.len() && wanted < 10u64 {
+        if exact[t].row_idx != id {
+            wanted = wanted + 1u64
+            let n: u64 = 0u64
+            while n < near_len {
+                if near[n].row_idx == exact[t].row_idx {
+                    found = found + 1u64
+                    break
+                }
+                n = n + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    Recall { found, wanted }
+}
+
 fn exact_simd_scan(
     idx: VectorIndex,
     q_i8: bloodydb.quant.QuantizedInt8,
@@ -881,8 +1181,15 @@ pub fn VectorIndex.export_vec_idx(idx: VectorIndex) -> Vec<u8> fails { bloodydb.
 /// appended at `hnsw_off` with a trailing CRC32 checksum, allowing instant zero-rebuild reload.
 pub fn VectorIndex.export_frozen_vec_idx(idx: VectorIndex) -> Vec<u8> fails { bloodydb.error.DbError } {
     let base = idx.export_vec_idx()?
-    let hnsw_off = base.len()
+    let tail = idx.export_hnsw_tail()
+    let out = std.bytes.Bytes.with_capacity(base.len() + tail.len())
+    out.push_bytes(base)
+    out.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move out)
+}
 
+/// The frozen graph section alone, CRC32 included.
+pub fn VectorIndex.export_hnsw_tail(idx: VectorIndex) -> Vec<u8> {
     let tail = std.bytes.Bytes.new()
     // Magic: "HNSW" (4B)
     tail.push_str("HNSW")
@@ -947,10 +1254,7 @@ pub fn VectorIndex.export_frozen_vec_idx(idx: VectorIndex) -> Vec<u8> fails { bl
     let crc = bloodydb.primitives.checksum_crc32(tail.view_of())
     tail.push_u32_le(crc)
 
-    let out = std.bytes.Bytes.with_capacity(hnsw_off + tail.len())
-    out.push_bytes(base)
-    out.push_bytes(tail.view_of())
-    std.bytes.Bytes.into_vec(move out)
+    std.bytes.Bytes.into_vec(move tail)
 }
 
 /// Loads a `VectorIndex` directly from a frozen `vec.idx` (`ADB_VEC1` + `HNSW` CSR tail)

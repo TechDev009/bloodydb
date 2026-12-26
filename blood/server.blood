@@ -142,7 +142,7 @@ pub fn BloodyDbService.open(
     shard_id: u16,
     move contract: AgentContract,
     cdc_ring_capacity: u64,
-) -> BloodyDbService needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> BloodyDbService needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let flags: u32 = 0u32
     if contains_u64(contract.protected_branches, bloodydb.record.MAIN_BRANCH_ID) {
         flags = flags | bloodydb.record.FLAG_PROTECTED_PROD
@@ -255,7 +255,7 @@ pub fn BloodyDbService.create_branch(
     parent_branch_id: u64,
     expires_at_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let ts_ns = std.sys.Clock.now()
     let bid = svc.collection.create_branch(parent_branch_id, expires_at_ns, 0u64, protected_prod)?
     let fork_lsn = svc.collection.shard.durable_lsn(parent_branch_id)?
@@ -267,7 +267,7 @@ pub fn BloodyDbService.create_branch(
 pub fn BloodyDbService.flush(
     mut svc: BloodyDbService,
     branch_id: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     svc.collection.shard.flush_branch_to_segment(branch_id, 0u8)?
 }
 
@@ -312,7 +312,7 @@ pub fn BloodyDbService.poll_ws_frames(
 // CLI Dispatcher (`contract`, `demo`, `usage`)
 // ============================================================================
 
-pub fn run_cli_demo() -> str needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+pub fn run_cli_demo() -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let contract = AgentContract.new(4u64)
     let svc = BloodyDbService.open("/demo", 0u16, move contract, 64u64)?
     let ctx = RequestContext { tenant_id: 1u32, agent_id: 7u32, admin_override: false }
@@ -366,7 +366,7 @@ pub fn run_cli_demo() -> str needs { std.sys.Fs, std.sys.Clock } fails { bloodyd
     "bloodydb-blood demo ok\n  committed_lsn : ${lsn}\n  forked_branch : ${scratch}\n  hybrid_hits   : ${resp.hits.len()}\n  cdc_frames    : ${frames.len()}\n  flushed_seg   : ${seg_id}\n\n${ctx_str}"
 }
 
-pub fn cli_dispatch(cmd: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+pub fn cli_dispatch(cmd: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     if cmd == "contract" {
         AgentContract.new(1536u64).to_json()
     } else if cmd == "demo" {

@@ -93,7 +93,7 @@ fn open_segments(
     shard_id: u16,
     refs: Map<u64, bloodydb.manifest.SegmentRef>,
     mut out: Vec<bloodydb.segment.SegmentReader>,
-) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks, std.sys.Fs } fails { bloodydb.error.DbError } {
     let keys = refs.keys_view()
     let sorted: Vec<bloodydb.manifest.SegmentRef> = Vec.with_capacity(keys.len())
     let i: u64 = 0u64
@@ -122,7 +122,7 @@ fn open_branch_runtime(
     root: str,
     shard_id: u16,
     default_policy: bloodydb.record.BranchPolicy,
-) -> BranchRuntime needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> BranchRuntime needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     try {
         std.sys.Fs.make_dir_all(root)?
     } catch {
@@ -226,7 +226,7 @@ pub fn ShardEngine.open(
     root: str,
     shard_id: u16,
     main_policy: bloodydb.record.BranchPolicy,
-) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> ShardEngine needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let main_rt = open_branch_runtime(root, shard_id, main_policy)?
 
     // New IDs must clear everything any branch manifest references.
@@ -615,7 +615,7 @@ pub fn ShardEngine.create_branch(
     expires_at_ns: u64,
     tombstone_retention_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let needs_flush = match e.branches.get_view(parent_branch_id) {
         .Some(p) => p.memtable.entries.len() > 0u64,
         .None => fail bloodydb.error.DbError.BranchNotFound { branch_id: parent_branch_id },
@@ -711,7 +711,7 @@ pub fn ShardEngine.flush_branch_to_segment(
     mut e: ShardEngine,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
         .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
@@ -1496,7 +1496,7 @@ fn collect_child_fork_barriers(
 pub fn ShardEngine.compact_branch(
     mut e: ShardEngine,
     branch_id: u64,
-) -> CompactionReport needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> CompactionReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let barriers = collect_child_fork_barriers(e, branch_id, now_ns)
 

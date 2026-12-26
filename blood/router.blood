@@ -39,7 +39,7 @@ pub fn Database.open(
     num_shards: u16,
     main_policy: bloodydb.record.BranchPolicy,
     vec_dim: u64,
-) -> Database needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> Database needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let n = if num_shards == 0u16 { 1u16 } else { num_shards }
     let cas = bloodydb.cas.CasStore.open(root)?
     let shards: Vec<bloodydb.query.HybridCollection> = Vec.with_capacity(n.to_u64())
@@ -137,7 +137,7 @@ pub fn Database.create_branch(
     expires_at_ns: u64,
     tombstone_retention_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let created_id: u64 = 0u64
     let s: u64 = 0u64
     while s < db.shards.len() {
@@ -161,7 +161,7 @@ pub fn Database.flush_branch(
     mut db: Database,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let flushed: u64 = 0u64
     let s: u64 = 0u64
     while s < db.shards.len() {
@@ -182,7 +182,7 @@ pub fn Database.flush_branch(
 pub fn Database.compact_branch(
     mut db: Database,
     branch_id: u64,
-) -> ClusterCompactionReport needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> ClusterCompactionReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let shards_compacted: u64 = 0u64
     let total_input_rows: u64 = 0u64
     let total_output_rows: u64 = 0u64

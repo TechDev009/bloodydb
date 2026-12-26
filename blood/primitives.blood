@@ -379,62 +379,7 @@ pub fn blake3_hash(input: [u8]) -> [u8; 32] {
         }
     }
 
-    // Multi-chunk Merkle tree path.
-    let stack: Vec<[u32; 8]> = Vec.new()
-    let chunk_counter: u64 = 0u64
-    let offset: u64 = 0u64
-
-    while input.len() - offset > 4096u64 {
-        let cvs = blake3_chunks4(input, offset, chunk_counter)
-        let k: u64 = 0u64
-        while k < 4u64 {
-            chunk_counter = chunk_counter + 1u64
-            blake3_push_chunk(mut stack, cvs[k], chunk_counter, iv)
-            k = k + 1u64
-        }
-        offset = offset + 4096u64
-    }
-
-    while offset < input.len() {
-        let rem_total = input.len() - offset
-        let chunk_len = if rem_total > 1024u64 { 1024u64 } else { rem_total }
-        let cv = iv
-        let cpos: u64 = 0u64
-        let bidx: u64 = 0u64
-        while cpos < chunk_len {
-            let crem = chunk_len - cpos
-            let take = if crem > 64u64 { 64u64 } else { crem }
-            let flags: u32 = 0u32
-            if bidx == 0u64 { flags = flags | chunk_start_flag }
-            if cpos + take == chunk_len { flags = flags | chunk_end_flag }
-            let words = words_from_block(input, offset + cpos, take)
-            cv = first_8_words(blake3_compress(cv, words, chunk_counter, take.to_u32(), flags))
-            cpos = cpos + take
-            bidx = bidx + 1u64
-        }
-
-        chunk_counter = chunk_counter + 1u64
-        offset = offset + chunk_len
-
-        // Merge completed subtrees unless this is the very last chunk (handled at root).
-        if offset < input.len() {
-            blake3_push_chunk(mut stack, cv, chunk_counter, iv)
-        } else {
-            // Final chunk: fold remaining stack entries into root.
-            let right_cv = cv
-            while stack.len() > 1u64 {
-                let left = stack.pop() ?? iv
-                let pwords = parent_block_words(left, right_cv)
-                right_cv = first_8_words(blake3_compress(iv, pwords, 0u64, 64u32, parent_flag))
-            }
-            let left_root = stack.pop() ?? iv
-            let root_words = parent_block_words(left_root, right_cv)
-            let root_state = blake3_compress(iv, root_words, 0u64, 64u32, parent_flag | root_flag)
-            return words_to_hash32(root_state)
-        }
-    }
-
-    [0u8; 32]
+    blake3_from(input, 0u64, 0u64, Vec.new())
 }
 
 // ============================================================================
@@ -812,4 +757,127 @@ pub fn RoaringBitmap.deserialize(bytes: [u8]) -> Option<RoaringBitmap> {
     } else {
         .None
     }
+}
+
+/// Hashes `input` from `offset` on, `stack` holding the subtrees of everything before it, which is
+/// `chunk_counter` chunks. `offset` is short of the end.
+fn blake3_from(input: [u8], start: u64, chunks: u64, move prefix: Vec<[u32; 8]>) -> [u8; 32] {
+    let stack = move prefix
+    let iv: [u32; 8] = [
+        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+        0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+    ]
+    let chunk_start_flag: u32 = 1u32
+    let chunk_end_flag: u32 = 2u32
+    let parent_flag: u32 = 4u32
+    let root_flag: u32 = 8u32
+    let chunk_counter = chunks
+    let offset = start
+
+    // Multi-chunk Merkle tree path.
+
+    while input.len() - offset > 4096u64 {
+        let cvs = blake3_chunks4(input, offset, chunk_counter)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            chunk_counter = chunk_counter + 1u64
+            blake3_push_chunk(mut stack, cvs[k], chunk_counter, iv)
+            k = k + 1u64
+        }
+        offset = offset + 4096u64
+    }
+
+    while offset < input.len() {
+        let rem_total = input.len() - offset
+        let chunk_len = if rem_total > 1024u64 { 1024u64 } else { rem_total }
+        let cv = iv
+        let cpos: u64 = 0u64
+        let bidx: u64 = 0u64
+        while cpos < chunk_len {
+            let crem = chunk_len - cpos
+            let take = if crem > 64u64 { 64u64 } else { crem }
+            let flags: u32 = 0u32
+            if bidx == 0u64 { flags = flags | chunk_start_flag }
+            if cpos + take == chunk_len { flags = flags | chunk_end_flag }
+            let words = words_from_block(input, offset + cpos, take)
+            cv = first_8_words(blake3_compress(cv, words, chunk_counter, take.to_u32(), flags))
+            cpos = cpos + take
+            bidx = bidx + 1u64
+        }
+
+        chunk_counter = chunk_counter + 1u64
+        offset = offset + chunk_len
+
+        // Merge completed subtrees unless this is the very last chunk (handled at root).
+        if offset < input.len() {
+            blake3_push_chunk(mut stack, cv, chunk_counter, iv)
+        } else {
+            // Final chunk: fold remaining stack entries into root.
+            let right_cv = cv
+            while stack.len() > 1u64 {
+                let left = stack.pop() ?? iv
+                let pwords = parent_block_words(left, right_cv)
+                right_cv = first_8_words(blake3_compress(iv, pwords, 0u64, 64u32, parent_flag))
+            }
+            let left_root = stack.pop() ?? iv
+            let root_words = parent_block_words(left_root, right_cv)
+            let root_state = blake3_compress(iv, root_words, 0u64, 64u32, parent_flag | root_flag)
+            return words_to_hash32(root_state)
+        }
+    }
+
+    [0u8; 32]
+}
+
+/// Chunks in a subtree hashed by one thread: a power of two, so each is a node of the tree.
+const SUBTREE_CHUNKS: u64 = 1024u64
+const SUBTREE_BYTES: u64 = 1048576u64
+
+/// The chaining value of the full subtree starting at chunk `counter`, which is not the whole tree.
+fn blake3_subtree(input: [u8], start: u64, counter: u64) -> [u32; 8] {
+    let iv: [u32; 8] = [
+        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+        0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+    ]
+    let stack: Vec<[u32; 8]> = Vec.new()
+    let done: u64 = 0u64
+    while done < SUBTREE_CHUNKS {
+        let cvs = blake3_chunks4(input, start + done * 1024u64, counter + done)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            done = done + 1u64
+            blake3_push_chunk(mut stack, cvs[k], done, iv)
+            k = k + 1u64
+        }
+    }
+    stack.pop() ?? iv
+}
+
+/// `blake3_hash`, with long inputs spread over all cores.
+pub fn blake3_hash_threaded(input: [u8]) -> [u8; 32] needs { std.tasks.Tasks } {
+    if input.len() <= 2u64 * SUBTREE_BYTES {
+        return blake3_hash(input)
+    }
+    let iv: [u32; 8] = [
+        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+        0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+    ]
+    // The last subtree, full or not, is left for the root.
+    let count = (input.len() - 1u64) / SUBTREE_BYTES
+    let ids: Vec<u64> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        ids.push(i)
+        i = i + 1u64
+    }
+    let cvs: Vec<[u32; 8]> = std.tasks.par_map(ids, |n: u64| -> [u32; 8] {
+        blake3_subtree(input, n * SUBTREE_BYTES, n * SUBTREE_CHUNKS)
+    })
+    let stack: Vec<[u32; 8]> = Vec.new()
+    let k: u64 = 0u64
+    while k < count {
+        blake3_push_chunk(mut stack, cvs[k], k + 1u64, iv)
+        k = k + 1u64
+    }
+    blake3_from(input, count * SUBTREE_BYTES, count * SUBTREE_CHUNKS, move stack)
 }

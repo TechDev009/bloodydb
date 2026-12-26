@@ -90,7 +90,7 @@ test "phase5: CasStore dedup, BLAKE3 corruption detection, and union-based blob 
 }
 
 test "phase5: L0->L1 compaction preserves child fork_lsn snapshots & purges superseded/expired rows" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
         // tombstone_retention_ns = 500
         let engine = bloodydb.shard.ShardEngine.open("/compact_test", 0u16, make_policy(500u64))?
@@ -147,7 +147,7 @@ test "phase5: L0->L1 compaction preserves child fork_lsn snapshots & purges supe
 }
 
 test "phase5: compacting a child keeps an expired record from resurfacing the parent's version" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
         let engine = bloodydb.shard.ShardEngine.open("/ttl_child", 0u16, make_policy(0u64))?
         let _ = engine.put(0u64, make_rec(1u64, 1u32, "parent", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1000u64, 0u64))?
@@ -170,7 +170,7 @@ test "phase5: compacting a child keeps an expired record from resurfacing the pa
 }
 
 test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, compaction & scatter-gather query" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5000i64 })
         let db = bloodydb.router.Database.open("/cluster_test", 4u16, make_policy(0u64), 4u64)?
         assert db.num_shards == 4u16
