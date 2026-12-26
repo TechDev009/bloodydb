@@ -236,6 +236,58 @@ impl VectorIndex {
         first
     }
 
+    /// Like `push_batch`, for rows whose vectors are held elsewhere: they take their row indexes
+    /// and graph levels now, and no quantized copy is made until `fill_batch` provides the vector.
+    /// A row must be filled before a search or a link may reach it.
+    pub fn reserve_batch(&mut self, has_vector: &[bool]) -> u32 {
+        let first = u32::try_from(self.int8_arena.len()).expect("vector arena overflow");
+        u32::try_from(self.int8_arena.len() + has_vector.len()).expect("vector arena overflow");
+        for _ in has_vector {
+            self.int8_arena.push(QuantizedInt8 {
+                scale: 0.0,
+                center: 0.0,
+                dim: 0,
+                sum_q: 0,
+                data: Vec::new(),
+            });
+            self.bin_arena.push(BinaryVec {
+                dim: 0,
+                words: Vec::new(),
+            });
+            self.f16_arena.push(Vec::new());
+            self.layer0.push(Vec::new());
+        }
+        for (id, _) in (first..).zip(has_vector).filter(|(_, has)| **has) {
+            let level = self.sample_level();
+            self.pending.push((id, level));
+            self.unlinked.insert(id);
+        }
+        first
+    }
+
+    /// Quantizes the vectors of rows taken with `reserve_batch`.
+    pub fn fill_batch(&mut self, rows: &[(u32, &[f32])]) {
+        let dim = self.dim;
+        let encode = |&(_, vec): &(u32, &[f32])| {
+            assert_eq!(vec.len(), dim, "vector dimension mismatch");
+            (
+                QuantizedInt8::from_f32(vec),
+                BinaryVec::from_f32(vec),
+                encode_f16_vec(vec),
+            )
+        };
+        let encoded: Vec<_> = if rows.len() < PARALLEL_FROM {
+            rows.iter().map(encode).collect()
+        } else {
+            rows.par_iter().map(encode).collect()
+        };
+        for (&(row, _), (int8, bin, f16_vec)) in rows.iter().zip(encoded) {
+            self.int8_arena[row as usize] = int8;
+            self.bin_arena[row as usize] = bin;
+            self.f16_arena[row as usize] = f16_vec;
+        }
+    }
+
     /// Whether a search over `allowed` would want the graph and some of those rows are not in it.
     pub fn needs_link(&self, allowed: &RoaringBitmap) -> bool {
         allowed.len() > self.exact_scan_threshold && !self.unlinked.is_disjoint(allowed)
@@ -816,6 +868,39 @@ mod tests {
 
     /// Embeddings come in clusters. A graph that links each node only to its closest neighbors
     /// splits into islands on such data, and no beam width can then reach the other ones.
+    #[test]
+    fn filling_reserved_rows_later_gives_the_same_index() {
+        let vectors: Vec<Vec<f32>> = (0..300u32)
+            .map(|i| {
+                (0..16u32)
+                    .map(|d| ((i * 31 + d * 17) % 101) as f32 / 101.0 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let mut eager = VectorIndex::new(16).with_exact_scan_threshold(8);
+        let mut lazy = VectorIndex::new(16).with_exact_scan_threshold(8);
+        let batch: Vec<Option<&[f32]>> = vectors.iter().map(|v| Some(v.as_slice())).collect();
+        eager.push_batch(&batch);
+        lazy.reserve_batch(&vec![true; vectors.len()]);
+        // Filled out of order, as rows become needed.
+        let rows: Vec<(u32, &[f32])> = (0..)
+            .zip(&vectors)
+            .map(|(r, v)| (r, v.as_slice()))
+            .collect();
+        lazy.fill_batch(&rows[150..]);
+        lazy.fill_batch(&rows[..150]);
+
+        let all: RoaringBitmap = (0..300).collect();
+        eager.link_pending(&all);
+        lazy.link_pending(&all);
+        for query in vectors.iter().step_by(37) {
+            assert_eq!(
+                lazy.search_filtered(query, &all, 10, 64).hits,
+                eager.search_filtered(query, &all, 10, 64).hits
+            );
+        }
+    }
+
     #[test]
     fn rows_left_out_of_the_graph_are_still_found_and_can_be_linked_later() {
         let mut rng = 7u64;
