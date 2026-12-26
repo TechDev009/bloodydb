@@ -468,8 +468,8 @@ test "phase6: a fork ignores a torn child manifest header" {
     }
 }
 
-/// A child flush that crashes before removing its old WAL, followed by a drop in the Rust engine,
-/// leaves that WAL with no manifest. `flushes` picks which `file_seq` is left behind.
+/// Databases written by older builds can already hold the WAL of a dropped branch: a child flush
+/// crashed before removing it and the Rust engine's drop skipped it. `flushes` picks its `file_seq`.
 fn assert_fork_ignores_wal_of_dropped_branch(root: str, flushes: u64)
     needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError, std.sys.IoError }
 {
@@ -488,7 +488,7 @@ fn assert_fork_ignores_wal_of_dropped_branch(root: str, flushes: u64)
     let _ = eng.flush_branch_to_segment(dropped, 0u8)?
     std.sys.Fs.write(orphan, bytes)?
 
-    // Blood has no `drop_branch`, so do what Rust's does to these files.
+    // Blood has no `drop_branch`, so do what an older Rust drop did to these files.
     let main = bloodydb.manifest.ManifestLog.open_or_create(
         std.path.join(root, "shard_0_branch_0.manifest"), fork_test_policy())?
     main.append_op(bloodydb.manifest.ManifestOp.DropBranch { branch_id: dropped })?

@@ -2063,8 +2063,8 @@ mod dst_tests {
         });
     }
 
-    /// A child flush that crashes before unlinking its old WAL, followed by a drop, leaves that WAL
-    /// with no manifest. `flushes` picks which `file_seq` is left behind.
+    /// Databases written by older builds can already hold the WAL of a dropped branch: a child flush
+    /// crashed before unlinking it and the drop skipped it. `flushes` picks its `file_seq`.
     fn assert_fork_ignores_wal_of_dropped_branch(flushes: u64) {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(1_000));
@@ -2091,9 +2091,9 @@ mod dst_tests {
         let orphan = engine.wal_file_path(dropped).unwrap().to_path_buf();
         let bytes = io.read_all(&orphan).unwrap();
         engine.flush_memtable(dropped).unwrap();
-        io.write_at(&orphan, 0, &bytes).unwrap();
         engine.drop_branch(dropped).unwrap();
-        assert!(io.exists(&orphan));
+        // `drop_branch` now unlinks it, so put it back as an older build would have left it.
+        io.write_at(&orphan, 0, &bytes).unwrap();
         drop(engine);
 
         let mut engine = open();
