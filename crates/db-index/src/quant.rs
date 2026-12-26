@@ -142,33 +142,14 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
 }
 
-/// Pure-Rust IEEE-754 `f16 -> f32` decoding.
+/// `f16` bits to `f32`, without branches so that loops over it vectorize.
 #[inline]
 pub fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h & 0x8000) << 16;
-    let exp = u32::from((h >> 10) & 0x1F);
-    let frac = u32::from(h & 0x03FF);
-
-    let bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            // Subnormal
-            let mut e = -14i32;
-            let mut m = frac;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(bits)
+    // Multiplying by 2^112 rebiases the exponent and normalizes subnormals in one step.
+    let magnitude = f32::from_bits(u32::from(h & 0x7FFF) << 13) * f32::from_bits(0x7780_0000);
+    // Infinity and NaN need an all-ones exponent.
+    let special = u32::from(h & 0x7C00 == 0x7C00) * 0x7F80_0000;
+    f32::from_bits(magnitude.to_bits() | special | (u32::from(h & 0x8000) << 16))
 }
 
 #[cfg(test)]
