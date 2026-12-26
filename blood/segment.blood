@@ -590,6 +590,32 @@ fn write_file_and_sync(path: str, data: [u8]) needs { std.sys.Fs } fails { blood
     }
 }
 
+/// Removes a segment folder that no manifest references; a missing folder is not an error.
+pub fn remove_segment_bundle(seg_dir: str) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let names: Vec<str> = Vec.new()
+    names.push("records.dat")
+    names.push("meta.roar")
+    names.push("text.bm25")
+    names.push("vec.idx")
+    names.push("graph.csr")
+    names.push("segment.meta")
+    try {
+        if std.sys.Fs.exists(seg_dir)? {
+            let i: u64 = 0u64
+            while i < names.len() {
+                let p = std.path.join(seg_dir, names[i])
+                if std.sys.Fs.exists(p)? {
+                    std.sys.Fs.remove(p)?
+                }
+                i = i + 1u64
+            }
+            std.sys.Fs.remove(seg_dir)?
+        }
+    } catch {
+        e => fail bloodydb.error.from_io(seg_dir, e),
+    }
+}
+
 /// Atomically publishes a segment bundle: writes to `<seg_dir>.tmp/`, fsyncs every file,
 /// writes `segment.meta` last, fsyncs, and atomically renames to `seg_dir`.
 pub fn write_segment_bundle(

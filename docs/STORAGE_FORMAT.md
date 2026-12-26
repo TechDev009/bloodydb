@@ -19,7 +19,7 @@ This specification defines the exact byte-level layouts, alignment rules, checks
 
 ---
 
-## 2. WAL Format (`wal_<shard_id>_<seq>.log`)
+## 2. WAL Format (`wal_<shard_id>_b<branch_id>_<seq>.log`)
 
 WAL files grow as frames are appended. Pre-allocating them (64 MiB, `fallocate` / `ftruncate`) is part of the design and not implemented.
 
@@ -59,9 +59,13 @@ A torn tail write fails `crc32`. A pre-allocated or recycled sector containing a
 
 ---
 
-## 3. Immutable Segment Bundle (`seg_<gen>_<min_lsn>_<max_lsn>/`)
+## 3. Immutable Segment Bundle (`seg_<shard_id>_<segment_id>/`)
 
-Flushes and compactions write all files into `.seg_<gen>.tmp.<pid>/`, `fsync` every file, write `segment.meta` last, `fsync` the directory, atomically `rename()` to the final directory name, and append an `AddSegment` entry to `MANIFEST`.
+Both engines use this directory name, so either can open a database the other wrote. `segment_id` is unique across every branch of a shard.
+
+Flushes and compactions sync every file, write `segment.meta` last, then append `AddSegment` to `MANIFEST`. A directory counts only once `MANIFEST` references it; a referenced directory that is missing fails the open. The Blood engine builds the directory as `seg_<shard_id>_<segment_id>.tmp/` and renames it; the Rust engine writes it in place.
+
+Older Blood builds named it `seg_<segment_id>_<min_lsn>_<max_lsn>/`. Blood renames such directories on first open; the Rust engine cannot open them before that. The rename is one-way: an older Blood build skips renamed segments without an error.
 
 ### 3.1 `segment.meta` (`ADB_SEG1`)
 
@@ -179,16 +183,26 @@ Flat forward/reverse Compressed Sparse Row adjacency arrays (evolution of `fcg`'
 
 ## 4. `MANIFEST` & Crash Recovery State Machine
 
-`MANIFEST` is a small append-only CRC32-framed log (compacted/rotated atomically at 4 MiB) storing authoritative segment transitions (`AddSegment`, `DropSegment`, `CheckpointLsn`).
+Each branch has one `MANIFEST`, `shard_<shard_id>_branch_<branch_id>.manifest`: an append-only CRC32-framed log. Compacting it at 4 MiB is part of the design and not implemented.
+
+| Tag | Record | Payload after the tag |
+| :--- | :--- | :--- |
+| 1 | `AddSegment` | `segment_id: u64, level: u8, min_lsn: u64, max_lsn: u64, record_count: u32` |
+| 2 | `DropSegment` | `segment_id: u64` |
+| 3 | `Checkpoint` | `checkpoint_lsn: u64` |
+| 4 | `WalRotate` | `file_seq: u64, checkpoint_lsn: u64` |
+| 5 | `AddBranch` | `branch_id: u64` (in `main`'s manifest) |
+| 6 | `DropBranch` | `branch_id: u64` (in `main`'s manifest) |
+| 7 | `PinSegment` | as `AddSegment` |
 
 ### Per-Shard Recovery Sequence
 
-1. **Acquire `LOCK` (`flock`):** Prevents split-brain if two processes open the same directory.
-2. **Replay `MANIFEST`:** Scan frames until EOF or first invalid CRC32 (truncating any torn tail). Reconstruct `active_segments` and `checkpoint_lsn`.
-3. **GC Orphans:** Delete all `.seg_*.tmp.*` directories and any `seg_*` directory absent from `active_segments`.
-4. **Validate Active Segments:** Open each `segment.meta` (verify `meta_crc32`), `mmap` companion files via `IndexBacking`, and validate magic bytes + checked section bounds (`< 0.1 ms` per segment).
+1. **Acquire `LOCK` (`flock`):** Not implemented. Do not open one directory from two processes.
+2. **Replay `MANIFEST`:** Scan frames until EOF or first invalid CRC32 (truncating any torn tail). Reconstruct `active_segments`, `checkpoint_lsn` and the current WAL sequence.
+3. **GC Orphans:** Not implemented. Unreferenced `seg_*` directories are left in place and overwritten if their ID is reused.
+4. **Validate Active Segments:** Open every referenced `segment.meta` (verify `meta_crc32`) and its companion files, and validate magic bytes and digests.
 5. **Replay WAL Tail (`lsn > checkpoint_lsn`):**
-   - Open all WAL files whose sequence may contain records above `checkpoint_lsn` in ascending `file_seq` order.
+   - Start at the `file_seq` of the last `WalRotate` (1 if none). Follow `file_seq + 1` for as long as that file holds at least one CRC-valid frame; a header-only file left by an interrupted flush is ignored.
    - Verify each file's 64-byte header `header_crc32`.
    - Scan frames from offset `4096`: verify `crc32`, verify `frame.lsn == expected_lsn` and `frame.prev_lsn == last_lsn`, and apply mutations above `checkpoint_lsn` into a fresh active memtable.
    - **Torn-tail rule:** On first CRC32 failure, broken LSN chain, or zeroed pre-allocated space:
@@ -202,15 +216,14 @@ Flat forward/reverse Compressed Sparse Row adjacency arrays (evolution of `fcg`'
 | :--- | :--- | :--- |
 | **Mid-WAL group commit** | Torn frame at tail of latest WAL | Tail frame fails CRC32 → clipped cleanly; caller never received ACK |
 | **After WAL `fdatasync`, before memtable insert** | Valid frame in WAL, absent from segments | Replayed from WAL into memtable → zero acknowledged writes lost |
-| **Mid-memtable flush** | Incomplete `.seg_*.tmp.<pid>/`, not in `MANIFEST` | Orphan `.tmp` deleted; data safely replayed from WAL |
-| **Mid-compaction** | New L1 written, `MANIFEST` not yet updated | Old L0s remain active in `MANIFEST`; orphan L1 deleted; compaction retries |
-| **Mid-`MANIFEST` rotation** | `.MANIFEST.tmp.<pid>` beside active `MANIFEST` | Active `MANIFEST` preserved; `.tmp` deleted; WAL replays post-checkpoint tail |
+| **Mid-memtable flush** | Incomplete `seg_*` directory, not in `MANIFEST` | Ignored; data replayed from WAL |
+| **Mid-compaction** | New L1 written, `MANIFEST` not yet updated | Old L0s remain active in `MANIFEST`; orphan L1 ignored; compaction retries |
 
 ---
 
 ## 5. Zero-Copy Branch Manifests & Retention-Safe GC
 
-To support instant zero-copy MVCC branching and non-destructive agent guardrails without duplicating data, each branch owns a lightweight manifest (`branch_<branch_id>.manifest`) and isolated delta WAL (`wal_<shard_id>_b<branch_id>_<seq>.log`).
+To support instant zero-copy MVCC branching and non-destructive agent guardrails without duplicating data, each branch owns a lightweight manifest (`shard_<shard_id>_branch_<branch_id>.manifest`) and isolated delta WAL (`wal_<shard_id>_b<branch_id>_<seq>.log`).
 
 ### 5.1 Branch Manifest Header (`ADB_BRN1`, 80 bytes)
 
@@ -227,12 +240,12 @@ To support instant zero-copy MVCC branching and non-destructive agent guardrails
 | `60` | 16 B | `_reserved` | Zeroed |
 | `76` | 4 B | `header_crc32` | CRC32 over bytes `0..76` |
 
-Following the 80-byte header are standard CRC32-framed `MANIFEST` delta records (`AddSegment`, `DropSegment`, `CheckpointLsn`) tracking only segments created on that branch.
+Following the 80-byte header are the `MANIFEST` records from Section 4: the branch's own segments, plus `PinSegment` for parent segments it reads. The Blood engine does not yet reload child branches on open or pin parent segments.
 
 ### 5.2 Branch Read Resolution & GC Invariants
 
 1. **Layered MVCC Lookup:** Reading `(record_id)` on branch `B` at `snapshot_lsn` searches `B`'s memtable and segments first; on miss, it walks up `parent_branch_id` filtering every parent segment by `record.lsn <= B.fork_lsn`. A tombstone in `B` shadows any older parent record without modifying parent files.
-2. **Union-Based Segment GC:** During Step 3 of crash recovery (Orphan GC) and after compaction, a `seg_*` directory may only be unlinked if its `segment_id` is absent from the union of `main` and all non-expired `branch_*.manifest` files and holds zero open reader handles.
+2. **Union-Based Segment GC:** After compaction and branch drop, a `seg_*` directory may only be unlinked if its `segment_id` is absent from the union of `main` and all non-expired `branch_*.manifest` files and holds zero open reader handles.
 3. **Tombstone Purge Floor:** Compaction may physically drop a `Delete` tombstone at `lsn` only when **both** conditions hold:
    - `now_ns - tombstone.created_at_ns >= branch.tombstone_retention_ns`
    - No active child branch has `fork_lsn >= tombstone.lsn`

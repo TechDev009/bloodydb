@@ -43,8 +43,44 @@ fn wal_path(root: str, shard_id: u16, branch_id: u64, file_seq: u64) -> str {
     std.path.join(root, "wal_${shard_id}_b${branch_id}_${file_seq}.log")
 }
 
-pub fn segment_dir_path(root: str, gen: u64, min_lsn: u64, max_lsn: u64) -> str {
-    std.path.join(root, "seg_${gen}_${min_lsn}_${max_lsn}")
+pub fn segment_dir_path(root: str, shard_id: u16, segment_id: u64) -> str {
+    std.path.join(root, "seg_${shard_id}_${segment_id}")
+}
+
+/// Folders written by Blood before the layout matched Rust are named `seg_<id>_<min_lsn>_<max_lsn>`;
+/// they are renamed on first open.
+fn migrate_legacy_segment_dir(
+    root: str,
+    shard_id: u16,
+    sref: bloodydb.manifest.SegmentRef,
+) -> str needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let dir = segment_dir_path(root, shard_id, sref.segment_id)
+    let legacy = std.path.join(root, "seg_${sref.segment_id}_${sref.min_lsn}_${sref.max_lsn}")
+    try {
+        if !std.sys.Fs.exists(dir)? && std.sys.Fs.exists(legacy)? {
+            std.sys.Fs.rename(legacy, dir)?
+        }
+    } catch {
+        e => fail bloodydb.error.from_io(legacy, e),
+    }
+    dir
+}
+
+fn max_segment_id(state: bloodydb.manifest.ManifestState, floor: u64) -> u64 {
+    let max = floor
+    let active = state.active_segments.keys_view()
+    let i: u64 = 0u64
+    while i < active.len() {
+        if active[i] > max { max = active[i] }
+        i = i + 1u64
+    }
+    let pinned = state.pinned_segments.keys_view()
+    let p: u64 = 0u64
+    while p < pinned.len() {
+        if pinned[p] > max { max = pinned[p] }
+        p = p + 1u64
+    }
+    max
 }
 
 fn open_branch_runtime(
@@ -78,36 +114,38 @@ fn open_branch_runtime(
         ri = ri - 1u64
         let sid = sorted_seg_ids[ri]
         if manifest.state.active_segments.get_view(sid) is .Some(sref) {
-            let sdir = segment_dir_path(root, sref.segment_id, sref.min_lsn, sref.max_lsn)
-            let sdir_exists = try { std.sys.Fs.exists(sdir)? } catch { _ => false }
-            if sdir_exists {
-                segments.push(bloodydb.segment.SegmentReader.open(sdir)?)
-            }
+            let sdir = migrate_legacy_segment_dir(root, shard_id, sref)?
+            segments.push(bloodydb.segment.SegmentReader.open(sdir)?)
         }
     }
 
     let memtable = bloodydb.memtable.Memtable.new()
 
-    // Discover sequential rotated WAL files (wal_<shard>_b<branch>_1.log, _2.log, ...)
+    // Replay starts at the manifest's WAL and follows any later ones `rotate_wal` filled.
+    let first_wal_seq = manifest.state.wal_file_seq
+    let wal_base_lsn = manifest.state.wal_base_lsn
     let wal_paths: Vec<str> = Vec.new()
-    let probe_seq: u64 = 1u64
-    while true {
-        let p = wal_path(root, shard_id, policy.branch_id, probe_seq)
-        let exists = try {
-            std.sys.Fs.exists(p)?
-        } catch {
-            e => fail bloodydb.error.from_io(p, e),
+    let active_wal_seq = first_wal_seq
+    let first_path = wal_path(root, shard_id, policy.branch_id, first_wal_seq)
+    let first_exists = try {
+        std.sys.Fs.exists(first_path)?
+    } catch {
+        e => fail bloodydb.error.from_io(first_path, e),
+    }
+    if first_exists {
+        wal_paths.push(move first_path)
+        while true {
+            let p = wal_path(root, shard_id, policy.branch_id, active_wal_seq + 1u64)
+            if !bloodydb.wal.wal_has_frames(p)? {
+                break
+            }
+            wal_paths.push(move p)
+            active_wal_seq = active_wal_seq + 1u64
         }
-        if !exists {
-            break
-        }
-        wal_paths.push(move p)
-        probe_seq = probe_seq + 1u64
     }
 
-    let active_wal_seq: u64 = if wal_paths.len() > 0u64 { wal_paths.len() } else { 1u64 }
     let wal = if wal_paths.len() > 0u64 {
-        let report = bloodydb.wal.recover_wal_sequence(wal_paths, policy.fork_lsn)?
+        let report = bloodydb.wal.recover_wal_sequence(wal_paths, wal_base_lsn - 1u64)?
         let fi: u64 = 0u64
         while fi < report.frames.len() {
             let f_lsn = report.frames[fi].lsn
@@ -142,13 +180,13 @@ fn open_branch_runtime(
         }
         bloodydb.wal.WalWriter.open_at(report.final_path, report.final_valid_end_offset, report.last_valid_lsn)
     } else {
-        let wpath = wal_path(root, shard_id, policy.branch_id, 1u64)
+        let wpath = wal_path(root, shard_id, policy.branch_id, first_wal_seq)
         let hdr = bloodydb.wal.WalFileHeader {
             version: bloodydb.wal.WAL_VERSION,
             shard_id,
             flags: 0u32,
-            file_seq: 1u64,
-            base_lsn: policy.fork_lsn + 1u64,
+            file_seq: first_wal_seq,
+            base_lsn: wal_base_lsn,
             created_at_ns: std.sys.Clock.now(),
         }
         bloodydb.wal.WalWriter.create(wpath, hdr)?
@@ -169,14 +207,37 @@ pub fn ShardEngine.open(
     main_policy: bloodydb.record.BranchPolicy,
 ) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let main_rt = open_branch_runtime(root, shard_id, main_policy)?
+
+    // New IDs must clear everything any branch manifest references, including child branches
+    // this process has not loaded.
+    let max_seg_id = max_segment_id(main_rt.manifest.state, 0u64)
+    let max_branch_id: u64 = 0u64
+    let child_ids = main_rt.manifest.state.active_child_branches.keys_view()
+    let ci: u64 = 0u64
+    while ci < child_ids.len() {
+        let child_id = child_ids[ci]
+        if child_id > max_branch_id { max_branch_id = child_id }
+        let cpath = manifest_path(root, shard_id, child_id)
+        let cexists = try {
+            std.sys.Fs.exists(cpath)?
+        } catch {
+            e => fail bloodydb.error.from_io(cpath, e),
+        }
+        if cexists {
+            let child = bloodydb.manifest.ManifestLog.open_or_create(cpath, main_policy)?
+            max_seg_id = max_segment_id(child.state, max_seg_id)
+        }
+        ci = ci + 1u64
+    }
+
     let branches: Map<u64, BranchRuntime> = Map.new()
     branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main_rt)
     ShardEngine {
         root: root.clone(),
         shard_id,
         branches: move branches,
-        next_branch_id: 1u64,
-        next_segment_id: 1u64,
+        next_branch_id: max_branch_id + 1u64,
+        next_segment_id: max_seg_id + 1u64,
     }
 }
 
@@ -495,6 +556,20 @@ pub fn ShardEngine.create_branch(
         flags,
     }
     let rt = open_branch_runtime(e.root, e.shard_id, policy)?
+    // Registered after the child manifest is durable, so the Rust engine reopens it too.
+    let main = match e.branches.remove(bloodydb.record.MAIN_BRANCH_ID) {
+        .Some(b) => b,
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id: bloodydb.record.MAIN_BRANCH_ID },
+    }
+    try {
+        main.manifest.append_op(bloodydb.manifest.ManifestOp.AddBranch { branch_id })?
+    } catch {
+        err => {
+            e.branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main)
+            fail err
+        },
+    }
+    e.branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main)
     e.branches.insert(branch_id, move rt)
     branch_id
 }
@@ -505,7 +580,7 @@ pub fn ShardEngine.flush_branch_to_segment(
     mut e: ShardEngine,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
         .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
@@ -546,8 +621,24 @@ pub fn ShardEngine.flush_branch_to_segment(
         },
     }
 
-    let sdir = segment_dir_path(e.root, seg_id, bundle.meta.min_lsn, bundle.meta.max_lsn)
-    let write_res = try {
+    let sdir = segment_dir_path(e.root, e.shard_id, seg_id)
+    let checkpoint_lsn = if bundle.meta.max_lsn > branch.wal.last_lsn {
+        bundle.meta.max_lsn
+    } else {
+        branch.wal.last_lsn
+    }
+    let next_seq = branch.wal_file_seq + 1u64
+    let next_path = wal_path(e.root, e.shard_id, branch_id, next_seq)
+    let hdr = bloodydb.wal.WalFileHeader {
+        version: bloodydb.wal.WAL_VERSION,
+        shard_id: e.shard_id,
+        flags: 0u32,
+        file_seq: next_seq,
+        base_lsn: checkpoint_lsn + 1u64,
+        created_at_ns: std.sys.Clock.now(),
+    }
+    let flushed = try {
+        bloodydb.segment.remove_segment_bundle(sdir)?
         bloodydb.segment.write_segment_bundle(sdir, bundle)?
         let sref = bloodydb.manifest.SegmentRef {
             segment_id: seg_id,
@@ -556,8 +647,16 @@ pub fn ShardEngine.flush_branch_to_segment(
             max_lsn: bundle.meta.max_lsn,
             record_count: bundle.meta.record_count,
         }
+        // The rotated WAL exists before the manifest points at it.
+        let new_wal = bloodydb.wal.WalWriter.create(next_path, hdr)?
+        let reader = bloodydb.segment.SegmentReader.open(sdir)?
+        let first_seq = branch.manifest.state.wal_file_seq
         branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(sref))?
-        bloodydb.segment.SegmentReader.open(sdir)?
+        branch.manifest.append_op(bloodydb.manifest.ManifestOp.WalRotate {
+            file_seq: next_seq,
+            checkpoint_lsn,
+        })?
+        (reader, new_wal, first_seq)
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -567,13 +666,30 @@ pub fn ShardEngine.flush_branch_to_segment(
 
     // Prepend newest segment to front (segments checked newest-first)
     let new_segs: Vec<bloodydb.segment.SegmentReader> = Vec.new()
-    new_segs.push(move write_res)
+    let (reader, new_wal, first_seq) = flushed
+    new_segs.push(move reader)
     for existing in move branch.segments {
         new_segs.push(move existing)
     }
     branch.segments = move new_segs
     branch.memtable = bloodydb.memtable.Memtable.new()
+    branch.wal = move new_wal
+    branch.wal_file_seq = next_seq
     e.branches.insert(branch_id, move branch)
+
+    // Superseded WALs are no longer referenced by the manifest.
+    let seq = first_seq
+    while seq < next_seq {
+        let old = wal_path(e.root, e.shard_id, branch_id, seq)
+        try {
+            if std.sys.Fs.exists(old)? {
+                std.sys.Fs.remove(old)?
+            }
+        } catch {
+            err => fail bloodydb.error.from_io(old, err),
+        }
+        seq = seq + 1u64
+    }
     seg_id
 }
 
@@ -1320,8 +1436,9 @@ pub fn ShardEngine.compact_branch(
         },
     }
 
-    let sdir = segment_dir_path(e.root, new_seg_id, bundle.meta.min_lsn, bundle.meta.max_lsn)
+    let sdir = segment_dir_path(e.root, e.shard_id, new_seg_id)
     let l1_reader = try {
+        bloodydb.segment.remove_segment_bundle(sdir)?
         bloodydb.segment.write_segment_bundle(sdir, bundle)?
         let l1_ref = bloodydb.manifest.SegmentRef {
             segment_id: new_seg_id,

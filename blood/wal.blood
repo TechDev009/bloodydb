@@ -390,6 +390,31 @@ pub fn recover_wal_file(
     }
 }
 
+/// Whether `path` holds at least one CRC-valid frame. A WAL after the manifest's `wal_file_seq`
+/// belongs to the replay sequence only if it does: a flush that crashed before `WalRotate` leaves a
+/// header-only file behind, which must be ignored.
+pub fn wal_has_frames(path: str) -> bool needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail bloodydb.error.from_io(path, e),
+    }
+    if !exists {
+        return false
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail bloodydb.error.from_io(path, e),
+    }
+    try {
+        let _ = WalFrame.decode_at(bytes, WAL_HEADER_PADDED_LEN)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
 pub struct WalSequenceRecoveryReport {
     pub frames: Vec<WalFrame>,
     pub final_path: str,

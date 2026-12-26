@@ -161,7 +161,7 @@ pub fn Database.flush_branch(
     mut db: Database,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let flushed: u64 = 0u64
     let s: u64 = 0u64
     while s < db.shards.len() {

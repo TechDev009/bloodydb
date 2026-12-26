@@ -14,7 +14,9 @@ use db_primitives::roaring::RoaringBitmap;
 use crate::memtable::{hash_attr, MemFilter, Memtable};
 use crate::record::{branch_flags, BranchId, BranchPolicy, Record, MAIN_BRANCH_ID};
 use crate::segment::{encode_segment_bundle, write_segment_bundle, SegmentInput, SegmentReader};
-use crate::wal::{recover_wal_file, WalFileHeader, WalOp, WalWriter, WAL_VERSION};
+use crate::wal::{
+    recover_wal_file, wal_has_frames, WalFileHeader, WalFrame, WalOp, WalWriter, WAL_VERSION,
+};
 
 /// Compact binary mutation payload encoded inside WAL frames via `postcard`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +28,8 @@ enum WalPayload {
 struct BranchRuntime<S: StorageIo> {
     manifest: ManifestLog<S>,
     wal: WalWriter<S>,
+    /// Sequence of the WAL `wal` appends to; at or after `MANIFEST`'s `wal_file_seq`.
+    wal_seq: u64,
     memtable: Memtable,
     /// Flushed immutable segments created by this branch, ordered newest-first (`max_lsn` descending).
     segments: Vec<SegmentReader>,
@@ -227,56 +231,36 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             pinned_segments.push(SegmentReader::open(io, &dir)?);
         }
 
-        let wal_file_seq = manifest.state().wal_file_seq;
+        let mut wal_seq = manifest.state().wal_file_seq;
         let wal_base_lsn = manifest.state().wal_base_lsn;
-        let wpath = Self::wal_path(root, shard_id, policy.branch_id, wal_file_seq);
+        let mut wpath = Self::wal_path(root, shard_id, policy.branch_id, wal_seq);
         let mut memtable = Memtable::new();
 
         let wal = if io.exists(&wpath) {
-            let expected_prev_lsn = wal_base_lsn.saturating_sub(1);
-            let report = recover_wal_file(io, &wpath, expected_prev_lsn, true)?;
-            for frame in report.frames {
-                if frame.lsn <= checkpoint_lsn {
-                    continue;
-                }
-                match frame.op {
-                    WalOp::Put => {
-                        let WalPayload::Put(mut rec) = postcard::from_bytes(&frame.payload)
-                            .map_err(|e| DbError::Codec(format!("wal put decode: {e}")))?
-                        else {
-                            return Err(DbError::Codec("wal op/payload mismatch (Put)".to_owned()));
-                        };
-                        rec.lsn = frame.lsn;
-                        memtable.put(*rec);
+            let mut prev_lsn = wal_base_lsn.saturating_sub(1);
+            loop {
+                let next_path = Self::wal_path(root, shard_id, policy.branch_id, wal_seq + 1);
+                let is_final = !wal_has_frames(io, &next_path)?;
+                let report = recover_wal_file(io, &wpath, prev_lsn, is_final)?;
+                prev_lsn = report.last_valid_lsn;
+                for frame in report.frames {
+                    if frame.lsn <= checkpoint_lsn {
+                        continue;
                     }
-                    WalOp::Delete => {
-                        let WalPayload::Delete {
-                            record_id,
-                            created_at_ns,
-                        } = postcard::from_bytes(&frame.payload)
-                            .map_err(|e| DbError::Codec(format!("wal delete decode: {e}")))?
-                        else {
-                            return Err(DbError::Codec(
-                                "wal op/payload mismatch (Delete)".to_owned(),
-                            ));
-                        };
-                        memtable.delete(record_id, frame.lsn, created_at_ns);
-                    }
-                    WalOp::BatchCommit | WalOp::Checkpoint | WalOp::SegCommit => {}
+                    Self::replay_frame(&mut memtable, frame)?;
                 }
+                if is_final {
+                    break WalWriter::open_at(io.clone(), wpath, report.valid_end_offset, prev_lsn);
+                }
+                wal_seq += 1;
+                wpath = next_path;
             }
-            WalWriter::open_at(
-                io.clone(),
-                wpath,
-                report.valid_end_offset,
-                report.last_valid_lsn,
-            )
         } else {
             let hdr = WalFileHeader {
                 version: WAL_VERSION,
                 shard_id,
                 flags: 0,
-                file_seq: wal_file_seq,
+                file_seq: wal_seq,
                 base_lsn: wal_base_lsn,
                 created_at_ns: clock.now_ns(),
             };
@@ -286,10 +270,40 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         Ok(BranchRuntime {
             manifest,
             wal,
+            wal_seq,
             memtable,
             segments,
             pinned_segments,
         })
+    }
+
+    fn replay_frame(memtable: &mut Memtable, frame: WalFrame) -> Result<()> {
+        match frame.op {
+            WalOp::Put => {
+                let WalPayload::Put(mut rec) = postcard::from_bytes(&frame.payload)
+                    .map_err(|e| DbError::Codec(format!("wal put decode: {e}")))?
+                else {
+                    return Err(DbError::Codec("wal op/payload mismatch (Put)".to_owned()));
+                };
+                rec.lsn = frame.lsn;
+                memtable.put(*rec);
+            }
+            WalOp::Delete => {
+                let WalPayload::Delete {
+                    record_id,
+                    created_at_ns,
+                } = postcard::from_bytes(&frame.payload)
+                    .map_err(|e| DbError::Codec(format!("wal delete decode: {e}")))?
+                else {
+                    return Err(DbError::Codec(
+                        "wal op/payload mismatch (Delete)".to_owned(),
+                    ));
+                };
+                memtable.delete(record_id, frame.lsn, created_at_ns);
+            }
+            WalOp::BatchCommit | WalOp::Checkpoint | WalOp::SegCommit => {}
+        }
+        Ok(())
     }
 
     fn ensure_writable(branch: &BranchRuntime<S>) -> Result<()> {
@@ -479,7 +493,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .chain(removed.manifest.state().pinned_segments.keys())
             .copied()
             .collect();
-        let old_wal_path = removed.wal.path().to_path_buf();
+        let old_wal_seqs = removed.manifest.state().wal_file_seq..=removed.wal_seq;
         let old_manifest_path = removed.manifest.path().to_path_buf();
         drop(removed);
 
@@ -487,7 +501,10 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         if let Some(main) = self.branches.get_mut(&MAIN_BRANCH_ID) {
             main.manifest.append(ManifestOp::DropBranch { branch_id })?;
         }
-        self.io.remove_file(&old_wal_path)?;
+        for seq in old_wal_seqs {
+            let path = Self::wal_path(&self.root, self.shard_id, branch_id, seq);
+            self.io.remove_file(&path)?;
+        }
         self.io.remove_file(&old_manifest_path)?;
 
         let referenced = self.union_referenced_segments();
@@ -522,7 +539,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             (
                 branch.memtable.export_latest_entries(),
                 branch.durable_lsn(),
-                branch.manifest.state().wal_file_seq,
+                branch.wal_seq,
             )
         };
         if entries.is_empty() {
@@ -534,6 +551,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
 
         let bundle = encode_segment_bundle(segment_id, 0, entries)?;
         let seg_dir = Self::segment_dir(&self.root, self.shard_id, segment_id);
+        self.io.remove_dir_all(&seg_dir)?;
         write_segment_bundle(&self.io, &seg_dir, &bundle)?;
 
         let seg_ref = SegmentRef {
@@ -559,24 +577,29 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         };
         let new_wal = WalWriter::create(self.io.clone(), new_wal_path, new_wal_hdr)?;
 
-        let old_wal_path = {
+        let old_wal_seqs = {
             let branch = self
                 .branches
                 .get_mut(&branch_id)
                 .ok_or(DbError::BranchNotFound(branch_id))?;
+            let first_wal_seq = branch.manifest.state().wal_file_seq;
             branch.manifest.append(ManifestOp::AddSegment(seg_ref))?;
             branch.manifest.append(ManifestOp::WalRotate {
                 file_seq: next_wal_seq,
                 checkpoint_lsn,
             })?;
-            let old_wal = std::mem::replace(&mut branch.wal, new_wal);
+            branch.wal = new_wal;
+            branch.wal_seq = next_wal_seq;
             branch.segments.insert(0, reader);
             branch.memtable = Memtable::new();
-            old_wal.path().to_path_buf()
+            first_wal_seq..=prev_wal_seq
         };
 
-        // Superseded WAL is no longer referenced by MANIFEST; unlink it to reclaim disk space.
-        self.io.remove_file(&old_wal_path)?;
+        // Superseded WALs are no longer referenced by MANIFEST; unlink them to reclaim disk space.
+        for seq in old_wal_seqs {
+            let path = Self::wal_path(&self.root, self.shard_id, branch_id, seq);
+            self.io.remove_file(&path)?;
+        }
         Ok(Some(seg_ref))
     }
 
@@ -715,6 +738,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             self.next_segment_id += 1;
             let bundle = encode_segment_bundle(new_seg_id, target_level, merged_entries)?;
             let seg_dir = Self::segment_dir(&self.root, self.shard_id, new_seg_id);
+            self.io.remove_dir_all(&seg_dir)?;
             write_segment_bundle(&self.io, &seg_dir, &bundle)?;
             let seg_ref = SegmentRef {
                 segment_id: new_seg_id,

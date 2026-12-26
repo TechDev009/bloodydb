@@ -1,0 +1,197 @@
+// Each engine opens a whole database directory written by the other. Writes
+// `golden_vectors/db_blood/<stage>/`, reads `golden_vectors/db_rust/<stage>/` (written by
+// `crates/db-core/tests/cross_engine.rs`). Both run the same workload.
+namespace bloodydb.cross_engine_tests;
+
+fn policy() -> bloodydb.record.BranchPolicy {
+    bloodydb.record.BranchPolicy {
+        branch_id: bloodydb.record.MAIN_BRANCH_ID,
+        parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
+        fork_lsn: 0u64,
+        created_at_ns: 1000u64,
+        expires_at_ns: 0u64,
+        tombstone_retention_ns: 0u64,
+        flags: bloodydb.record.FLAG_PROTECTED_PROD,
+    }
+}
+
+fn record(id: u64, text: str) -> bloodydb.record.Record {
+    let attrs: Vec<bloodydb.record.AttrEntry> = Vec.new()
+    attrs.push(bloodydb.record.AttrEntry { key_id: 1u32, val: bloodydb.record.AttrVal.Str("agent_mem") })
+    let vec: Vec<f32> = Vec.new()
+    vec.push(1.0f32)
+    vec.push(0.5f32)
+    vec.push(-0.25f32)
+    vec.push(0.0f32)
+    bloodydb.record.Record {
+        id,
+        lsn: 0u64,
+        tenant_id: 3u32,
+        agent_id: 7u32,
+        session_id: 42u64,
+        created_at_ns: 1000u64 + id,
+        expires_at_ns: 0u64,
+        importance: 1.0f32,
+        attrs: move attrs,
+        text: .Some(text.clone()),
+        vector: .Some(move vec),
+        edges: Vec.new(),
+        blob_ref: .None,
+    }
+}
+
+/// Removes a previous run's files so the fixture is exactly what this run writes.
+fn clear(dir: str) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let files: Vec<str> = Vec.new()
+    files.push("shard_0_branch_0.manifest")
+    let seq: u64 = 1u64
+    while seq <= 8u64 {
+        files.push("wal_0_b0_${seq}.log")
+        seq = seq + 1u64
+    }
+    try {
+        let i: u64 = 0u64
+        while i < files.len() {
+            let p = std.path.join(dir, files[i])
+            if std.sys.Fs.exists(p)? {
+                std.sys.Fs.remove(p)?
+            }
+            i = i + 1u64
+        }
+    } catch {
+        e => fail bloodydb.error.from_io(dir, e),
+    }
+    let seg: u64 = 1u64
+    while seg <= 8u64 {
+        bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path(dir, 0u16, seg))?
+        seg = seg + 1u64
+    }
+}
+
+fn write_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    clear(dir)?
+    let db = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
+    let first: Vec<bloodydb.record.Record> = Vec.new()
+    first.push(record(1u64, "one"))
+    first.push(record(2u64, "two"))
+    first.push(record(3u64, "three"))
+    let _ = db.put_batch(0u64, move first)?
+    let _ = db.flush_branch_to_segment(0u64, 0u8)?
+    if stage >= 1u64 {
+        let _ = db.put(0u64, record(2u64, "two v2"))?
+        let _ = db.delete(0u64, 3u64)?
+        let _ = db.put(0u64, record(4u64, "four"))?
+        let _ = db.flush_branch_to_segment(0u64, 0u8)?
+    }
+    if stage >= 2u64 {
+        let _ = db.compact_branch(0u64)?
+        // Compaction leaves superseded folders for the caller; Rust unlinks them.
+        bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path(dir, 0u16, 1u64))?
+        bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path(dir, 0u16, 2u64))?
+    }
+    if stage >= 3u64 {
+        let _ = db.put(0u64, record(5u64, "five"))?
+    }
+    if stage >= 4u64 {
+        let _ = db.rotate_wal(0u64)?
+        let _ = db.put(0u64, record(6u64, "six"))?
+    }
+}
+
+fn assert_row(
+    db: bloodydb.shard.ShardEngine,
+    id: u64,
+    lsn: u64,
+    text: str,
+) needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+    assert db.get(0u64, id, .None)? is .Some(r) && r.lsn == lsn && r.text is .Some(t) && t == text
+}
+
+fn assert_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    let db = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
+    assert_row(db, 1u64, 1u64, "one")?
+    if stage == 0u64 {
+        assert_row(db, 2u64, 2u64, "two")?
+        assert_row(db, 3u64, 3u64, "three")?
+        assert db.get(0u64, 4u64, .None)? is .None
+    } else {
+        assert_row(db, 2u64, 4u64, "two v2")?
+        assert db.get(0u64, 3u64, .None)? is .None
+        assert_row(db, 4u64, 6u64, "four")?
+    }
+    if stage >= 3u64 {
+        assert_row(db, 5u64, 7u64, "five")?
+    } else {
+        assert db.get(0u64, 5u64, .None)? is .None
+    }
+}
+
+fn open_fails(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "cross engine: Blood writes database fixtures and reads Rust's" {
+    provide { std.sys.Host } {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
+        let names: Vec<str> = Vec.new()
+        names.push("flush")
+        names.push("reflush")
+        names.push("compact")
+        names.push("tail")
+        names.push("rotated")
+
+        let stage: u64 = 0u64
+        while stage < names.len() {
+            let name = names[stage]
+            let dir = "../golden_vectors/db_blood/$name"
+            write_stage(dir, stage)?
+            assert_stage(dir, stage)?
+            stage = stage + 1u64
+        }
+
+        // The Rust fixtures are read in place: opening a cleanly closed database writes nothing.
+        if std.sys.Fs.exists("../golden_vectors/db_rust")? {
+            let r: u64 = 0u64
+            while r < 4u64 {
+                let name = names[r]
+                assert_stage("../golden_vectors/db_rust/$name", r)?
+                r = r + 1u64
+            }
+        }
+    }
+    }
+}
+
+test "cross engine: a segment folder the manifest references must exist" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
+        write_stage("/missing", 0u64)?
+        bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path("/missing", 0u16, 1u64))?
+        assert open_fails("/missing")
+    }
+}
+
+test "cross engine: legacy segment folders are renamed and new segment IDs do not collide" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
+        write_stage("/legacy", 1u64)?
+        let first = bloodydb.shard.segment_dir_path("/legacy", 0u16, 1u64)
+        let second = bloodydb.shard.segment_dir_path("/legacy", 0u16, 2u64)
+        std.sys.Fs.rename(first, "/legacy/seg_1_1_3")?
+        std.sys.Fs.rename(second, "/legacy/seg_2_4_6")?
+
+        assert_stage("/legacy", 1u64)?
+        assert std.sys.Fs.exists(first)?
+
+        let db = bloodydb.shard.ShardEngine.open("/legacy", 0u16, policy())?
+        let _ = db.put(0u64, record(7u64, "seven"))?
+        assert db.flush_branch_to_segment(0u64, 0u8)? == 3u64
+        assert_stage("/legacy", 1u64)?
+    }
+}

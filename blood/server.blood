@@ -267,7 +267,7 @@ pub fn BloodyDbService.create_branch(
 pub fn BloodyDbService.flush(
     mut svc: BloodyDbService,
     branch_id: u64,
-) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     svc.collection.shard.flush_branch_to_segment(branch_id, 0u8)?
 }
 

@@ -16,19 +16,33 @@ pub enum ManifestOp {
     AddSegment(SegmentRef),
     DropSegment { segment_id: u64 },
     Checkpoint { checkpoint_lsn: u64 },
+    WalRotate { file_seq: u64, checkpoint_lsn: u64 },
+    AddBranch { branch_id: u64 },
+    DropBranch { branch_id: u64 },
+    PinSegment(SegmentRef),
 }
 
 pub struct ManifestState {
     pub policy: bloodydb.record.BranchPolicy,
     pub active_segments: Map<u64, SegmentRef>,
+    /// Parent segments a child branch holds at its `fork_lsn`.
+    pub pinned_segments: Map<u64, SegmentRef>,
+    /// Child branch IDs, recorded in `main`'s manifest.
+    pub active_child_branches: Map<u64, bool>,
     pub checkpoint_lsn: u64,
+    pub wal_file_seq: u64,
+    pub wal_base_lsn: u64,
 }
 
 pub fn ManifestState.new(policy: bloodydb.record.BranchPolicy) -> ManifestState {
     ManifestState {
         policy,
         active_segments: Map.new(),
+        pinned_segments: Map.new(),
+        active_child_branches: Map.new(),
         checkpoint_lsn: policy.fork_lsn,
+        wal_file_seq: 1u64,
+        wal_base_lsn: policy.fork_lsn + 1u64,
     }
 }
 
@@ -42,11 +56,28 @@ pub fn ManifestState.apply(mut s: ManifestState, op: ManifestOp) {
         },
         .DropSegment { segment_id } => {
             let _ = s.active_segments.remove(segment_id)
+            let _ = s.pinned_segments.remove(segment_id)
         },
         .Checkpoint { checkpoint_lsn } => {
             if checkpoint_lsn > s.checkpoint_lsn {
                 s.checkpoint_lsn = checkpoint_lsn
             }
+        },
+        .WalRotate { file_seq, checkpoint_lsn } => {
+            s.wal_file_seq = file_seq
+            if checkpoint_lsn > s.checkpoint_lsn {
+                s.checkpoint_lsn = checkpoint_lsn
+            }
+            s.wal_base_lsn = checkpoint_lsn + 1u64
+        },
+        .AddBranch { branch_id } => {
+            s.active_child_branches.insert(branch_id, true)
+        },
+        .DropBranch { branch_id } => {
+            let _ = s.active_child_branches.remove(branch_id)
+        },
+        .PinSegment(seg) => {
+            s.pinned_segments.insert(seg.segment_id, seg)
         },
     }
 }
@@ -61,6 +92,12 @@ pub fn union_referenced_segments(states: Vec<ManifestState>) -> Set<u64> {
         while j < keys.len() {
             let _ = referenced.insert(keys[j])
             j = j + 1u64
+        }
+        let pins = states[i].pinned_segments.keys_view()
+        let k: u64 = 0u64
+        while k < pins.len() {
+            let _ = referenced.insert(pins[k])
+            k = k + 1u64
         }
         i = i + 1u64
     }
@@ -133,6 +170,24 @@ pub fn decode_branch_header(bytes: [u8]) -> bloodydb.record.BranchPolicy fails {
     }
 }
 
+fn push_segment_ref(mut out: std.bytes.Bytes, seg: SegmentRef) {
+    out.push_u64_le(seg.segment_id)
+    out.push_byte(seg.level)
+    out.push_u64_le(seg.min_lsn)
+    out.push_u64_le(seg.max_lsn)
+    out.push_u32_le(seg.record_count)
+}
+
+fn read_segment_ref(bytes: [u8], p_off: u64) -> Option<SegmentRef> {
+    .Some(SegmentRef {
+        segment_id: bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?,
+        level: bytes[p_off + 9u64],
+        min_lsn: bloodydb.primitives.read_u64_le(bytes, p_off + 10u64)?,
+        max_lsn: bloodydb.primitives.read_u64_le(bytes, p_off + 18u64)?,
+        record_count: bloodydb.primitives.read_u32_le(bytes, p_off + 26u64)?,
+    })
+}
+
 /// 8-byte aligned CRC32-framed manifest delta op:
 /// `[crc32: u32][payload_len: u32][op_tag: u8][payload...][0..7 pad]`
 pub fn encode_manifest_frame(op: ManifestOp) -> Vec<u8> {
@@ -140,11 +195,7 @@ pub fn encode_manifest_frame(op: ManifestOp) -> Vec<u8> {
     match op {
         .AddSegment(seg) => {
             payload.push_byte(1u8)
-            payload.push_u64_le(seg.segment_id)
-            payload.push_byte(seg.level)
-            payload.push_u64_le(seg.min_lsn)
-            payload.push_u64_le(seg.max_lsn)
-            payload.push_u32_le(seg.record_count)
+            push_segment_ref(mut payload, seg)
         },
         .DropSegment { segment_id } => {
             payload.push_byte(2u8)
@@ -153,6 +204,23 @@ pub fn encode_manifest_frame(op: ManifestOp) -> Vec<u8> {
         .Checkpoint { checkpoint_lsn } => {
             payload.push_byte(3u8)
             payload.push_u64_le(checkpoint_lsn)
+        },
+        .WalRotate { file_seq, checkpoint_lsn } => {
+            payload.push_byte(4u8)
+            payload.push_u64_le(file_seq)
+            payload.push_u64_le(checkpoint_lsn)
+        },
+        .AddBranch { branch_id } => {
+            payload.push_byte(5u8)
+            payload.push_u64_le(branch_id)
+        },
+        .DropBranch { branch_id } => {
+            payload.push_byte(6u8)
+            payload.push_u64_le(branch_id)
+        },
+        .PinSegment(seg) => {
+            payload.push_byte(7u8)
+            push_segment_ref(mut payload, seg)
         },
     }
 
@@ -190,20 +258,25 @@ pub fn decode_manifest_frame(bytes: [u8], offset: u64) -> Option<(ManifestOp, u6
     let p_off = offset + 8u64
     let tag = bytes[p_off]
     if tag == 1u8 && payload_len == 30u64 {
-        let seg = SegmentRef {
-            segment_id: bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?,
-            level: bytes[p_off + 9u64],
-            min_lsn: bloodydb.primitives.read_u64_le(bytes, p_off + 10u64)?,
-            max_lsn: bloodydb.primitives.read_u64_le(bytes, p_off + 18u64)?,
-            record_count: bloodydb.primitives.read_u32_le(bytes, p_off + 26u64)?,
-        }
-        .Some((ManifestOp.AddSegment(seg), next_off))
+        .Some((ManifestOp.AddSegment(read_segment_ref(bytes, p_off)?), next_off))
     } else if tag == 2u8 && payload_len == 9u64 {
         let segment_id = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
         .Some((ManifestOp.DropSegment { segment_id }, next_off))
     } else if tag == 3u8 && payload_len == 9u64 {
         let checkpoint_lsn = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
         .Some((ManifestOp.Checkpoint { checkpoint_lsn }, next_off))
+    } else if tag == 4u8 && payload_len == 17u64 {
+        let file_seq = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        let checkpoint_lsn = bloodydb.primitives.read_u64_le(bytes, p_off + 9u64)?
+        .Some((ManifestOp.WalRotate { file_seq, checkpoint_lsn }, next_off))
+    } else if tag == 5u8 && payload_len == 9u64 {
+        let branch_id = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        .Some((ManifestOp.AddBranch { branch_id }, next_off))
+    } else if tag == 6u8 && payload_len == 9u64 {
+        let branch_id = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        .Some((ManifestOp.DropBranch { branch_id }, next_off))
+    } else if tag == 7u8 && payload_len == 30u64 {
+        .Some((ManifestOp.PinSegment(read_segment_ref(bytes, p_off)?), next_off))
     } else {
         .None
     }
