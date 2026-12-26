@@ -138,9 +138,11 @@ fn unzigzag_i64(z: u64) -> i64 {
 }
 
 fn push_f32_le(mut out: std.bytes.Bytes, x: f32) {
-    let v: Vec<u8> = Vec.with_capacity(4u64)
-    bind.Pack.pack(x, mut v.items)
-    out.push_bytes(v)
+    let bits = std.f32.to_bits(x)
+    out.push_byte((bits & 0xFFu32).to_u8())
+    out.push_byte(((bits >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((bits >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte((bits >> 24u32).to_u8())
 }
 
 fn push_postcard_str(mut out: std.bytes.Bytes, s: str) {

@@ -38,24 +38,9 @@ pub fn read_u64_le(bytes: [u8], off: u64) -> Option<u64> {
 }
 
 /// Computes IEEE 802.3 CRC32 (matches Rust `crc32fast::hash` / `db_primitives::checksum_crc32`).
-@overflow(wrap)
+/// A checksum, not a cryptographic primitive, so the standard library's (hardware) one is used.
 pub fn checksum_crc32(bytes: [u8]) -> u32 {
-    let crc: u32 = 0xFFFFFFFFu32
-    let i: u64 = 0u64
-    while i < bytes.len() {
-        crc = crc ^ bytes[i].to_u32()
-        let bit: u32 = 0u32
-        while bit < 8u32 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xEDB88320u32
-            } else {
-                crc = crc >> 1u32
-            }
-            bit = bit + 1u32
-        }
-        i = i + 1u64
-    }
-    crc ^ 0xFFFFFFFFu32
+    std.hash.crc32(bytes)
 }
 
 /// Lowercased 64-bit FNV-1a hash matching Rust `db_primitives::fnv1a_64_lower`.
