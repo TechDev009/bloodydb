@@ -17,45 +17,50 @@ Add `--uniform` for unstructured vectors. Without `BLOOD_BIN` or `QDRANT_BIN`, t
 
 ## Results, 2026-12-27
 
-BloodyDB `1f7bed7`, Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
+BloodyDB `bf402d2`, Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
 0.1.9, Qdrant 1.21.0. 384 dimensions, clustered unit vectors, top 10, 200 queries. Engines ran one
-after another on a busy shared machine (1-minute load average 12 to 48), so compare orders of
-magnitude, not small gaps.
+after another on a shared machine (1-minute load average 9 to 13), so compare orders of magnitude,
+not small gaps.
 
 ### 10,000 records (p50, ms)
 
 | Query | Rust | Blood | SQLite | LanceDB | Chroma | Qdrant |
 |---|---|---|---|---|---|---|
-| Vector | 0.24 | 0.42 | 4.66 | 3.09 | 0.41 | 0.47 |
-| Vector, one tenant of 10 | 0.20 | 0.40 | 3.44 | 5.12 | 5.09 | 0.39 |
-| Text | 0.08 | 0.15 | 0.16 | 1.08 | - | - |
-| Hybrid | 0.27 | 0.65 | 3.50 | 3.42 | - | - |
-| Cold open | 14 | 83 | 7.2 | 10 | 9.7 | 1264 |
-| Bulk load (s) | 1.04 | 1.59 | 0.34 | 1.14 | 4.00 | 0.39 |
-| Single durable write | 4.16 | 4.79 | 4.84 | 1.83 | 2.86 | 0.26 |
+| Vector | 0.09 | 0.16 | 2.64 | 1.95 | 0.41 | 0.40 |
+| Vector, one tenant of 10 | 0.07 | 0.12 | 2.36 | 3.77 | 4.76 | 0.33 |
+| Text | 0.03 | 0.03 | 0.12 | 0.99 | - | - |
+| Hybrid | 0.11 | 0.21 | 2.98 | 2.57 | - | - |
+| Cold open | 3.6 | 25 | 6.0 | 7.4 | 9.4 | 1245 |
+| Bulk load (s) | 0.26 | 0.59 | 0.23 | 0.57 | 1.92 | 0.37 |
+| Single durable write | 4.02 | 4.03 | 4.06 | 1.49 | 2.53 | 0.25 |
 
 ### 100,000 records (p50, ms)
 
 | Query | Rust | Blood | SQLite | LanceDB | Chroma | Qdrant |
 |---|---|---|---|---|---|---|
-| Vector | 0.35 | 0.75 | 30.69 | 3.38 | 0.52 | 0.98 |
-| Vector, one tenant of 10 | 0.25 | 0.40 | 69.15 | 8.41 | 34.54 | 0.73 |
-| Text | 0.06 | 0.32 | 3.36 | 1.40 | - | - |
-| Hybrid | 0.39 | 1.11 | 59.62 | 4.90 | - | - |
-| Cold open | 21 | 439 | 62 | 64 | 80 | 2608 |
-| Bulk load (s) | 8.65 | 16.91 | 2.08 | 34.11 | 46.55 | 7.70 |
-| Single durable write | 4.04 | 13.01 | 4.83 | 5.63 | 2.67 | 0.28 |
-| Peak memory while loading (MB) | 1842 | 1554 | 240 | 1238 | 676 | 1577 |
+| Vector | 0.32 | 0.69 | 25.43 | 2.46 | 0.53 | 0.80 |
+| Vector, one tenant of 10 | 0.25 | 0.27 | 23.96 | 8.51 | 33.89 | 0.66 |
+| Text | 0.06 | 0.05 | 1.12 | 1.24 | - | - |
+| Hybrid | 0.41 | 0.76 | 28.70 | 3.47 | - | - |
+| Cold open | 20 | 234 | 30 | 31 | 78 | 2490 |
+| Bulk load (s) | 6.66 | 5.70 | 2.03 | 5.56 | 28.18 | 7.58 |
+| Single durable write | 4.06 | 4.02 | 4.14 | 1.48 | 2.67 | 0.30 |
+| Peak memory while loading (MB) | 1840 | 1567 | 239 | 1283 | 771 | 1476 |
 
 `-` means not measured by this harness. Recall@10 was 0.997 or higher for every engine.
 
-Blood's durable write was 4.1 ms in a separate run; the 13 ms above was measured under the heaviest
-load.
+Rust's bulk load varies more than the rest: five further runs took 2.4, 2.4, 2.5, 2.6 and 3.9 s.
+
+### Before a flush
+
+Records that have not been flushed are searched in memory. The vector graph over them is built by the
+first search that needs it, not on insert. Rust, 100,000 unflushed records: the first vector search
+took 752 ms and later ones 13 ms. Flush after a bulk load.
 
 ### Searches between writes
 
-Rust, 100,000 records, 1,000 writes each followed by a vector and a text search. Half the writes
-update an existing record.
+Rust `1f7bed7`, 100,000 records, 1,000 writes each followed by a vector and a text search. Half the
+writes update an existing record.
 
 | p50, ms | First 100 writes | Last 100 writes |
 |---|---|---|
