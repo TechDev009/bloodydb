@@ -235,23 +235,19 @@ pub fn BinaryVec.from_f32(vec: Vec<f32>) -> BinaryVec {
     BinaryVec { dim, words: move words }
 }
 
-/// Exact int8 inner product over 64-byte padded buffers (4x unrolled for LLVM auto-vectorization).
+/// Exact int8 inner product over 64-byte padded buffers, 16 elements per hardware dot product.
 @overflow(wrap)
 pub fn dot_i8(a: Vec<i8>, b: Vec<i8>) -> i32 {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
-    let acc0: i32 = 0i32
-    let acc1: i32 = 0i32
-    let acc2: i32 = 0i32
-    let acc3: i32 = 0i32
+    let acc0 = std.simd.i32x4.splat(0i32)
+    let acc1 = std.simd.i32x4.splat(0i32)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        acc0 = acc0 + (a[i].to_i32() * b[i].to_i32())
-        acc1 = acc1 + (a[i + 1u64].to_i32() * b[i + 1u64].to_i32())
-        acc2 = acc2 + (a[i + 2u64].to_i32() * b[i + 2u64].to_i32())
-        acc3 = acc3 + (a[i + 3u64].to_i32() * b[i + 3u64].to_i32())
-        i = i + 4u64
+    while i + 32u64 <= n {
+        acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load_slice(a, i), std.simd.i8x16.load_slice(b, i))
+        acc1 = std.simd.i8x16.sdot(acc1, std.simd.i8x16.load_slice(a, i + 16u64), std.simd.i8x16.load_slice(b, i + 16u64))
+        i = i + 32u64
     }
-    let acc = (acc0 + acc1) + (acc2 + acc3)
+    let acc = std.simd.i32x4.reduce_add(acc0.wrapping_add(acc1))
     while i < n {
         acc = acc + (a[i].to_i32() * b[i].to_i32())
         i = i + 1u64

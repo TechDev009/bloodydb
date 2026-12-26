@@ -708,7 +708,7 @@ pub fn VecSegmentReader.hamming_distance_bin(
     .Some(dist)
 }
 
-/// Computes asymmetric `int8` inner product directly against `vec.idx` bytes (zero allocation, 4x unrolled).
+/// Computes asymmetric `int8` inner product directly against `vec.idx` bytes (zero allocation).
 @overflow(wrap)
 pub fn VecSegmentReader.approx_dot_int8(
     r: VecSegmentReader,
@@ -728,32 +728,22 @@ pub fn VecSegmentReader.approx_dot_int8(
     let d_center = d_min + 127.0f32 * d_scale
 
     let data_off = base + 8u64
-    let raw0: i32 = 0i32
-    let raw1: i32 = 0i32
-    let raw2: i32 = 0i32
-    let raw3: i32 = 0i32
-    let sum0: i32 = 0i32
-    let sum1: i32 = 0i32
-    let sum2: i32 = 0i32
-    let sum3: i32 = 0i32
-    let j: u64 = 0u64
-    while j + 4u64 <= r.dim {
-        let d0 = r.bytes[data_off + j].to_i8().to_i32()
-        let d1 = r.bytes[data_off + j + 1u64].to_i8().to_i32()
-        let d2 = r.bytes[data_off + j + 2u64].to_i8().to_i32()
-        let d3 = r.bytes[data_off + j + 3u64].to_i8().to_i32()
-        raw0 = raw0 + d0 * q_i8[j].to_i32()
-        raw1 = raw1 + d1 * q_i8[j + 1u64].to_i32()
-        raw2 = raw2 + d2 * q_i8[j + 2u64].to_i32()
-        raw3 = raw3 + d3 * q_i8[j + 3u64].to_i32()
-        sum0 = sum0 + d0
-        sum1 = sum1 + d1
-        sum2 = sum2 + d2
-        sum3 = sum3 + d3
-        j = j + 4u64
+    if data_off + r.dim > r.bytes.len() {
+        return .None
     }
-    let raw_dot = (raw0 + raw1) + (raw2 + raw3)
-    let d_sum = (sum0 + sum1) + (sum2 + sum3)
+    // The same hardware dot product against ones gives the element sum.
+    let ones = std.simd.i8x16.splat(1i8)
+    let raw = std.simd.i32x4.splat(0i32)
+    let sums = std.simd.i32x4.splat(0i32)
+    let j: u64 = 0u64
+    while j + 16u64 <= r.dim {
+        let d = std.simd.i8x16.load(r.bytes, data_off + j)
+        raw = std.simd.i8x16.sdot(raw, d, std.simd.i8x16.load_slice(q_i8, j))
+        sums = std.simd.i8x16.sdot(sums, d, ones)
+        j = j + 16u64
+    }
+    let raw_dot = std.simd.i32x4.reduce_add(raw)
+    let d_sum = std.simd.i32x4.reduce_add(sums)
     while j < r.dim {
         let dj = r.bytes[data_off + j].to_i8().to_i32()
         raw_dot = raw_dot + dj * q_i8[j].to_i32()
