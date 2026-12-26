@@ -502,7 +502,9 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .chain(removed.manifest.state().pinned_segments.keys())
             .copied()
             .collect();
-        let old_wal_seqs = removed.manifest.state().wal_file_seq..=removed.wal_seq;
+        // From 1, not the manifest's `wal_file_seq`: a flush that crashed before unlinking the WAL
+        // it replaced leaves it behind, and a later branch reusing this ID would replay it.
+        let old_wal_seqs = 1..=removed.wal_seq;
         let old_manifest_path = removed.manifest.path().to_path_buf();
         drop(removed);
 
@@ -2059,6 +2061,26 @@ mod dst_tests {
                     .unwrap();
             main.append(ManifestOp::DropBranch { branch_id: child })
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn fork_ignores_wal_left_by_interrupted_flush_of_a_dropped_branch() {
+        assert_fork_ignores_leftover(|engine, io| {
+            let child = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+            engine
+                .put(child, make_record(4, 7, "first".into(), 0))
+                .unwrap();
+            engine.flush_memtable(child).unwrap();
+            engine
+                .put(child, make_record(3, 7, "dropped".into(), 0))
+                .unwrap();
+            let wal2 = engine.wal_file_path(child).unwrap().to_path_buf();
+            let superseded = io.read_all(&wal2).unwrap();
+            engine.flush_memtable(child).unwrap();
+            // Crash before that flush unlinked the WAL it replaced; the branch is dropped later.
+            io.write_at(&wal2, 0, &superseded).unwrap();
+            engine.drop_branch(child).unwrap();
         });
     }
 
