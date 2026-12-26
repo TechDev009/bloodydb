@@ -78,6 +78,10 @@ cd blood
 ```
 
 ```bash
+blood pkg fetch
+```
+
+```bash
 blood test
 ```
 
