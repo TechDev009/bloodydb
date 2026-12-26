@@ -53,6 +53,7 @@ curl -X POST http://127.0.0.1:7420/v1/query -H 'X-Tenant-Id: 1' -d '{"text_query
 ```
 
 `--dim` defaults to 1536. Vectors of any other length are rejected.
+Similarity is the raw inner product, so send unit-length vectors if you want cosine ranking.
 
 ### HTTP routes
 

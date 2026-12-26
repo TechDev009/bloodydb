@@ -330,7 +330,7 @@ fn main() {
         Some("demo") => run_demo(),
         Some("bench") => run_bench(),
         Some("serve") => run_serve(args),
-        _ => {
+        cmd => {
             println!("bloodydb {}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
             println!(
@@ -340,6 +340,10 @@ fn main() {
             println!("  bloodydb bench                                  Run SIMD, ACORN, and 5-stage hybrid micro-benchmarks");
             println!("  bloodydb serve [--addr ADDR] [--data-dir DIR] [--dim N]");
             println!("                  Local HTTP + SSE CDC server (BLOODYDB_TOKEN required beyond loopback)");
+            // A mistyped command must fail scripts; asking for help must not.
+            if !matches!(cmd, None | Some("help" | "--help" | "-h" | "--version")) {
+                std::process::exit(2);
+            }
         }
     }
 }
