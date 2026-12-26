@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Core storage engine: abstracted I/O, CRC-checked group-commit WAL, MVCC records, and branching."
 
 [dependencies]
+rayon.workspace = true
 db-index = { path = "../db-index" }
 db-primitives = { path = "../db-primitives" }
 postcard.workspace = true

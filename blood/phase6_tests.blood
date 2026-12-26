@@ -619,3 +619,62 @@ test "phase6: a cached view answers like a fresh one through writes and flushes"
         assert compared > 200u64
     }
 }
+
+test "phase6: rows stay distinct when some records have no vector" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let col = bloodydb.query.HybridCollection.open("/mixed_rows", 0u16, fork_test_policy(), 4u64)?
+        let plain = fork_test_record(1u64)
+        plain.text = .Some("walnut")
+        plain.vector = .None
+        let _ = col.put(0u64, move plain)?
+        let vectored = fork_test_record(2u64)
+        vectored.text = .Some("acorn")
+        let v: Vec<f32> = Vec.new()
+        v.push(1.0f32)
+        v.push(0.0f32)
+        v.push(0.0f32)
+        v.push(0.0f32)
+        vectored.vector = .Some(move v)
+        let _ = col.put(0u64, move vectored)?
+
+        let q = bloodydb.query.HybridQuery.new(0u64, 4u64)
+        q.text_query = .Some("walnut")
+        let res = col.query(q)?
+        assert res.hits.len() == 1u64
+        assert res.hits[0u64].record.id == 1u64
+    }
+}
+
+test "phase6: rows left out of the graph are still found and can be linked later" {
+    let eager = bloodydb.hnsw.VectorIndex.new(8u64)
+    eager.set_exact_scan_threshold(50u64)
+    let lazy = bloodydb.hnsw.VectorIndex.new(8u64)
+    lazy.set_exact_scan_threshold(50u64)
+    let all = bloodydb.primitives.RoaringBitmap.new()
+    let seed: u64 = 7u64
+    let i: u32 = 0u32
+    while i < 300u32 {
+        let v: Vec<f32> = Vec.new()
+        let d: u64 = 0u64
+        while d < 8u64 {
+            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            v.push((seed >> 40u64).to_f32() / 16777216.0f32 - 0.5f32)
+            d = d + 1u64
+        }
+        let _ = eager.insert(v)?
+        let _ = lazy.push(v)?
+        let _ = all.insert(i)
+        i = i + 1u32
+    }
+    assert lazy.needs_link(all)
+    lazy.link_pending(all)
+    assert !lazy.needs_link(all)
+    let a = eager.export_frozen_vec_idx()?
+    let b = lazy.export_frozen_vec_idx()?
+    assert a.len() == b.len()
+    let k: u64 = 0u64
+    while k < a.len() {
+        assert a[k] == b[k]
+        k = k + 1u64
+    }
+}

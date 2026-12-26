@@ -357,6 +357,37 @@ fn search_segment(
     }
 }
 
+/// The row a record takes. A row has one index in both the vector and the BM25 index, so with
+/// vectors enabled a record without one still takes a graph node.
+fn assign_row(
+    mut index: bloodydb.hnsw.VectorIndex,
+    mut next_row_idx: u32,
+    mut vectorless: Set<u64>,
+    vec_dim: u64,
+    vector: Option<Vec<f32>>,
+) -> u32 fails { bloodydb.error.DbError } {
+    let row: u32 = if vec_dim == 0u64 {
+        next_row_idx
+    } else {
+        match vector {
+            .Some(v) => if v.len() == vec_dim {
+                index.push(v)?
+            } else {
+                let at = index.push_unlinked()
+                let _ = vectorless.insert(at.to_u64())
+                at
+            },
+            .None => {
+                let at = index.push_unlinked()
+                let _ = vectorless.insert(at.to_u64())
+                at
+            },
+        }
+    }
+    next_row_idx = row + 1u32
+    row
+}
+
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
 /// and 1-hop CSR/graph adjacency.
 pub struct HybridCollection {
@@ -367,6 +398,8 @@ pub struct HybridCollection {
     pub version_to_row: Map<u64, u32>,
     pub graph_adj: Map<u64, Vec<GraphAdjEntry>>,
     pub next_row_idx: u32,
+    /// Rows that hold a graph node only to stay aligned; vector search skips them.
+    pub vectorless: Set<u64>,
     pub views: bloodydb.view.ViewCache,
 }
 
@@ -382,6 +415,7 @@ pub fn HybridCollection.open(
     let version_to_row: Map<u64, u32> = Map.new()
     let graph_adj: Map<u64, Vec<GraphAdjEntry>> = Map.new()
     let next_row_idx: u32 = 0u32
+    let vectorless: Set<u64> = Set.new()
 
     // Hydrate only the active WAL-replayed memtables across `main` and active child branches;
     // flushed segments are scored directly on disk via `vec.idx`, `text.bm25`, and `graph.csr`.
@@ -393,27 +427,8 @@ pub fn HybridCollection.open(
             let mi: u64 = 0u64
             while mi < branch.memtable.entries.len() {
                 if branch.memtable.entries[mi] is .Put(rec) {
-                    let row_idx: u32 = match rec.vector {
-                        .Some(v) => {
-                            if vec_dim > 0u64 && v.len() == vec_dim {
-                                let idx = vector_index.insert(v)?
-                                if idx + 1u32 > next_row_idx {
-                                    next_row_idx = idx + 1u32
-                                }
-                                idx
-                            } else {
-                                let idx = next_row_idx
-                                next_row_idx = next_row_idx + 1u32
-                                idx
-                            }
-                        },
-                        .None => {
-                            let idx = next_row_idx
-                            next_row_idx = next_row_idx + 1u32
-                            idx
-                        },
-                    }
-                    if rec.text is .Some(txt) {
+                    let row_idx = assign_row(mut vector_index, mut next_row_idx, mut vectorless, vec_dim, rec.vector)?
+                if rec.text is .Some(txt) {
                         bm25_index.insert(row_idx, txt)
                     }
                     let ej: u64 = 0u64
@@ -439,6 +454,7 @@ pub fn HybridCollection.open(
         version_to_row: move version_to_row,
         graph_adj: move graph_adj,
         next_row_idx,
+        vectorless: move vectorless,
         views: bloodydb.view.ViewCache.new(),
     }
 }
@@ -484,26 +500,7 @@ pub fn HybridCollection.put(
 
     let lsn = col.shard.put(branch_id, move rec)?
 
-    let row_idx: u32 = match vec_opt {
-        .Some(v) => {
-            if col.vec_dim > 0u64 && v.len() == col.vec_dim {
-                let idx = col.vector_index.insert(v)?
-                if idx + 1u32 > col.next_row_idx {
-                    col.next_row_idx = idx + 1u32
-                }
-                idx
-            } else {
-                let idx = col.next_row_idx
-                col.next_row_idx = col.next_row_idx + 1u32
-                idx
-            }
-        },
-        .None => {
-            let idx = col.next_row_idx
-            col.next_row_idx = col.next_row_idx + 1u32
-            idx
-        },
-    }
+    let row_idx = assign_row(mut col.vector_index, mut col.next_row_idx, mut col.vectorless, col.vec_dim, vec_opt)?
 
     if text_opt is .Some(txt) {
         col.bm25_index.insert(row_idx, txt)
@@ -574,26 +571,7 @@ pub fn HybridCollection.put_batch(
     while j < count {
         let rec_id = ids[j]
         let lsn = start_lsn + j
-        let row_idx: u32 = match vecs[j] {
-            .Some(v) => {
-                if col.vec_dim > 0u64 && v.len() == col.vec_dim {
-                    let idx = col.vector_index.insert(v)?
-                    if idx + 1u32 > col.next_row_idx {
-                        col.next_row_idx = idx + 1u32
-                    }
-                    idx
-                } else {
-                    let idx = col.next_row_idx
-                    col.next_row_idx = col.next_row_idx + 1u32
-                    idx
-                }
-            },
-            .None => {
-                let idx = col.next_row_idx
-                col.next_row_idx = col.next_row_idx + 1u32
-                idx
-            },
-        }
+        let row_idx = assign_row(mut col.vector_index, mut col.next_row_idx, mut col.vectorless, col.vec_dim, vecs[j])?
         if texts[j] is .Some(txt) {
             col.bm25_index.insert(row_idx, txt)
         }
@@ -709,8 +687,20 @@ pub fn HybridCollection.query(
     let vec_hits: Vec<PosScore> = Vec.new()
     if q.vector_query is .Some(vq) {
         if col.vec_dim > 0u64 && vq.len() == col.vec_dim {
-            if !allowed_mask.is_empty() && !col.vector_index.is_empty() {
-                let vres = col.vector_index.search_filtered(vq, allowed_mask, candidate_k, q.ef_base)?
+            let with_vector = bloodydb.primitives.RoaringBitmap.new()
+            let rows = allowed_mask.to_vec()
+            let wi: u64 = 0u64
+            while wi < rows.len() {
+                if !col.vectorless.contains(rows[wi].to_u64()) {
+                    let _ = with_vector.insert(rows[wi])
+                }
+                wi = wi + 1u64
+            }
+            if !with_vector.is_empty() && !col.vector_index.is_empty() {
+                if col.vector_index.needs_link(with_vector) {
+                    col.vector_index.link_pending(with_vector)
+                }
+                let vres = col.vector_index.search_filtered(vq, with_vector, candidate_k, q.ef_base)?
                 vector_regime = .Some(vres.regime)
                 let hi: u64 = 0u64
                 while hi < vres.hits.len() {
@@ -794,9 +784,15 @@ pub fn HybridCollection.query(
                 if col.shard.branches.get_view(sb) is .Some(branch) {
                     if sidx < branch.segments.len() {
                         if branch.segments[sidx].bm25 is .Some(bm) {
-                            let smask = col.views.views[at].segments[si].mask.clone()
+                            // With every row visible there is nothing to test postings against.
+                            let smask: Option<bloodydb.primitives.RoaringBitmap> =
+                                if col.views.views[at].segments[si].rows.len() == bm.record_count {
+                                    .None
+                                } else {
+                                    .Some(col.views.views[at].segments[si].mask.clone())
+                                }
                             // Superseded rows are dropped after scoring, so ask for that many more.
-                            let shits = bm.search(tq, .Some(smask), candidate_k + hidden.len())
+                            let shits = bm.search(tq, smask, candidate_k + hidden.len())
                             let shi: u64 = 0u64
                             while shi < shits.len() {
                                 let row = shits[shi].row_idx.to_u64()

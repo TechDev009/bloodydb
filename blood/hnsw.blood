@@ -182,6 +182,11 @@ fn vec_contains_u32(v: Vec<u32>, target: u32) -> bool {
 // VectorIndex: 3-tier quantization + 3-regime filtered HNSW / ACORN executor
 // ============================================================================
 
+pub struct PendingNode {
+    pub id: u32,
+    pub level: u64,
+}
+
 pub struct VectorIndex {
     pub dim: u64,
     pub int8_arena: Vec<bloodydb.quant.QuantizedInt8>,
@@ -190,6 +195,9 @@ pub struct VectorIndex {
     pub layer0: Vec<Vec<u32>>,
     pub upper_layers: Vec<Map<u32, Vec<u32>>>,
     pub entry_point: Option<u32>,
+    /// Stored rows not yet in the graph, in row order.
+    pub pending: Vec<PendingNode>,
+    pub unlinked: Set<u64>,
     pub rng_state: u64,
     pub exact_scan_threshold: u64,
 }
@@ -203,6 +211,8 @@ pub fn VectorIndex.new(dim: u64) -> VectorIndex {
         layer0: Vec.new(),
         upper_layers: Vec.new(),
         entry_point: .None,
+        pending: Vec.new(),
+        unlinked: Set.new(),
         rng_state: 0x243F6A8885A308D3u64,
         exact_scan_threshold: EXACT_SIMD_SCAN_THRESHOLD,
     }
@@ -422,9 +432,12 @@ fn search_layer_unfiltered(
 
 /// Inserts `vec` (assumed L2-normalized for cosine similarity) and returns its dense `row_idx`.
 pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bloodydb.error.DbError } {
-    if vec.len() != idx.dim {
-        fail bloodydb.error.DbError.Codec { msg: "vector dimension mismatch" }
-    }
+    let id = idx.push(vec)?
+    link_rows(mut idx, .None)
+    id
+}
+
+fn store(mut idx: VectorIndex, vec: Vec<f32>) -> u32 {
     let id = idx.int8_arena.len().to_u32()
     let q = bloodydb.quant.QuantizedInt8.from_f32(vec)
     let b = bloodydb.quant.BinaryVec.from_f32(vec)
@@ -434,8 +447,80 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bl
     idx.bin_arena.push(move b)
     idx.f16_arena.push(move f16_v)
     idx.layer0.push(Vec.new())
+    id
+}
 
+/// Like `insert`, but leaves the row out of the graph. Building it is most of the cost of an insert
+/// and a small or short-lived index is only ever scanned, so callers link with `link_pending` once
+/// `needs_link` says a search would use the graph.
+pub fn VectorIndex.push(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bloodydb.error.DbError } {
+    if vec.len() != idx.dim {
+        fail bloodydb.error.DbError.Codec { msg: "vector dimension mismatch" }
+    }
+    let id = store(mut idx, vec)
     let level = sample_level(mut idx)
+    idx.pending.push(PendingNode { id, level })
+    let _ = idx.unlinked.insert(id.to_u64())
+    id
+}
+
+/// Takes the next row index without ever adding it to the graph: for a row that has no vector but
+/// must keep node ids aligned with row indexes.
+pub fn VectorIndex.push_unlinked(mut idx: VectorIndex) -> u32 {
+    let zero: Vec<f32> = Vec.new()
+    while zero.len() < idx.dim {
+        zero.push(0.0f32)
+    }
+    store(mut idx, zero)
+}
+
+fn any_unlinked(idx: VectorIndex, allowed: bloodydb.primitives.RoaringBitmap) -> bool {
+    if idx.unlinked.is_empty() {
+        return false
+    }
+    let rows = allowed.to_vec()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if idx.unlinked.contains(rows[i].to_u64()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether a search over `allowed` would want the graph and some of those rows are not in it.
+pub fn VectorIndex.needs_link(idx: VectorIndex, allowed: bloodydb.primitives.RoaringBitmap) -> bool {
+    allowed.len() > idx.exact_scan_threshold && any_unlinked(idx, allowed)
+}
+
+/// Adds the pending rows that are in `rows` to the graph.
+pub fn VectorIndex.link_pending(mut idx: VectorIndex, rows: bloodydb.primitives.RoaringBitmap) {
+    link_rows(mut idx, .Some(rows.clone()))
+}
+
+fn link_rows(mut idx: VectorIndex, rows: Option<bloodydb.primitives.RoaringBitmap>) {
+    let rest: Vec<PendingNode> = Vec.new()
+    let i: u64 = 0u64
+    while i < idx.pending.len() {
+        let id = idx.pending[i].id
+        let level = idx.pending[i].level
+        i = i + 1u64
+        let wanted = match rows {
+            .Some(r) => r.contains(id),
+            .None => true,
+        }
+        if wanted {
+            let _ = idx.unlinked.remove(id.to_u64())
+            link_node(mut idx, id, level)
+        } else {
+            rest.push(PendingNode { id, level })
+        }
+    }
+    idx.pending = move rest
+}
+
+fn link_node(mut idx: VectorIndex, id: u32, level: u64) {
     while idx.upper_layers.len() < level {
         idx.upper_layers.push(Map.new())
     }
@@ -449,11 +534,11 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bl
                 idx.upper_layers[li].insert(id, Vec.new())
                 li = li + 1u64
             }
-            return id
+            return
         },
     }
 
-    let q_ins = bloodydb.quant.QuantizedInt8.from_f32(vec)
+    let q_ins = idx.int8_arena[id.to_u64()].clone()
     let top_level = idx.upper_layers.len()
 
     // Greedy descent on upper layers above `level`
@@ -534,7 +619,6 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bl
     if level > top_level {
         idx.entry_point = .Some(id)
     }
-    id
 }
 
 fn exact_simd_scan(
@@ -715,7 +799,9 @@ pub fn VectorIndex.search_filtered(
     let rerank_k = k * 4u64
 
     let regime = SearchRegime.ExactSimdScan
-    let prelim: Vec<VectorHit> = if cardinality <= idx.exact_scan_threshold {
+    // Rows missing from the graph could not be found through it, so those are scanned too.
+    let scan = cardinality <= idx.exact_scan_threshold || any_unlinked(idx, allowed_mask)
+    let prelim: Vec<VectorHit> = if scan {
         regime = SearchRegime.ExactSimdScan
         exact_simd_scan(idx, q_i8, allowed_mask, rerank_k)
     } else if selectivity >= ACORN_SELECTIVITY_THRESHOLD {
@@ -1035,6 +1121,8 @@ pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails
         layer0: move layer0,
         upper_layers: move upper_layers,
         entry_point,
+        pending: Vec.new(),
+        unlinked: Set.new(),
         rng_state: 0x243F6A8885A308D3u64,
         exact_scan_threshold: EXACT_SIMD_SCAN_THRESHOLD,
     }

@@ -479,3 +479,27 @@ test "dst: seeded ShardEngine crash-recovery preserves acknowledged writes acros
         }
     }
 }
+
+test "phase1: blake3 matches the standard library at every tree shape" {
+    let all: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 70000u64 {
+        all.push(((i * 31u64 + i / 1000u64) % 251u64).to_u8())
+        i = i + 1u64
+    }
+    let lengths: [u64; 16] = [
+        0u64, 1u64, 1023u64, 1024u64, 1025u64, 4096u64, 4097u64, 5120u64,
+        8192u64, 8193u64, 12289u64, 16385u64, 32768u64, 49153u64, 65537u64, 70000u64,
+    ]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let ours = bloodydb.primitives.blake3_hash(all[0u64..lengths[k]])
+        let theirs = std.hash.blake3(all[0u64..lengths[k]])
+        let b: u64 = 0u64
+        while b < 32u64 {
+            assert ours[b] == theirs[b]
+            b = b + 1u64
+        }
+        k = k + 1u64
+    }
+}

@@ -4,6 +4,7 @@
 //! Matches the exact byte layouts in `docs/STORAGE_FORMAT.md`. All multi-byte integers are
 //! little-endian and decoded via bounds-checked helpers (zero `unsafe`).
 
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -241,7 +242,10 @@ pub fn encode_segment_bundle(
     let has_text = entries
         .iter()
         .any(|e| e.record.as_ref().and_then(|r| r.text.as_ref()).is_some());
-    let bm25_bytes = if has_text {
+    let encode_bm25 = || -> Result<Option<Vec<u8>>> {
+        if !has_text {
+            return Ok(None);
+        }
         let mut doc_lens = Vec::with_capacity(record_count);
         let mut postings_map: BTreeMap<u64, Vec<(u32, u16)>> = BTreeMap::new();
         for (idx, entry) in entries.iter().enumerate() {
@@ -266,9 +270,7 @@ pub fn encode_segment_bundle(
                 doc_lens.push(0);
             }
         }
-        Some(encode_bm25_file(&doc_lens, &postings_map)?)
-    } else {
-        None
+        Ok(Some(encode_bm25_file(&doc_lens, &postings_map)?))
     };
 
     let vec_dim = entries
@@ -276,11 +278,14 @@ pub fn encode_segment_bundle(
         .filter_map(|e| e.record.as_ref().and_then(|r| r.vector.as_ref()))
         .find(|v| !v.is_empty())
         .map_or(0, Vec::len);
-    let vec_bytes = if vec_dim > 0 {
+    let encode_vec = || -> Result<Option<Vec<u8>>> {
+        if vec_dim == 0 {
+            return Ok(None);
+        }
         let dim_u16 = u16::try_from(vec_dim)
             .map_err(|_| DbError::Codec("vector dim overflows u16".into()))?;
         let rows: Vec<VecRowInput> = entries
-            .iter()
+            .par_iter()
             .map(|e| {
                 let v = e.record.as_ref().and_then(|r| r.vector.as_deref());
                 VecRowInput::from_f32_slice(v, vec_dim)
@@ -291,10 +296,10 @@ pub fn encode_segment_bundle(
         if let Some(graph) = encode_graph(&entries, vec_dim) {
             bytes.extend_from_slice(&graph);
         }
-        Some(bytes)
-    } else {
-        None
+        Ok(Some(bytes))
     };
+    let (bm25_bytes, vec_bytes) = rayon::join(encode_bm25, encode_vec);
+    let (bm25_bytes, vec_bytes) = (bm25_bytes?, vec_bytes?);
 
     let has_edges = entries
         .iter()
