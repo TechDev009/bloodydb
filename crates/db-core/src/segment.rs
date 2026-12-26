@@ -410,17 +410,11 @@ fn encode_graph(entries: &[SegmentInput], dim: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut index = VectorIndex::new(dim);
-    let mut linked = RoaringBitmap::new();
-    for vector in vectors {
-        match vector {
-            Some(v) => {
-                linked.insert(index.insert(v));
-            }
-            None => {
-                index.insert_unlinked();
-            }
-        }
-    }
+    let first = index.insert_batch(&vectors);
+    let linked: RoaringBitmap = (first..)
+        .zip(&vectors)
+        .filter_map(|(row, v)| v.map(|_| row))
+        .collect();
     let sample: Vec<u32> = linked.iter().step_by(count / GRAPH_SAMPLE).collect();
     (index.graph_recall(&sample, &linked) >= GRAPH_MIN_RECALL)
         .then(|| index.export_frozen_hnsw_tail())

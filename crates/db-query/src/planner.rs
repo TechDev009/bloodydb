@@ -128,6 +128,8 @@ pub struct HybridCollection<S: StorageIo + Clone, C: Clock> {
     /// Forward/reverse 1-hop graph weights: `source_id -> Vec<(neighbor_id, weight)>`.
     graph_adj: HashMap<u64, Vec<(u64, f32)>>,
     next_row_idx: u32,
+    /// Rows that hold a graph node only to stay aligned; vector search skips them.
+    vectorless: RoaringBitmap,
     views: ViewCache,
 }
 
@@ -151,6 +153,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
             version_to_row: HashMap::new(),
             graph_adj: HashMap::new(),
             next_row_idx: 0,
+            vectorless: RoaringBitmap::new(),
             views: ViewCache::default(),
         };
         // Hydrate ONLY the WAL-replayed active memtables (across `main` and active child branches)
@@ -163,9 +166,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 .into_iter()
                 .cloned()
                 .collect();
-            for rec in &existing {
-                col.index_record(rec);
-            }
+            col.index_records(&existing);
         }
         Ok(col)
     }
@@ -183,49 +184,52 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         &mut self.shard
     }
 
-    fn index_record(&mut self, record: &Record) {
-        if self.version_to_row.contains_key(&(record.id, record.lsn)) {
-            return;
-        }
-        let row_idx = if let Some(vec) = &record.vector {
-            if self.vec_dim > 0 && vec.len() == self.vec_dim {
-                let idx = self.vector_index.insert(vec);
-                self.next_row_idx = self.next_row_idx.max(idx + 1);
-                idx
-            } else {
-                let idx = self.next_row_idx;
-                self.next_row_idx += 1;
-                idx
-            }
+    /// Adds records to the in-memory indexes. A row has one index in both the vector and the BM25
+    /// index, so with vectors enabled a record without one still takes a graph node.
+    fn index_records<'a>(&mut self, records: impl IntoIterator<Item = &'a Record>) {
+        let new: Vec<&Record> = records
+            .into_iter()
+            .filter(|r| !self.version_to_row.contains_key(&(r.id, r.lsn)))
+            .collect();
+        let first = if self.vec_dim > 0 {
+            let vectors: Vec<Option<&[f32]>> = new
+                .iter()
+                .map(|r| r.vector.as_deref().filter(|v| v.len() == self.vec_dim))
+                .collect();
+            let first = self.vector_index.insert_batch(&vectors);
+            let without = (first..).zip(&vectors).filter(|(_, v)| v.is_none());
+            self.vectorless.extend(without.map(|(row, _)| row));
+            first
         } else {
-            let idx = self.next_row_idx;
-            self.next_row_idx += 1;
-            idx
+            self.next_row_idx
         };
 
-        if let Some(txt) = &record.text {
-            self.bm25_index.insert(row_idx, txt);
-        }
+        for (row_idx, record) in (first..).zip(new) {
+            self.next_row_idx = row_idx + 1;
+            if let Some(txt) = &record.text {
+                self.bm25_index.insert(row_idx, txt);
+            }
 
-        for edge in &record.edges {
-            self.graph_adj
-                .entry(record.id)
-                .or_default()
-                .push((edge.target_id, edge.weight));
-            self.graph_adj
-                .entry(edge.target_id)
-                .or_default()
-                .push((record.id, edge.weight));
-        }
+            for edge in &record.edges {
+                self.graph_adj
+                    .entry(record.id)
+                    .or_default()
+                    .push((edge.target_id, edge.weight));
+                self.graph_adj
+                    .entry(edge.target_id)
+                    .or_default()
+                    .push((record.id, edge.weight));
+            }
 
-        self.version_to_row.insert((record.id, record.lsn), row_idx);
+            self.version_to_row.insert((record.id, record.lsn), row_idx);
+        }
     }
 
     /// Durably writes `record` to `branch_id` and updates vector, BM25, and graph indexes.
     pub fn put(&mut self, branch_id: BranchId, mut record: Record) -> Result<u64> {
         let lsn = self.shard.put(branch_id, record.clone())?;
         record.lsn = lsn;
-        self.index_record(&record);
+        self.index_records([&record]);
         Ok(lsn)
     }
 
@@ -239,8 +243,8 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         let start_lsn = end_lsn + 1 - (records.len() as u64);
         for (idx, rec) in records.iter_mut().enumerate() {
             rec.lsn = start_lsn + (idx as u64);
-            self.index_record(rec);
         }
+        self.index_records(&records);
         Ok(end_lsn)
     }
 
@@ -300,13 +304,11 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
         let mut vec_hits: Vec<(usize, f32)> = Vec::new();
         if let Some(vq) = &q.vector_query {
             if self.vec_dim > 0 && vq.len() == self.vec_dim {
-                if !mem_allowed_mask.is_empty() && !self.vector_index.is_empty() {
-                    let res = self.vector_index.search_filtered(
-                        vq,
-                        &mem_allowed_mask,
-                        candidate_k,
-                        q.ef_base,
-                    );
+                let with_vector = &mem_allowed_mask - &self.vectorless;
+                if !with_vector.is_empty() && !self.vector_index.is_empty() {
+                    let res =
+                        self.vector_index
+                            .search_filtered(vq, &with_vector, candidate_k, q.ef_base);
                     vector_regime = Some(res.regime);
                     for (row_idx, score) in res.hits {
                         if let Some(pos) = position(&mem_row_to_pos, row_idx) {
@@ -906,6 +908,63 @@ mod tests {
             compared += usize::from(!cached.is_empty());
         }
         assert!(compared > 300, "only {compared} non-empty answers");
+    }
+
+    #[test]
+    fn memtable_rows_stay_distinct_when_some_records_have_no_vector() {
+        let mut col = HybridCollection::open(
+            Arc::new(MemoryStorageIo::new()),
+            Arc::new(MockClock::new(1_000)),
+            std::path::PathBuf::from("/mixed"),
+            0,
+            prod_policy(),
+            4,
+        )
+        .unwrap();
+        let record = |id: u64, text: &str, vector: Option<Vec<f32>>| Record {
+            id,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: 1,
+            session_id: 1,
+            created_at_ns: 1,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: Default::default(),
+            text: Some(text.into()),
+            vector,
+            edges: Default::default(),
+            blob_ref: None,
+        };
+        let east = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        col.put(MAIN_BRANCH_ID, record(1, "apple", east.clone()))
+            .unwrap();
+        col.put(MAIN_BRANCH_ID, record(2, "zebra", None)).unwrap();
+        col.put_batch(
+            MAIN_BRANCH_ID,
+            vec![record(3, "yak", east.clone()), record(4, "emu", None)],
+        )
+        .unwrap();
+
+        let ids = |q: &HybridQuery| -> Vec<u64> {
+            let mut ids: Vec<u64> = col
+                .query(q)
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| h.record.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        for (word, id) in [("apple", 1), ("zebra", 2), ("yak", 3), ("emu", 4)] {
+            let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
+            q.text_query = Some(word.into());
+            assert_eq!(ids(&q), [id], "{word}");
+        }
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
+        q.vector_query = east;
+        assert_eq!(ids(&q), [1, 3]);
     }
 
     #[test]
