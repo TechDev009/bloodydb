@@ -27,9 +27,9 @@ pub use manifest::{
 pub use memtable::{hash_attr, MemEntry, MemFilter, Memtable};
 pub use record::{branch_flags, AttrVal, BranchId, BranchPolicy, Edge, Record, MAIN_BRANCH_ID};
 pub use segment::{
-    decode_segment_meta, encode_segment_bundle, encode_segment_meta, write_segment_bundle,
-    EncodedSegmentBundle, RowMeta, SegmentFileEntry, SegmentInput, SegmentMeta, SegmentReader,
-    RECORDS_MAGIC, ROARING_MAGIC, SEG_META_MAGIC,
+    decode_segment_meta, encode_segment_bundle, encode_segment_meta, write_segment,
+    write_segment_bundle, EncodedSegmentBundle, RowMeta, SegmentFileEntry, SegmentInput,
+    SegmentMeta, SegmentReader, RECORDS_MAGIC, ROARING_MAGIC, SEG_META_MAGIC,
 };
 pub use shard::{CompactionReport, RowSource, ShardEngine, VisibleMeta, VisibleRecord};
 pub use tiering::{

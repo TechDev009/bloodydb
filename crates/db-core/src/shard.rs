@@ -14,7 +14,7 @@ use db_primitives::roaring::RoaringBitmap;
 
 use crate::memtable::{hash_attr, MemFilter, Memtable};
 use crate::record::{branch_flags, BranchId, BranchPolicy, Record, MAIN_BRANCH_ID};
-use crate::segment::{encode_segment_bundle, write_segment_bundle, SegmentInput, SegmentReader};
+use crate::segment::{write_segment, SegmentInput, SegmentReader};
 use crate::wal::{
     recover_wal_file, wal_has_frames, WalFileHeader, WalFrame, WalOp, WalWriter, WAL_VERSION,
 };
@@ -584,20 +584,17 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         let segment_id = self.next_segment_id;
         self.next_segment_id += 1;
 
-        let bundle = encode_segment_bundle(segment_id, 0, entries)?;
         let seg_dir = Self::segment_dir(&self.root, self.shard_id, segment_id);
         self.io.remove_dir_all(&seg_dir)?;
-        write_segment_bundle(&self.io, &seg_dir, &bundle)?;
+        let meta = write_segment(&self.io, &seg_dir, segment_id, 0, entries)?;
 
         let seg_ref = SegmentRef {
             segment_id,
-            level: bundle.meta.level,
-            min_lsn: bundle.meta.min_lsn,
-            max_lsn: bundle.meta.max_lsn,
-            record_count: bundle.meta.record_count,
+            level: meta.level,
+            min_lsn: meta.min_lsn,
+            max_lsn: meta.max_lsn,
+            record_count: meta.record_count,
         };
-        // The encoded files are as large as the memtable; free them before reading them back.
-        drop(bundle);
         let reader = SegmentReader::open(&self.io, &seg_dir)?;
 
         // Pre-create and sync the rotated WAL file BEFORE mutating MANIFEST for crash safety.
@@ -774,18 +771,16 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         } else {
             let new_seg_id = self.next_segment_id;
             self.next_segment_id += 1;
-            let bundle = encode_segment_bundle(new_seg_id, target_level, merged_entries)?;
             let seg_dir = Self::segment_dir(&self.root, self.shard_id, new_seg_id);
             self.io.remove_dir_all(&seg_dir)?;
-            write_segment_bundle(&self.io, &seg_dir, &bundle)?;
+            let meta = write_segment(&self.io, &seg_dir, new_seg_id, target_level, merged_entries)?;
             let seg_ref = SegmentRef {
                 segment_id: new_seg_id,
                 level: target_level,
-                min_lsn: bundle.meta.min_lsn,
-                max_lsn: bundle.meta.max_lsn,
-                record_count: bundle.meta.record_count,
+                min_lsn: meta.min_lsn,
+                max_lsn: meta.max_lsn,
+                record_count: meta.record_count,
             };
-            drop(bundle);
             let reader = SegmentReader::open(&self.io, &seg_dir)?;
             (Some(seg_ref), Some(reader))
         };
