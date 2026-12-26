@@ -117,13 +117,13 @@ fn write_rust_golden_vectors(out_dir: &Path) {
             record_id: 1,
             lsn: 1,
             tombstone: false,
-            record: Some(r1),
+            record: Some(std::sync::Arc::new(r1)),
         },
         SegmentInput {
             record_id: 2,
             lsn: 2,
             tombstone: false,
-            record: Some(r2),
+            record: Some(std::sync::Arc::new(r2)),
         },
     ];
     let bundle = encode_segment_bundle(1, 0, seg_inputs).expect("encode seg");

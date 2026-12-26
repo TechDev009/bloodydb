@@ -571,6 +571,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             max_lsn: bundle.meta.max_lsn,
             record_count: bundle.meta.record_count,
         };
+        // The encoded files are as large as the memtable; free them before reading them back.
+        drop(bundle);
         let reader = SegmentReader::open(&self.io, &seg_dir)?;
 
         // Pre-create and sync the rotated WAL file BEFORE mutating MANIFEST for crash safety.
@@ -732,7 +734,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                         record_id,
                         lsn,
                         tombstone: false,
-                        record,
+                        record: record.map(std::sync::Arc::new),
                     });
                 }
             }
@@ -757,6 +759,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 max_lsn: bundle.meta.max_lsn,
                 record_count: bundle.meta.record_count,
             };
+            drop(bundle);
             let reader = SegmentReader::open(&self.io, &seg_dir)?;
             (Some(seg_ref), Some(reader))
         };
@@ -1461,7 +1464,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             if !entry.tombstone {
                 if let Some(rec) = entry.record {
                     if rec.expires_at_ns == 0 || rec.expires_at_ns > now_ns {
-                        out.push(rec);
+                        out.push(std::sync::Arc::unwrap_or_clone(rec));
                     }
                 }
             }

@@ -1,6 +1,7 @@
 //! Shard-local MVCC memtable with live `RoaringBitmap` deltas and native TTL filtering.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use db_primitives::fnv1a_64_lower;
 use db_primitives::roaring::RoaringBitmap;
@@ -11,7 +12,7 @@ use crate::record::{AttrVal, Record};
 /// Versioned slot stored in the shard-local memtable arena.
 #[derive(Debug, Clone)]
 pub enum MemEntry {
-    Put(Box<Record>),
+    Put(Arc<Record>),
     Tombstone {
         record_id: u64,
         lsn: u64,
@@ -146,7 +147,7 @@ impl Memtable {
                 .insert(row_idx);
         }
 
-        self.entries.push(MemEntry::Put(Box::new(record)));
+        self.entries.push(MemEntry::Put(Arc::new(record)));
         self.versions.entry(rec_id).or_default().push(row_idx);
         row_idx
     }
@@ -311,7 +312,7 @@ impl Memtable {
                         record_id,
                         lsn: rec.lsn,
                         tombstone: false,
-                        record: Some((**rec).clone()),
+                        record: Some(Arc::clone(rec)),
                     }),
                     MemEntry::Tombstone { lsn, .. } => out.push(crate::segment::SegmentInput {
                         record_id,

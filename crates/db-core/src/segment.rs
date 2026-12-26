@@ -7,6 +7,7 @@
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use db_index::{VectorIndex, EXACT_SIMD_SCAN_THRESHOLD};
 use db_primitives::roaring::RoaringBitmap;
@@ -73,7 +74,8 @@ pub struct SegmentInput {
     pub record_id: u64,
     pub lsn: u64,
     pub tombstone: bool,
-    pub record: Option<Record>,
+    /// Shared with the memtable, so a flush does not copy every record.
+    pub record: Option<Arc<Record>>,
 }
 
 /// Fixed 48-byte metadata row returned by `SegmentReader::row_meta`.
@@ -146,7 +148,7 @@ pub fn encode_segment_bundle(
                 arena.resize(aligned, 0);
                 let off = u32::try_from(aligned)
                     .map_err(|_| DbError::Codec("segment arena offset overflows u32".into()))?;
-                let bytes = postcard::to_allocvec(rec)
+                let bytes = postcard::to_allocvec(&**rec)
                     .map_err(|e| DbError::Codec(format!("record encode failed: {e}")))?;
                 let len = u32::try_from(bytes.len())
                     .map_err(|_| DbError::Codec("record payload overflows u32".into()))?;
@@ -204,6 +206,8 @@ pub fn encode_segment_bundle(
     records_bytes.extend_from_slice(&id_index);
     records_bytes.extend_from_slice(&row_metas);
     records_bytes.extend_from_slice(&arena);
+    // The indexes below are the memory peak of a flush; let go of the copies first.
+    drop((id_index, row_metas, arena));
     let rec_crc = checksum_crc32(&records_bytes);
     records_bytes.extend_from_slice(&rec_crc.to_le_bytes());
 
@@ -292,6 +296,7 @@ pub fn encode_segment_bundle(
             })
             .collect();
         let mut bytes = encode_vec_file(dim_u16, &rows)?;
+        drop(rows);
         // `encode_vec_file` ends at `hnsw_off`, where the optional graph tail belongs.
         if let Some(graph) = encode_graph(&entries, vec_dim) {
             bytes.extend_from_slice(&graph);
@@ -865,13 +870,13 @@ mod tests {
                 record_id: 30,
                 lsn: 12,
                 tombstone: false,
-                record: Some(sample_record(30, 1, "note", "alpha")),
+                record: Some(Arc::new(sample_record(30, 1, "note", "alpha"))),
             },
             SegmentInput {
                 record_id: 10,
                 lsn: 10,
                 tombstone: false,
-                record: Some(sample_record(10, 1, "task", "beta")),
+                record: Some(Arc::new(sample_record(10, 1, "task", "beta"))),
             },
             SegmentInput {
                 record_id: 20,
@@ -917,7 +922,7 @@ mod tests {
                 record_id: 1,
                 lsn: 1,
                 tombstone: false,
-                record: Some(sample_record(1, 1, "note", "hello")),
+                record: Some(Arc::new(sample_record(1, 1, "note", "hello"))),
             }],
         )
         .expect("encode");
@@ -939,7 +944,7 @@ mod tests {
                 record_id: 42,
                 lsn: 5,
                 tombstone: false,
-                record: Some(sample_record(42, 1, "note", "zero-copy mmap")),
+                record: Some(Arc::new(sample_record(42, 1, "note", "zero-copy mmap"))),
             }],
         )
         .expect("encode");
@@ -985,13 +990,13 @@ mod tests {
                     record_id: 10,
                     lsn: 1,
                     tombstone: false,
-                    record: Some(r1),
+                    record: Some(Arc::new(r1)),
                 },
                 SegmentInput {
                     record_id: 20,
                     lsn: 2,
                     tombstone: false,
-                    record: Some(r2),
+                    record: Some(Arc::new(r2)),
                 },
             ],
         )
