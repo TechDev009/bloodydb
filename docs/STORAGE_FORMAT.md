@@ -185,6 +185,8 @@ Flat forward/reverse Compressed Sparse Row adjacency arrays (evolution of `fcg`'
 
 Each branch has one `MANIFEST`, `shard_<shard_id>_branch_<branch_id>.manifest`: an append-only CRC32-framed log. Compacting it at 4 MiB is part of the design and not implemented.
 
+A branch ID is never reissued: the next one is above every `AddBranch` in `main`'s log, dropped branches included, because a dropped branch can leave WAL files behind. Compaction of that log must keep the high-water mark.
+
 | Tag | Record | Payload after the tag |
 | :--- | :--- | :--- |
 | 1 | `AddSegment` | `segment_id: u64, level: u8, min_lsn: u64, max_lsn: u64, record_count: u32` |

@@ -468,6 +468,63 @@ test "phase6: a fork ignores a torn child manifest header" {
     }
 }
 
+/// A child flush that crashes before removing its old WAL, followed by a drop in the Rust engine,
+/// leaves that WAL with no manifest. `flushes` picks which `file_seq` is left behind.
+fn assert_fork_ignores_wal_of_dropped_branch(root: str, flushes: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError, std.sys.IoError }
+{
+    let eng = bloodydb.shard.ShardEngine.open(root, 0u16, fork_test_policy())?
+    let _ = eng.put(0u64, fork_test_record(1u64))?
+    let dropped = eng.create_branch(0u64, 0u64, 0u64, false)?
+    let f: u64 = 1u64
+    while f < flushes {
+        let _ = eng.put(dropped, fork_test_record(2u64))?
+        let _ = eng.flush_branch_to_segment(dropped, 0u8)?
+        f = f + 1u64
+    }
+    let _ = eng.put(dropped, fork_test_record(3u64))?
+    let orphan = eng.wal_file_path(dropped)?
+    let bytes = std.sys.Fs.read(orphan)?
+    let _ = eng.flush_branch_to_segment(dropped, 0u8)?
+    std.sys.Fs.write(orphan, bytes)?
+
+    // Blood has no `drop_branch`, so do what Rust's does to these files.
+    let main = bloodydb.manifest.ManifestLog.open_or_create(
+        std.path.join(root, "shard_0_branch_0.manifest"), fork_test_policy())?
+    main.append_op(bloodydb.manifest.ManifestOp.DropBranch { branch_id: dropped })?
+    std.sys.Fs.remove(eng.wal_file_path(dropped)?)?
+    std.sys.Fs.remove(std.path.join(root, "shard_0_branch_${dropped}.manifest"))?
+
+    let reopened = bloodydb.shard.ShardEngine.open(root, 0u16, fork_test_policy())?
+    let child = reopened.create_branch(0u64, 0u64, 0u64, false)?
+    // With more than one flush the orphan sits past the new WAL and needs a frame before it.
+    let w: u64 = 1u64
+    while w < flushes {
+        let _ = reopened.put(child, fork_test_record(4u64))?
+        w = w + 1u64
+    }
+    assert reopened.get(child, 1u64, .None)? is .Some(_)
+    assert reopened.get(child, 2u64, .None)? is .None
+    assert reopened.get(child, 3u64, .None)? is .None
+
+    let again = bloodydb.shard.ShardEngine.open(root, 0u16, fork_test_policy())?
+    assert again.get(child, 1u64, .None)? is .Some(_)
+    assert again.get(child, 2u64, .None)? is .None
+    assert again.get(child, 3u64, .None)? is .None
+}
+
+test "phase6: a fork ignores the first WAL of a dropped branch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert_fork_ignores_wal_of_dropped_branch("/fork_orphan_first_wal", 1u64)?
+    }
+}
+
+test "phase6: a fork ignores a later WAL of a dropped branch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert_fork_ignores_wal_of_dropped_branch("/fork_orphan_later_wal", 2u64)?
+    }
+}
+
 test "phase6: a fork ignores the files left by an interrupted drop" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let eng = flushed_shard("/fork_half_drop")?

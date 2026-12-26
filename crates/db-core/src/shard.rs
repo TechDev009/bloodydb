@@ -131,7 +131,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .copied()
             .max()
             .unwrap_or(0);
-        let mut max_branch_id = MAIN_BRANCH_ID;
+        let max_branch_id = main.manifest.state().max_child_branch_id;
         let mut branches = HashMap::new();
         branches.insert(MAIN_BRANCH_ID, main);
 
@@ -164,7 +164,6 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 .max()
                 .unwrap_or(0);
             max_seg_id = max_seg_id.max(child_max_seg);
-            max_branch_id = max_branch_id.max(child_id);
             branches.insert(child_id, child);
         }
 
@@ -2060,6 +2059,65 @@ mod dst_tests {
             main.append(ManifestOp::DropBranch { branch_id: child })
                 .unwrap();
         });
+    }
+
+    /// A child flush that crashes before unlinking its old WAL, followed by a drop, leaves that WAL
+    /// with no manifest. `flushes` picks which `file_seq` is left behind.
+    fn assert_fork_ignores_wal_of_dropped_branch(flushes: u64) {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let open = || {
+            ShardEngine::open(
+                Arc::clone(&io),
+                Arc::clone(&clock),
+                PathBuf::from("/sim"),
+                0,
+                prod_main_policy(),
+            )
+            .unwrap()
+        };
+        let record = |id: u64| make_record(id, 7, format!("r{id}"), 0);
+
+        let mut engine = open();
+        engine.put(MAIN_BRANCH_ID, record(1)).unwrap();
+        let dropped = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+        for _ in 1..flushes {
+            engine.put(dropped, record(2)).unwrap();
+            engine.flush_memtable(dropped).unwrap();
+        }
+        engine.put(dropped, record(3)).unwrap();
+        let orphan = engine.wal_file_path(dropped).unwrap().to_path_buf();
+        let bytes = io.read_all(&orphan).unwrap();
+        engine.flush_memtable(dropped).unwrap();
+        io.write_at(&orphan, 0, &bytes).unwrap();
+        engine.drop_branch(dropped).unwrap();
+        assert!(io.exists(&orphan));
+        drop(engine);
+
+        let mut engine = open();
+        let child = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+        // With more than one flush the orphan sits past the new WAL and needs a frame before it.
+        for _ in 1..flushes {
+            engine.put(child, record(4)).unwrap();
+        }
+        let check = |engine: &ShardEngine<Arc<MemoryStorageIo>, Arc<MockClock>>| {
+            assert!(engine.get_owned(child, 1, None).unwrap().is_some());
+            assert!(engine.get_owned(child, 2, None).unwrap().is_none());
+            assert!(engine.get_owned(child, 3, None).unwrap().is_none());
+        };
+        check(&engine);
+        drop(engine);
+        check(&open());
+    }
+
+    #[test]
+    fn fork_ignores_first_wal_of_dropped_branch() {
+        assert_fork_ignores_wal_of_dropped_branch(1);
+    }
+
+    #[test]
+    fn fork_ignores_later_wal_of_dropped_branch() {
+        assert_fork_ignores_wal_of_dropped_branch(2);
     }
 
     #[test]

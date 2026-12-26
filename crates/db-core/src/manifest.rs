@@ -42,6 +42,9 @@ pub struct ManifestState {
     pub pinned_segments: BTreeMap<u64, SegmentRef>,
     /// Live child branch IDs recorded in `main`'s manifest for crash-safe branch recovery.
     pub active_child_branches: BTreeSet<u64>,
+    /// Highest ID ever passed to `AddBranch`, dropped branches included. IDs are never reissued:
+    /// a dropped branch can leave WAL files behind that its successor would replay.
+    pub max_child_branch_id: u64,
     pub checkpoint_lsn: u64,
     pub wal_file_seq: u64,
     pub wal_base_lsn: u64,
@@ -54,6 +57,7 @@ impl ManifestState {
             active_segments: BTreeMap::new(),
             pinned_segments: BTreeMap::new(),
             active_child_branches: BTreeSet::new(),
+            max_child_branch_id: 0,
             checkpoint_lsn: policy.fork_lsn,
             wal_file_seq: 1,
             wal_base_lsn: policy.fork_lsn + 1,
@@ -89,6 +93,7 @@ impl ManifestState {
             }
             ManifestOp::AddBranch { branch_id } => {
                 self.active_child_branches.insert(branch_id);
+                self.max_child_branch_id = self.max_child_branch_id.max(branch_id);
             }
             ManifestOp::DropBranch { branch_id } => {
                 self.active_child_branches.remove(&branch_id);
