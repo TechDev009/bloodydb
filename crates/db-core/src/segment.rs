@@ -748,25 +748,38 @@ impl SegmentReader {
         })
     }
 
-    /// `O(log N)` binary search over sorted `IdIndex`. Returns `(row_idx, is_tombstone)`.
-    pub fn find_row_by_id(&self, record_id: u64) -> Option<(u32, bool)> {
+    /// `O(log N)` binary search over sorted `IdIndex`. Returns `(row_idx, is_tombstone)` of the
+    /// highest-LSN entry for `record_id` that is `<= snapshot_lsn`. A segment can hold several
+    /// versions of one id, sorted by LSN descending.
+    pub fn find_row_at(&self, record_id: u64, snapshot_lsn: u64) -> Option<(u32, bool)> {
         let mut lo = 0usize;
         let mut hi = self.record_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let base = self.id_index_off + mid * ID_INDEX_ENTRY_LEN;
-            let mid_id = read_u64_le(&self.records_bytes, base)?;
-            match mid_id.cmp(&record_id) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    let row_idx = read_u32_le(&self.records_bytes, base + 8)?;
-                    let flags = read_u32_le(&self.records_bytes, base + 12)?;
-                    return Some((row_idx, flags & 1 != 0));
-                }
+            if read_u64_le(&self.records_bytes, base)? < record_id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for idx in lo..self.record_count {
+            let base = self.id_index_off + idx * ID_INDEX_ENTRY_LEN;
+            if read_u64_le(&self.records_bytes, base)? != record_id {
+                break;
+            }
+            let row_idx = read_u32_le(&self.records_bytes, base + 8)?;
+            if self.row_meta(row_idx)?.lsn <= snapshot_lsn {
+                let flags = read_u32_le(&self.records_bytes, base + 12)?;
+                return Some((row_idx, flags & 1 != 0));
             }
         }
         None
+    }
+
+    /// The newest version of `record_id` in this segment; see [`Self::find_row_at`].
+    pub fn find_row_by_id(&self, record_id: u64) -> Option<(u32, bool)> {
+        self.find_row_at(record_id, u64::MAX)
     }
 
     /// Decodes the `Record` at `row_idx` from the `PayloadArena`.

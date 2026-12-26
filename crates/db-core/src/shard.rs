@@ -887,11 +887,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             }
 
             for seg in &branch.segments {
-                if let Some((row_idx, is_tombstone)) = seg.find_row_by_id(record_id) {
+                if let Some((row_idx, is_tombstone)) = seg.find_row_at(record_id, snap) {
                     if let Some(meta) = seg.row_meta(row_idx) {
-                        if meta.lsn > snap {
-                            continue;
-                        }
                         let dead = is_tombstone
                             || (meta.expires_at_ns != 0 && meta.expires_at_ns <= now_ns);
                         if let Some((pin_lsn, pin_dead, pin_branch, pin_seg, pin_row)) = best_pinned
@@ -915,11 +912,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             }
 
             for seg in &branch.pinned_segments {
-                if let Some((row_idx, is_tombstone)) = seg.find_row_by_id(record_id) {
+                if let Some((row_idx, is_tombstone)) = seg.find_row_at(record_id, snap) {
                     if let Some(meta) = seg.row_meta(row_idx) {
-                        if meta.lsn > snap {
-                            continue;
-                        }
                         let dead = is_tombstone
                             || (meta.expires_at_ns != 0 && meta.expires_at_ns <= now_ns);
                         if best_pinned.is_none_or(|(lsn, ..)| meta.lsn > lsn) {
@@ -1057,11 +1051,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             }
 
             for seg in &branch.segments {
-                if let Some((row_idx, is_tombstone)) = seg.find_row_by_id(record_id) {
+                if let Some((row_idx, is_tombstone)) = seg.find_row_at(record_id, snap) {
                     if let Some(meta) = seg.row_meta(row_idx) {
-                        if meta.lsn > snap {
-                            continue;
-                        }
                         let dead = is_tombstone
                             || (meta.expires_at_ns != 0 && meta.expires_at_ns <= now_ns);
                         if let Some((pin_lsn, pin_dead)) = best_pinned {
@@ -1078,11 +1069,8 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             }
 
             for seg in &branch.pinned_segments {
-                if let Some((row_idx, is_tombstone)) = seg.find_row_by_id(record_id) {
+                if let Some((row_idx, is_tombstone)) = seg.find_row_at(record_id, snap) {
                     if let Some(meta) = seg.row_meta(row_idx) {
-                        if meta.lsn > snap {
-                            continue;
-                        }
                         let dead = is_tombstone
                             || (meta.expires_at_ns != 0 && meta.expires_at_ns <= now_ns);
                         if best_pinned.is_none_or(|(lsn, _)| meta.lsn > lsn) {
@@ -1185,8 +1173,13 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
                 let seg_id = seg.meta.segment_id;
                 let is_pinned = seg_idx >= own_seg_count;
                 // Fast path: when reading the top branch's newest own segment with an empty memtable,
-                // nothing newer can shadow a live row in this segment.
-                let skip_shadow_check = is_top_branch && mem_empty && !is_pinned && seg_idx == 0;
+                // nothing newer can shadow a live row in this segment. Not with an attribute filter:
+                // its bitmap can select an older version and skip the newer row that shadows it.
+                let skip_shadow_check = is_top_branch
+                    && mem_empty
+                    && !is_pinned
+                    && seg_idx == 0
+                    && filter.attrs.is_empty();
                 let need_record_seen = has_parent || (seg_idx + 1 < total_segs);
                 let need_check_seen = !seen_ids.is_empty();
                 let candidate_rows: Option<RoaringBitmap> = if filter.attrs.is_empty() {

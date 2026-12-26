@@ -105,7 +105,7 @@ Older Blood builds named it `seg_<segment_id>_<min_lsn>_<max_lsn>/`. Blood renam
   arena_len: u64
   _reserved: [u8; 16]
 
-[IdIndex: record_count * 16 bytes]  (sorted ascending by record_id)
+[IdIndex: record_count * 16 bytes]  (sorted by record_id ascending, then lsn descending)
   record_id: u64 | row_idx: u32 | flags: u32
 
 [RowMeta: record_count * 48 bytes]  (O(1) direct index by row_idx)
@@ -240,13 +240,17 @@ To support instant zero-copy MVCC branching and non-destructive agent guardrails
 | `60` | 16 B | `_reserved` | Zeroed |
 | `76` | 4 B | `header_crc32` | CRC32 over bytes `0..76` |
 
-Following the 80-byte header are the `MANIFEST` records from Section 4: the branch's own segments, plus `PinSegment` for parent segments it reads. The Blood engine does not yet reload child branches on open or pin parent segments.
+Following the 80-byte header are the `MANIFEST` records from Section 4: the branch's own segments, plus `PinSegment` for parent segments it reads.
 
-### 5.2 Branch Read Resolution & GC Invariants
+### 5.2 Branch Creation & Recovery
 
-1. **Layered MVCC Lookup:** Reading `(record_id)` on branch `B` at `snapshot_lsn` searches `B`'s memtable and segments first; on miss, it walks up `parent_branch_id` filtering every parent segment by `record.lsn <= B.fork_lsn`. A tombstone in `B` shadows any older parent record without modifying parent files.
-2. **Union-Based Segment GC:** After compaction and branch drop, a `seg_*` directory may only be unlinked if its `segment_id` is absent from the union of `main` and all non-expired `branch_*.manifest` files and holds zero open reader handles.
-3. **Tombstone Purge Floor:** Compaction may physically drop a `Delete` tombstone at `lsn` only when **both** conditions hold:
-   - `now_ns - tombstone.created_at_ns >= branch.tombstone_retention_ns`
-   - No active child branch has `fork_lsn >= tombstone.lsn`
-4. **Destructive Guard Enforcement:** On any branch with `flags & PROTECTED_PROD != 0` and `flags & ALLOW_DESTRUCTIVE == 0`, the shard rejects `DropNamespace`, `Truncate`, `ForceCompactPurge`, and TTL-shortening frames at WAL ingress before writing to disk.
+1. **Fork:** If the parent's memtable is not empty it is flushed first. `fork_lsn` is the parent's durable LSN. The child's manifest is created, one `PinSegment` is appended for each parent `active_segments` entry with `min_lsn <= fork_lsn`, and only then is `AddBranch` appended to `main`'s manifest. The parent's own pins are not copied: the child reaches them by walking the parent chain.
+2. **Open:** Replay `main`'s manifest, then open every branch it registers, grandchildren included, with its own segments, pinned segments and WAL. A missing segment folder fails the open. A registered branch with no manifest file is skipped.
+
+### 5.3 Branch Read Resolution & GC Invariants
+
+1. **Layered MVCC Lookup:** Reading `record_id` on branch `B` searches `B`'s memtable, then `B`'s own segments, then walks up `parent_branch_id` with the snapshot clamped to `B.fork_lsn`. A hit in a pinned segment does not end the walk: it competes by LSN with what the ancestors hold, because a parent compaction may have replaced the pinned version. A tombstone in `B` shadows any older parent record without modifying parent files.
+2. **Versions Within a Segment:** A segment may hold several versions of one `record_id`, ordered by `lsn` descending. Readers take the highest `lsn <= snapshot_lsn`.
+3. **Union-Based Segment GC:** After compaction or branch drop, a `seg_*` directory may only be unlinked if its `segment_id` is in no registered branch's `active_segments` or `pinned_segments`. Expired branches count, because they are still opened. Both engines unlink superseded folders at the end of compaction.
+4. **Tombstone Purge:** Pins keep child snapshots intact, so a compaction only has to protect the branch it rewrites. On a child branch, a tombstone or expired row stays as a tombstone, since dropping it would expose the parent's version. On `main`, the Rust engine merges all active segments and drops both. The Blood engine merges L0 only, and keeps a tombstone while an older L1 segment exists, while it is younger than `tombstone_retention_ns`, or while a live child's `fork_lsn` needs the history under it.
+5. **Destructive Guard Enforcement:** On any branch with `flags & PROTECTED_PROD != 0` and `flags & ALLOW_DESTRUCTIVE == 0`, the shard rejects `DropNamespace`, `Truncate`, `ForceCompactPurge`, and TTL-shortening frames at WAL ingress before writing to disk.

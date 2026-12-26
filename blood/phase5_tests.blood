@@ -135,12 +135,37 @@ test "phase5: L0->L1 compaction preserves child fork_lsn snapshots & purges supe
         let child_r3 = engine.get(child_branch, 3u64, .None)?
         assert child_r3 is .Some(r) && r.text is .Some("r3_to_delete")
 
-        // Union-based GC confirms both old L0 segments are now unreferenced
+        // The child pins seg1, so only seg2 is unreferenced and only its folder is removed.
         let cands: Vec<u64> = Vec.new()
         cands.push(seg1)
         cands.push(seg2)
         let reclaimable = engine.gc_unreferenced_segments(cands)
-        assert reclaimable.len() == 2u64
+        assert reclaimable.len() == 1u64 && reclaimable[0] == seg2
+        assert std.sys.Fs.exists(bloodydb.shard.segment_dir_path("/compact_test", 0u16, seg1))?
+        assert !std.sys.Fs.exists(bloodydb.shard.segment_dir_path("/compact_test", 0u16, seg2))?
+    }
+}
+
+test "phase5: compacting a child keeps an expired record from resurfacing the parent's version" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
+        let engine = bloodydb.shard.ShardEngine.open("/ttl_child", 0u16, make_policy(0u64))?
+        let _ = engine.put(0u64, make_rec(1u64, 1u32, "parent", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1000u64, 0u64))?
+        let child = engine.create_branch(0u64, 0u64, 0u64, false)?
+        let _ = engine.put(child, make_rec(1u64, 1u32, "child_ttl", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1000u64, 1500u64))?
+        let _ = engine.flush_branch_to_segment(child, 0u8)?
+        let _ = engine.put(child, make_rec(2u64, 1u32, "other", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1000u64, 0u64))?
+        let _ = engine.flush_branch_to_segment(child, 0u8)?
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
+        let rep = engine.compact_branch(child)?
+        assert rep.new_segment_id is .Some(_)
+        assert engine.get(child, 1u64, .None)? is .None
+        assert engine.filter_records(child, bloodydb.memtable.MemFilter.empty(), .None)?.len() == 1u64
+
+        let reopened = bloodydb.shard.ShardEngine.open("/ttl_child", 0u16, make_policy(0u64))?
+        assert reopened.get(child, 1u64, .None)? is .None
+        assert reopened.get(0u64, 1u64, .None)? is .Some(_)
     }
 }
 
@@ -203,9 +228,8 @@ test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, co
         assert res.hits[1].record.id == 102u64
         assert res.compact_context is .Some(ctx) && ctx.len() > 0u64
 
-        // Flush twice and run cluster-wide L0->L1 compaction
-        let flushed1 = db.flush_branch(0u64, 0u8)?
-        assert flushed1 >= 1u64
+        // The fork already flushed main's first L0 segment; flush a second, then compact cluster-wide
+        assert db.flush_branch(0u64, 0u8)? == 0u64
         let _ = db.put(0u64, make_rec(101u64, 7u32, "quantum database engine v2", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 5100u64, 0u64))?
         let flushed2 = db.flush_branch(0u64, 0u8)?
         assert flushed2 >= 1u64

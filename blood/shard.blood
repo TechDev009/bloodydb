@@ -23,7 +23,11 @@ pub struct BranchRuntime {
     pub wal: bloodydb.wal.WalWriter,
     pub wal_file_seq: u64,
     pub memtable: bloodydb.memtable.Memtable,
+    /// The first `own_segments` were flushed by this branch; the rest are parent segments pinned at
+    /// `fork_lsn`. Each group is newest-first. A pin can be older than the parent's current rows,
+    /// so a hit in one does not end a read.
     pub segments: Vec<bloodydb.segment.SegmentReader>,
+    pub own_segments: u64,
 }
 
 /// Thread-per-core shard-local storage engine using Blood's `std.sys.Fs` and `std.sys.Clock` effects.
@@ -83,6 +87,36 @@ fn max_segment_id(state: bloodydb.manifest.ManifestState, floor: u64) -> u64 {
     max
 }
 
+fn open_segments(
+    root: str,
+    shard_id: u16,
+    refs: Map<u64, bloodydb.manifest.SegmentRef>,
+    mut out: Vec<bloodydb.segment.SegmentReader>,
+) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let keys = refs.keys_view()
+    let sorted: Vec<bloodydb.manifest.SegmentRef> = Vec.with_capacity(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if refs.get_view(keys[i]) is .Some(sref) {
+            sorted.push(sref.to_owned())
+        }
+        i = i + 1u64
+    }
+    sorted.sort_by { (a: bloodydb.manifest.SegmentRef, b: bloodydb.manifest.SegmentRef) -> Ordering =>
+        if a.max_lsn > b.max_lsn || (a.max_lsn == b.max_lsn && a.segment_id > b.segment_id) {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+    let j: u64 = 0u64
+    while j < sorted.len() {
+        let sdir = migrate_legacy_segment_dir(root, shard_id, sorted[j])?
+        out.push(bloodydb.segment.SegmentReader.open(sdir)?)
+        j = j + 1u64
+    }
+}
+
 fn open_branch_runtime(
     root: str,
     shard_id: u16,
@@ -99,25 +133,10 @@ fn open_branch_runtime(
     let policy = manifest.state.policy
     let checkpoint_lsn = manifest.state.checkpoint_lsn
 
-    // Load immutable segments referenced by this branch manifest (newest first)
     let segments: Vec<bloodydb.segment.SegmentReader> = Vec.new()
-    let seg_keys = manifest.state.active_segments.keys_view()
-    let sorted_seg_ids: Vec<u64> = Vec.with_capacity(seg_keys.len())
-    let si: u64 = 0u64
-    while si < seg_keys.len() {
-        sorted_seg_ids.push(seg_keys[si])
-        si = si + 1u64
-    }
-    sorted_seg_ids.sort()
-    let ri = sorted_seg_ids.len()
-    while ri > 0u64 {
-        ri = ri - 1u64
-        let sid = sorted_seg_ids[ri]
-        if manifest.state.active_segments.get_view(sid) is .Some(sref) {
-            let sdir = migrate_legacy_segment_dir(root, shard_id, sref)?
-            segments.push(bloodydb.segment.SegmentReader.open(sdir)?)
-        }
-    }
+    open_segments(root, shard_id, manifest.state.active_segments, mut segments)?
+    let own_segments = segments.len()
+    open_segments(root, shard_id, manifest.state.pinned_segments, mut segments)?
 
     let memtable = bloodydb.memtable.Memtable.new()
 
@@ -198,6 +217,7 @@ fn open_branch_runtime(
         wal_file_seq: active_wal_seq,
         memtable: move memtable,
         segments: move segments,
+        own_segments,
     }
 }
 
@@ -208,14 +228,27 @@ pub fn ShardEngine.open(
 ) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let main_rt = open_branch_runtime(root, shard_id, main_policy)?
 
-    // New IDs must clear everything any branch manifest references, including child branches
-    // this process has not loaded.
+    // New IDs must clear everything any branch manifest references.
     let max_seg_id = max_segment_id(main_rt.manifest.state, 0u64)
     let max_branch_id: u64 = 0u64
-    let child_ids = main_rt.manifest.state.active_child_branches.keys_view()
+    let registered = main_rt.manifest.state.active_child_branches.keys_view()
+    let child_ids: Vec<u64> = Vec.with_capacity(registered.len())
+    let ri: u64 = 0u64
+    while ri < registered.len() {
+        child_ids.push(registered[ri])
+        ri = ri + 1u64
+    }
+    child_ids.sort()
+
+    let branches: Map<u64, BranchRuntime> = Map.new()
+    branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main_rt)
     let ci: u64 = 0u64
     while ci < child_ids.len() {
         let child_id = child_ids[ci]
+        ci = ci + 1u64
+        if child_id == bloodydb.record.MAIN_BRANCH_ID {
+            continue
+        }
         if child_id > max_branch_id { max_branch_id = child_id }
         let cpath = manifest_path(root, shard_id, child_id)
         let cexists = try {
@@ -223,15 +256,24 @@ pub fn ShardEngine.open(
         } catch {
             e => fail bloodydb.error.from_io(cpath, e),
         }
-        if cexists {
-            let child = bloodydb.manifest.ManifestLog.open_or_create(cpath, main_policy)?
-            max_seg_id = max_segment_id(child.state, max_seg_id)
+        if !cexists {
+            continue
         }
-        ci = ci + 1u64
+        // Only `branch_id` matters: the policy is read back from the existing manifest header.
+        let child_policy = bloodydb.record.BranchPolicy {
+            branch_id: child_id,
+            parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
+            fork_lsn: 0u64,
+            created_at_ns: 0u64,
+            expires_at_ns: 0u64,
+            tombstone_retention_ns: 0u64,
+            flags: 0u32,
+        }
+        let child = open_branch_runtime(root, shard_id, child_policy)?
+        max_seg_id = max_segment_id(child.manifest.state, max_seg_id)
+        branches.insert(child_id, move child)
     }
 
-    let branches: Map<u64, BranchRuntime> = Map.new()
-    branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main_rt)
     ShardEngine {
         root: root.clone(),
         shard_id,
@@ -301,7 +343,7 @@ pub fn ShardEngine.branch_policy(
 }
 
 /// Returns the latest live records written directly on `branch_id` itself (its own active
-/// memtable and flushed segments, excluding parent branches), ordered by ascending LSN.
+/// memtable and flushed segments, excluding parent branches and pins), ordered by ascending LSN.
 pub fn ShardEngine.branch_own_records(
     e: ShardEngine,
     branch_id: u64,
@@ -329,7 +371,7 @@ pub fn ShardEngine.branch_own_records(
 
     // 2. Own flushed immutable segments (newest first)
     let si: u64 = 0u64
-    while si < branch.segments.len() {
+    while si < branch.own_segments {
         let seg = branch.segments[si]
         let rc = seg.meta.record_count.to_u64()
         let r: u64 = 0u64
@@ -529,7 +571,8 @@ pub fn ShardEngine.execute_destructive(
     e.branches.insert(branch_id, move branch)
 }
 
-/// Instant O(1) zero-copy MVCC branch fork at `parent.durable_lsn()`.
+/// Zero-copy MVCC branch fork at `parent.durable_lsn()`. Flushes the parent's memtable first, then
+/// pins the parent's segments in the child's manifest so later parent compaction cannot unlink them.
 pub fn ShardEngine.create_branch(
     mut e: ShardEngine,
     parent_branch_id: u64,
@@ -537,7 +580,36 @@ pub fn ShardEngine.create_branch(
     tombstone_retention_ns: u64,
     protected_prod: bool,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    let needs_flush = match e.branches.get_view(parent_branch_id) {
+        .Some(p) => p.memtable.entries.len() > 0u64,
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id: parent_branch_id },
+    }
+    if needs_flush {
+        let _ = e.flush_branch_to_segment(parent_branch_id, 0u8)?
+    }
     let fork_lsn = e.durable_lsn(parent_branch_id)?
+
+    let pins: Vec<bloodydb.manifest.SegmentRef> = Vec.new()
+    if e.branches.get_view(parent_branch_id) is .Some(parent) {
+        let keys = parent.manifest.state.active_segments.keys_view()
+        let ids: Vec<u64> = Vec.with_capacity(keys.len())
+        let i: u64 = 0u64
+        while i < keys.len() {
+            ids.push(keys[i])
+            i = i + 1u64
+        }
+        ids.sort()
+        let j: u64 = 0u64
+        while j < ids.len() {
+            if parent.manifest.state.active_segments.get_view(ids[j]) is .Some(sref) {
+                if sref.min_lsn <= fork_lsn {
+                    pins.push(sref.to_owned())
+                }
+            }
+            j = j + 1u64
+        }
+    }
+
     let branch_id = e.next_branch_id
     e.next_branch_id = e.next_branch_id + 1u64
 
@@ -556,6 +628,14 @@ pub fn ShardEngine.create_branch(
         flags,
     }
     let rt = open_branch_runtime(e.root, e.shard_id, policy)?
+    let pinned: Map<u64, bloodydb.manifest.SegmentRef> = Map.new()
+    let pi: u64 = 0u64
+    while pi < pins.len() {
+        rt.manifest.append_op(bloodydb.manifest.ManifestOp.PinSegment(pins[pi]))?
+        pinned.insert(pins[pi].segment_id, pins[pi])
+        pi = pi + 1u64
+    }
+    open_segments(e.root, e.shard_id, pinned, mut rt.segments)?
     // Registered after the child manifest is durable, so the Rust engine reopens it too.
     let main = match e.branches.remove(bloodydb.record.MAIN_BRANCH_ID) {
         .Some(b) => b,
@@ -672,6 +752,7 @@ pub fn ShardEngine.flush_branch_to_segment(
         new_segs.push(move existing)
     }
     branch.segments = move new_segs
+    branch.own_segments = branch.own_segments + 1u64
     branch.memtable = bloodydb.memtable.Memtable.new()
     branch.wal = move new_wal
     branch.wal_file_seq = next_seq
@@ -694,7 +775,6 @@ pub fn ShardEngine.flush_branch_to_segment(
 }
 
 /// Layered MVCC point lookup walking `branch_id -> parent_branch_id` up to `main`.
-/// Checks branch memtable -> branch segments -> parent chain (clamped by `fork_lsn`).
 pub fn ShardEngine.get(
     e: ShardEngine,
     branch_id: u64,
@@ -702,8 +782,43 @@ pub fn ShardEngine.get(
     snapshot_lsn: Option<u64>,
 ) -> Option<bloodydb.record.Record> needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
+    match e.find_winner(branch_id, record_id, snapshot_lsn, now_ns)? {
+        .Some(w) => {
+            if w.dead {
+                return .None
+            }
+            e.materialize_visible(w.meta)?
+        },
+        .None => .None,
+    }
+}
+
+/// The version of a record that a branch sees, tombstones and expired rows included.
+@derive(Copy)
+struct Winner {
+    pub meta: VisibleMeta,
+    pub dead: bool,
+}
+
+fn newer_winner(a: Option<Winner>, b: Winner) -> Winner {
+    match a {
+        .Some(w) => if w.meta.lsn > b.meta.lsn { w } else { b },
+        .None => b,
+    }
+}
+
+/// Checks each level's memtable, then its own segments, then walks to the parent clamped by
+/// `fork_lsn`. Pinned hits only compete by LSN with what the ancestors still hold.
+fn ShardEngine.find_winner(
+    e: ShardEngine,
+    branch_id: u64,
+    record_id: u64,
+    snapshot_lsn: Option<u64>,
+    now_ns: u64,
+) -> Option<Winner> fails { bloodydb.error.DbError } {
     let cur_id = branch_id
     let effective_lsn = snapshot_lsn
+    let pinned: Option<Winner> = .None
 
     while true {
         let branch_opt = e.branches.get_view(cur_id)
@@ -715,65 +830,106 @@ pub fn ShardEngine.get(
             .None => branch.wal.last_lsn,
         }
 
-        // 1. Check branch memtable first
-        match branch.memtable.get(record_id, snap, now_ns) {
-            .Found(rec) => return .Some(move rec),
-            .Deleted => return .None,
-            .NotFound => {},
+        if branch.memtable.find_row(record_id, snap) is .Some(row_idx) {
+            let idx = row_idx.to_u64()
+            let dead = match branch.memtable.entries[idx] {
+                .Put(rec) => bloodydb.memtable.is_expired(rec, now_ns),
+                .Tombstone { .. } => true,
+            }
+            let hit = Winner {
+                meta: VisibleMeta {
+                    record_id,
+                    lsn: branch.memtable.entries[idx].lsn(),
+                    source_branch_id: cur_id,
+                    source: RowSource.Memtable { branch_id: cur_id, row_idx },
+                },
+                dead,
+            }
+            return .Some(newer_winner(pinned, hit))
         }
 
-        // 2. Check immutable segments attached to this branch (newest first)
         let si: u64 = 0u64
         while si < branch.segments.len() {
-            match branch.segments[si].lookup_record(record_id, snap, now_ns)? {
-                .Found(rec) => return .Some(move rec),
-                .Deleted => return .None,
-                .NotFound => {},
+            let seg = branch.segments[si]
+            if seg.find_row(record_id, snap) is .Some((row_idx, tombstone)) {
+                if seg.row_meta(row_idx) is .Some(rm) {
+                    let hit = Winner {
+                        meta: VisibleMeta {
+                            record_id,
+                            lsn: rm.lsn,
+                            source_branch_id: cur_id,
+                            source: RowSource.Segment { branch_id: cur_id, seg_idx: si, row_idx },
+                        },
+                        dead: tombstone || (rm.expires_at_ns != 0u64 && now_ns >= rm.expires_at_ns),
+                    }
+                    if si < branch.own_segments {
+                        return .Some(newer_winner(pinned, hit))
+                    }
+                    pinned = .Some(newer_winner(pinned, hit))
+                }
             }
             si = si + 1u64
         }
 
-        // 3. Walk to parent branch clamped by fork_lsn
         let policy = branch.manifest.state.policy
         if cur_id == bloodydb.record.MAIN_BRANCH_ID || policy.parent_branch_id == cur_id {
-            return .None
+            break
         }
         cur_id = policy.parent_branch_id
         let next_snap = if snap < policy.fork_lsn { snap } else { policy.fork_lsn }
         effective_lsn = .Some(next_snap)
     }
-    .None
+    pinned
 }
 
-/// Union-based GC: computes which candidate segment IDs are NOT referenced by `main`
-/// or any non-expired active branch manifest.
-pub fn ShardEngine.gc_unreferenced_segments(
-    e: ShardEngine,
-    candidates: Vec<u64>,
-) -> Vec<u64> needs { std.sys.Clock } {
-    let now_ns = std.sys.Clock.now()
-    let live_refs: Set<u64> = Set.new()
+/// Whether any level of `branch_id`'s parent chain holds pinned segments.
+fn ShardEngine.chain_has_pins(e: ShardEngine, branch_id: u64) -> bool {
+    let cur_id = branch_id
+    while e.branches.get_view(cur_id) is .Some(branch) {
+        if branch.segments.len() > branch.own_segments {
+            return true
+        }
+        let parent = branch.manifest.state.policy.parent_branch_id
+        if cur_id == bloodydb.record.MAIN_BRANCH_ID || parent == cur_id {
+            break
+        }
+        cur_id = parent
+    }
+    false
+}
+
+/// Segment IDs named by any loaded branch manifest, as its own or pinned. Expired branches count:
+/// they are still opened on the next start, which fails if a folder they name is gone.
+fn ShardEngine.referenced_segments(e: ShardEngine) -> Set<u64> {
+    let refs: Set<u64> = Set.new()
     let bkeys = e.branches.keys_view()
     let bi: u64 = 0u64
     while bi < bkeys.len() {
-        let bid = bkeys[bi]
-        if e.branches.get_view(bid) is .Some(branch) {
-            let pol = branch.manifest.state.policy
-            let is_live = bid == bloodydb.record.MAIN_BRANCH_ID
-                || pol.expires_at_ns == 0u64
-                || now_ns < pol.expires_at_ns
-            if is_live {
-                let skeys = branch.manifest.state.active_segments.keys_view()
-                let si: u64 = 0u64
-                while si < skeys.len() {
-                    let _ = live_refs.insert(skeys[si])
-                    si = si + 1u64
-                }
+        if e.branches.get_view(bkeys[bi]) is .Some(branch) {
+            let active = branch.manifest.state.active_segments.keys_view()
+            let i: u64 = 0u64
+            while i < active.len() {
+                let _ = refs.insert(active[i])
+                i = i + 1u64
+            }
+            let pinned = branch.manifest.state.pinned_segments.keys_view()
+            let p: u64 = 0u64
+            while p < pinned.len() {
+                let _ = refs.insert(pinned[p])
+                p = p + 1u64
             }
         }
         bi = bi + 1u64
     }
+    refs
+}
 
+/// Union-based GC: computes which candidate segment IDs no branch manifest references.
+pub fn ShardEngine.gc_unreferenced_segments(
+    e: ShardEngine,
+    candidates: Vec<u64>,
+) -> Vec<u64> {
+    let live_refs = e.referenced_segments()
     let safe_to_unlink: Vec<u64> = Vec.new()
     let ci: u64 = 0u64
     while ci < candidates.len() {
@@ -874,6 +1030,9 @@ pub fn ShardEngine.filter_visible_meta(
     let effective_lsn = snapshot_lsn
     let seen_ids: Set<u64> = Set.new()
     let out: Vec<VisibleMeta> = Vec.new()
+    // With pins in the chain the layers are not in age order, so nothing is shadowed by scan order;
+    // every candidate is checked against `find_winner` afterwards instead.
+    let pinned_chain = e.chain_has_pins(branch_id)
 
     while true {
         let branch_opt = e.branches.get_view(cur_id)
@@ -904,7 +1063,9 @@ pub fn ShardEngine.filter_visible_meta(
                         source: RowSource.Memtable { branch_id: cur_id, row_idx: row_idx_u32 },
                     })
                 } else if !seen_ids.contains(rec.id) {
-                    let _ = seen_ids.insert(rec.id)
+                    if !pinned_chain {
+                        let _ = seen_ids.insert(rec.id)
+                    }
                     out.push(VisibleMeta {
                         record_id: rec.id,
                         lsn: rec.lsn,
@@ -917,7 +1078,7 @@ pub fn ShardEngine.filter_visible_meta(
         }
 
         // Only mark shadowed memtable keys when older segments or a parent branch actually exist.
-        if has_older_layers {
+        if has_older_layers && !pinned_chain {
             let vkeys = branch.memtable.versions.keys_view()
             let vk: u64 = 0u64
             while vk < vkeys.len() {
@@ -940,7 +1101,7 @@ pub fn ShardEngine.filter_visible_meta(
         while si < branch.segments.len() {
             let seg = branch.segments[si]
             let row_count = seg.meta.record_count.to_u64()
-            let need_record_seen = has_parent || (si + 1u64 < branch.segments.len())
+            let need_record_seen = !pinned_chain && (has_parent || (si + 1u64 < branch.segments.len()))
             let need_check_seen = !seen_ids.is_empty()
 
             // Intersect meta.roar RoaringBitmaps if attribute filters are present.
@@ -1141,7 +1302,26 @@ pub fn ShardEngine.filter_visible_meta(
         effective_lsn = .Some(next_snap)
     }
 
-    out
+    if !pinned_chain {
+        return out
+    }
+    let emitted: Set<u64> = Set.new()
+    let visible: Vec<VisibleMeta> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        let meta = out[oi]
+        oi = oi + 1u64
+        if emitted.contains(meta.record_id) {
+            continue
+        }
+        if e.find_winner(branch_id, meta.record_id, snapshot_lsn, now_ns)? is .Some(w) {
+            if !w.dead && w.meta.lsn == meta.lsn {
+                let _ = emitted.insert(meta.record_id)
+                visible.push(meta)
+            }
+        }
+    }
+    visible
 }
 
 /// Layered MVCC + TTL + RoaringBitmap metadata filter across `branch_id -> parent` chain.
@@ -1237,8 +1417,8 @@ fn collect_child_fork_barriers(
 /// 2. Tombstone retention windows (`tombstone_retention_ns`) and child-branch shadowing tombstones
 /// 3. TTL expiration cleanup when safe w.r.t. active child branches
 ///
-/// Old L0 segment IDs are dropped from `branch_id`'s manifest and returned in `compacted_segment_ids`
-/// so callers can pass them to union-based `gc_unreferenced_segments`.
+/// Old L0 segment IDs are dropped from `branch_id`'s manifest and returned in `compacted_segment_ids`.
+/// Their folders are removed unless another branch still references them.
 pub fn ShardEngine.compact_branch(
     mut e: ShardEngine,
     branch_id: u64,
@@ -1255,7 +1435,7 @@ pub fn ShardEngine.compact_branch(
     // Count L0 segments
     let l0_count: u64 = 0u64
     let si: u64 = 0u64
-    while si < branch.segments.len() {
+    while si < branch.own_segments {
         if branch.segments[si].meta.level == 0u8 {
             l0_count = l0_count + 1u64
         }
@@ -1278,7 +1458,7 @@ pub fn ShardEngine.compact_branch(
     let input_rows: u64 = 0u64
 
     let sidx: u64 = 0u64
-    while sidx < branch.segments.len() {
+    while sidx < branch.own_segments {
         if branch.segments[sidx].meta.level == 0u8 {
             let seg = branch.segments[sidx]
             compacted_ids.push(seg.meta.segment_id)
@@ -1331,7 +1511,7 @@ pub fn ShardEngine.compact_branch(
     // Check whether older L1+ segments exist on this branch (if so, tombstones cannot be dropped)
     let has_older_l1_plus = false
     let l1i: u64 = 0u64
-    while l1i < branch.segments.len() {
+    while l1i < branch.own_segments {
         if branch.segments[l1i].meta.level != 0u8 {
             has_older_l1_plus = true
             break
@@ -1384,9 +1564,16 @@ pub fn ShardEngine.compact_branch(
                 bi = bi + 1u64
             }
 
+            // Dropping an expired newest version would expose an older one below it, in a parent
+            // branch or an L1 segment, so it becomes a tombstone there.
+            let has_layer_below = has_older_l1_plus || branch_id != bloodydb.record.MAIN_BRANCH_ID
             let vi: u64 = 0u64
             for row in move versions {
                 let is_pinned = pinned.contains(vi)
+                let bury = vi == 0u64 && !is_pinned && has_layer_below && !row.tombstone && match row.record {
+                    .Some(rec) => bloodydb.memtable.is_expired(rec, now_ns),
+                    .None => false,
+                }
                 let keep = if vi == 0u64 {
                     if row.tombstone {
                         let within_retention = policy.tombstone_retention_ns > 0u64
@@ -1407,7 +1594,14 @@ pub fn ShardEngine.compact_branch(
                     is_pinned
                 }
 
-                if keep {
+                if bury {
+                    surviving.push(bloodydb.segment.SegmentInput {
+                        record_id: row.record_id,
+                        lsn: row.lsn,
+                        tombstone: true,
+                        record: .None,
+                    })
+                } else if keep {
                     surviving.push(bloodydb.segment.SegmentInput {
                         record_id: row.record_id,
                         lsn: row.lsn,
@@ -1466,13 +1660,31 @@ pub fn ShardEngine.compact_branch(
     // Replace compacted L0 readers with the new L1 reader while keeping existing L1+ segments
     let kept_segs: Vec<bloodydb.segment.SegmentReader> = Vec.new()
     kept_segs.push(move l1_reader)
+    let own: u64 = 1u64
+    let at: u64 = 0u64
     for existing in move branch.segments {
-        if existing.meta.level != 0u8 {
+        let is_own = at < branch.own_segments
+        at = at + 1u64
+        if !is_own || existing.meta.level != 0u8 {
+            if is_own {
+                own = own + 1u64
+            }
             kept_segs.push(move existing)
         }
     }
     branch.segments = move kept_segs
+    branch.own_segments = own
     e.branches.insert(branch_id, move branch)
+
+    // Folders a child still pins stay on disk.
+    let referenced = e.referenced_segments()
+    let ui: u64 = 0u64
+    while ui < compacted_ids.len() {
+        if !referenced.contains(compacted_ids[ui]) {
+            bloodydb.segment.remove_segment_bundle(segment_dir_path(e.root, e.shard_id, compacted_ids[ui]))?
+        }
+        ui = ui + 1u64
+    }
 
     CompactionReport {
         new_segment_id: .Some(new_seg_id),

@@ -176,7 +176,8 @@ test "phase4: CLI contract and end-to-end demo dispatch" {
         assert demo_out.contains("committed_lsn : 1")
         assert demo_out.contains("hybrid_hits   : 1")
         assert demo_out.contains("cdc_frames    : 1")
-        assert demo_out.contains("flushed_seg   : 1")
+        // Segment 1 is the parent flush made by the demo's fork.
+        assert demo_out.contains("flushed_seg   : 2")
     }
 }
 
