@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use db_core::{
-    branch_flags, AttrVal, BranchPolicy, MockClock, OsStorageIo, Record, ShardEngine,
+    branch_flags, AttrVal, BranchPolicy, MemFilter, MockClock, OsStorageIo, Record, ShardEngine,
     WalFileHeader, WalWriter, MAIN_BRANCH_ID,
 };
 
@@ -127,6 +127,126 @@ fn expected(stage: usize) -> Vec<(u64, u64, String)> {
     rows.iter()
         .map(|&(id, lsn, text)| (id, lsn, text.to_owned()))
         .collect()
+}
+
+const BRANCH_STAGES: [&str; 2] = ["branch", "branch_compact"];
+
+/// `main` -> child 1 -> grandchild 2, then optionally a compaction of both parents.
+fn write_branch_stage(dir: &Path, compact: bool) {
+    let _ = fs::remove_dir_all(dir);
+    let mut db = open(dir).unwrap();
+    let first = vec![record(1, "one"), record(2, "two"), record(3, "three")];
+    db.put_batch(MAIN_BRANCH_ID, first).unwrap();
+
+    assert_eq!(db.create_branch(MAIN_BRANCH_ID, 0, false).unwrap(), 1);
+    db.put(1, record(2, "two b1")).unwrap();
+    db.put(1, record(4, "four b1")).unwrap();
+    db.put(MAIN_BRANCH_ID, record(1, "one v2")).unwrap();
+    db.delete(MAIN_BRANCH_ID, 3).unwrap();
+    db.flush_memtable(MAIN_BRANCH_ID).unwrap();
+
+    assert_eq!(db.create_branch(1, 0, false).unwrap(), 2);
+    db.delete(2, 2).unwrap();
+    db.put(2, record(5, "five b2")).unwrap();
+
+    if compact {
+        db.put(1, record(4, "four b1 v2")).unwrap();
+        db.flush_memtable(1).unwrap();
+        db.compact_l0_to_l1(1).unwrap().unwrap();
+        db.compact_l0_to_l1(MAIN_BRANCH_ID).unwrap().unwrap();
+        // Segments 1 and 3 are pinned by a child; 2 and 4 are not.
+        for (segment, kept) in [(1, true), (2, false), (3, true), (4, false)] {
+            assert_eq!(dir.join(format!("seg_0_{segment}")).exists(), kept);
+        }
+    }
+}
+
+/// `(id, lsn, text)` of every record visible on `branch`, checked against the filtered scan too.
+fn visible_on(db: &Engine, branch: u64) -> Vec<(u64, u64, String)> {
+    let rows: Vec<_> = (1..=9)
+        .filter_map(|id| db.get_owned(branch, id, None).unwrap())
+        .map(|r| (r.id, r.lsn, r.text.unwrap()))
+        .collect();
+    let by_attr = MemFilter {
+        attrs: vec![(1, AttrVal::Str("agent_mem".into()))],
+        ..MemFilter::default()
+    };
+    for filter in [MemFilter::default(), by_attr] {
+        let mut scanned: Vec<_> = db
+            .filter_records_owned(branch, &filter, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.lsn, r.text.unwrap()))
+            .collect();
+        scanned.sort_unstable();
+        assert_eq!(scanned, rows, "branch {branch} filtered scan");
+    }
+    rows
+}
+
+fn owned(rows: &[(u64, u64, &str)]) -> Vec<(u64, u64, String)> {
+    rows.iter()
+        .map(|&(id, lsn, text)| (id, lsn, text.to_owned()))
+        .collect()
+}
+
+fn assert_children(db: &Engine, compacted: bool, context: &str) {
+    let four = if compacted {
+        (4, 6, "four b1 v2")
+    } else {
+        (4, 5, "four b1")
+    };
+    let child = [(1, 1, "one"), (2, 4, "two b1"), (3, 3, "three"), four];
+    assert_eq!(visible_on(db, 1), owned(&child), "{context} child");
+    let grandchild = [
+        (1, 1, "one"),
+        (3, 3, "three"),
+        (4, 5, "four b1"),
+        (5, 7, "five b2"),
+    ];
+    assert_eq!(
+        visible_on(db, 2),
+        owned(&grandchild),
+        "{context} grandchild"
+    );
+}
+
+fn assert_branches(db: &Engine, compacted: bool, context: &str) {
+    let main = [(1, 4, "one v2"), (2, 2, "two")];
+    assert_eq!(
+        visible_on(db, MAIN_BRANCH_ID),
+        owned(&main),
+        "{context} main"
+    );
+    assert_children(db, compacted, context);
+}
+
+#[test]
+fn rust_reads_child_branches_written_by_either_engine() {
+    for (stage, name) in BRANCH_STAGES.iter().enumerate() {
+        write_branch_stage(&golden_root().join("db_rust").join(name), stage == 1);
+    }
+
+    for engine in ["db_rust", "db_blood"] {
+        for (stage, name) in BRANCH_STAGES.iter().enumerate() {
+            let context = format!("{engine}/{name}");
+            let copy = scratch(&format!("{engine}_{name}"));
+            copy_dir(&golden_root().join(engine).join(name), &copy);
+            let mut db = open(&copy).unwrap();
+            assert_branches(&db, stage == 1, &context);
+
+            // Compacting `main` under the children must not change what they read.
+            db.put(MAIN_BRANCH_ID, record(1, "one v3")).unwrap();
+            db.delete(MAIN_BRANCH_ID, 2).unwrap();
+            db.flush_memtable(MAIN_BRANCH_ID).unwrap();
+            db.put(MAIN_BRANCH_ID, record(9, "nine")).unwrap();
+            db.flush_memtable(MAIN_BRANCH_ID).unwrap();
+            db.compact_l0_to_l1(MAIN_BRANCH_ID).unwrap().unwrap();
+            drop(db);
+            assert_children(&open(&copy).unwrap(), stage == 1, &context);
+            fs::remove_dir_all(copy).unwrap();
+        }
+    }
 }
 
 #[test]

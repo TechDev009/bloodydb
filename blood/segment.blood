@@ -808,16 +808,12 @@ pub fn SegmentReader.read_record_row(
     .Some(bloodydb.record.decode_record(r.records_bytes[start..end])?)
 }
 
-/// Binary searches `IdIndex` for `record_id` and returns the highest-LSN entry `<= snapshot_lsn`.
-pub fn SegmentReader.lookup_record(
-    r: SegmentReader,
-    record_id: u64,
-    snapshot_lsn: u64,
-    now_ns: u64,
-) -> bloodydb.memtable.MemLookup fails { bloodydb.error.DbError } {
+/// Binary searches `IdIndex` for `record_id` and returns the row and tombstone flag of its
+/// highest-LSN entry `<= snapshot_lsn`.
+pub fn SegmentReader.find_row(r: SegmentReader, record_id: u64, snapshot_lsn: u64) -> Option<(u32, bool)> {
     let n = r.meta.record_count.to_u64()
     if n == 0u64 {
-        return .NotFound
+        return .None
     }
     // Lower bound binary search for record_id
     let lo: u64 = 0u64
@@ -847,21 +843,30 @@ pub fn SegmentReader.lookup_record(
         let flags = bloodydb.primitives.read_u32_le(r.records_bytes, entry_off + 12u64) ?? 0u32
         if r.row_meta(row_idx) is .Some(rm) {
             if rm.lsn <= snapshot_lsn {
-                if (flags & 1u32) != 0u32 {
-                    return .Deleted
-                }
-                if rm.expires_at_ns != 0u64 && now_ns >= rm.expires_at_ns {
-                    return .Deleted
-                }
-                match r.read_record_row(row_idx)? {
-                    .Some(rec) => return .Found(move rec),
-                    .None => return .Deleted,
-                }
+                return .Some((row_idx, (flags & 1u32) != 0u32))
             }
         }
         idx = idx + 1u64
     }
-    .NotFound
+    .None
+}
+
+/// Point lookup of `record_id` in this segment at `(snapshot_lsn, now_ns)`.
+pub fn SegmentReader.lookup_record(
+    r: SegmentReader,
+    record_id: u64,
+    snapshot_lsn: u64,
+    now_ns: u64,
+) -> bloodydb.memtable.MemLookup fails { bloodydb.error.DbError } {
+    let .Some((row_idx, tombstone)) = r.find_row(record_id, snapshot_lsn) else { return .NotFound }
+    let .Some(rm) = r.row_meta(row_idx) else { return .NotFound }
+    if tombstone || (rm.expires_at_ns != 0u64 && now_ns >= rm.expires_at_ns) {
+        return .Deleted
+    }
+    match r.read_record_row(row_idx)? {
+        .Some(rec) => .Found(move rec),
+        .None => .Deleted,
+    }
 }
 
 /// Binary searches `IdIndex` for `record_id` and returns its first (highest-LSN) `row_idx`.

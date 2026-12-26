@@ -148,29 +148,31 @@ pub fn Memtable.delete(mut t: Memtable, record_id: u64, lsn: u64, created_at_ns:
     row_idx
 }
 
-pub fn Memtable.get(t: Memtable, record_id: u64, snapshot_lsn: u64, now_ns: u64) -> MemLookup {
+/// Row of the newest entry for `record_id` at `snapshot_lsn`, tombstones included.
+pub fn Memtable.find_row(t: Memtable, record_id: u64, snapshot_lsn: u64) -> Option<u32> {
     let vs_opt = t.versions.get_view(record_id)
-    let .Some(vs) = vs_opt else { return .NotFound }
+    let .Some(vs) = vs_opt else { return .None }
     let i = vs.len()
     while i > 0u64 {
         i = i - 1u64
-        let row_idx = vs[i].to_u64()
-        let entry_lsn = t.entries[row_idx].lsn()
-        if entry_lsn <= snapshot_lsn {
-            match t.entries[row_idx] {
-                .Put(rec) => {
-                    if is_expired(rec, now_ns) {
-                        return .Deleted
-                    }
-                    return .Found(rec.clone())
-                },
-                .Tombstone { .. } => {
-                    return .Deleted
-                },
-            }
+        if t.entries[vs[i].to_u64()].lsn() <= snapshot_lsn {
+            return .Some(vs[i])
         }
     }
-    .NotFound
+    .None
+}
+
+pub fn Memtable.get(t: Memtable, record_id: u64, snapshot_lsn: u64, now_ns: u64) -> MemLookup {
+    let .Some(row_idx) = t.find_row(record_id, snapshot_lsn) else { return .NotFound }
+    match t.entries[row_idx.to_u64()] {
+        .Put(rec) => {
+            if is_expired(rec, now_ns) {
+                return .Deleted
+            }
+            .Found(rec.clone())
+        },
+        .Tombstone { .. } => .Deleted,
+    }
 }
 
 pub fn Memtable.filter_visible_rows(

@@ -40,15 +40,25 @@ fn record(id: u64, text: str) -> bloodydb.record.Record {
     }
 }
 
+/// Manifests and WALs of `main` and the two child branches the workloads create.
+fn flat_files() -> Vec<str> {
+    let files: Vec<str> = Vec.new()
+    let branch: u64 = 0u64
+    while branch <= 2u64 {
+        files.push("shard_0_branch_${branch}.manifest")
+        let seq: u64 = 1u64
+        while seq <= 8u64 {
+            files.push("wal_0_b${branch}_${seq}.log")
+            seq = seq + 1u64
+        }
+        branch = branch + 1u64
+    }
+    files
+}
+
 /// Removes a previous run's files so the fixture is exactly what this run writes.
 fn clear(dir: str) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
-    let files: Vec<str> = Vec.new()
-    files.push("shard_0_branch_0.manifest")
-    let seq: u64 = 1u64
-    while seq <= 8u64 {
-        files.push("wal_0_b0_${seq}.log")
-        seq = seq + 1u64
-    }
+    let files = flat_files()
     try {
         let i: u64 = 0u64
         while i < files.len() {
@@ -62,10 +72,161 @@ fn clear(dir: str) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
         e => fail bloodydb.error.from_io(dir, e),
     }
     let seg: u64 = 1u64
-    while seg <= 8u64 {
+    while seg <= 12u64 {
         bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path(dir, 0u16, seg))?
         seg = seg + 1u64
     }
+}
+
+fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    try {
+        if std.sys.Fs.exists(from)? {
+            let bytes = std.sys.Fs.read(from)?
+            std.sys.Fs.write(to, bytes)?
+        }
+    } catch {
+        e => fail bloodydb.error.from_io(from, e),
+    }
+}
+
+/// Copies a branch fixture so it can be written to without touching the committed one.
+fn copy_db(from: str, to: str) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    clear(to)?
+    try { std.sys.Fs.make_dir_all(to)? } catch { e => fail bloodydb.error.from_io(to, e) }
+    let files = flat_files()
+    let i: u64 = 0u64
+    while i < files.len() {
+        copy_file(std.path.join(from, files[i]), std.path.join(to, files[i]))?
+        i = i + 1u64
+    }
+    let names: Vec<str> = Vec.new()
+    names.push("records.dat")
+    names.push("meta.roar")
+    names.push("text.bm25")
+    names.push("vec.idx")
+    names.push("graph.csr")
+    names.push("segment.meta")
+    let seg: u64 = 1u64
+    while seg <= 12u64 {
+        let src = bloodydb.shard.segment_dir_path(from, 0u16, seg)
+        let dst = bloodydb.shard.segment_dir_path(to, 0u16, seg)
+        if segment_exists(from, seg)? {
+            try { std.sys.Fs.make_dir_all(dst)? } catch { e => fail bloodydb.error.from_io(dst, e) }
+            let n: u64 = 0u64
+            while n < names.len() {
+                copy_file(std.path.join(src, names[n]), std.path.join(dst, names[n]))?
+                n = n + 1u64
+            }
+        }
+        seg = seg + 1u64
+    }
+}
+
+fn segment_exists(dir: str, seg: u64) -> bool needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let path = bloodydb.shard.segment_dir_path(dir, 0u16, seg)
+    try { std.sys.Fs.exists(path)? } catch { e => fail bloodydb.error.from_io(path, e) }
+}
+
+/// `main` -> child 1 -> grandchild 2, then optionally a compaction of both parents.
+fn write_branch_stage(dir: str, compact: bool) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    clear(dir)?
+    let db = bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?
+    let first: Vec<bloodydb.record.Record> = Vec.new()
+    first.push(record(1u64, "one"))
+    first.push(record(2u64, "two"))
+    first.push(record(3u64, "three"))
+    let _ = db.put_batch(0u64, move first)?
+
+    assert db.create_branch(0u64, 0u64, 0u64, false)? == 1u64
+    let _ = db.put(1u64, record(2u64, "two b1"))?
+    let _ = db.put(1u64, record(4u64, "four b1"))?
+    let _ = db.put(0u64, record(1u64, "one v2"))?
+    let _ = db.delete(0u64, 3u64)?
+    let _ = db.flush_branch_to_segment(0u64, 0u8)?
+
+    assert db.create_branch(1u64, 0u64, 0u64, false)? == 2u64
+    let _ = db.delete(2u64, 2u64)?
+    let _ = db.put(2u64, record(5u64, "five b2"))?
+
+    if compact {
+        let _ = db.put(1u64, record(4u64, "four b1 v2"))?
+        let _ = db.flush_branch_to_segment(1u64, 0u8)?
+        assert db.compact_branch(1u64)?.new_segment_id is .Some(_)
+        assert db.compact_branch(0u64)?.new_segment_id is .Some(_)
+        // Segments 1 and 3 are pinned by a child; 2 and 4 are not.
+        assert segment_exists(dir, 1u64)? && segment_exists(dir, 3u64)?
+        assert !segment_exists(dir, 2u64)? && !segment_exists(dir, 4u64)?
+    }
+}
+
+/// `"id:lsn:text"` of every visible record, checked against the filtered scan too.
+fn visible(
+    db: bloodydb.shard.ShardEngine,
+    branch: u64,
+) -> str needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+    let out: str = ""
+    let count: u64 = 0u64
+    let id: u64 = 1u64
+    while id <= 9u64 {
+        if db.get(branch, id, .None)? is .Some(r) {
+            let text = match r.text { .Some(t) => t, .None => "" }
+            out = "${out}${id}:${r.lsn}:${text};"
+            count = count + 1u64
+        }
+        id = id + 1u64
+    }
+
+    let by_attr = bloodydb.memtable.MemFilter.empty()
+    by_attr.attrs.push(bloodydb.record.AttrEntry { key_id: 1u32, val: bloodydb.record.AttrVal.Str("agent_mem") })
+    let filters: Vec<bloodydb.memtable.MemFilter> = Vec.new()
+    filters.push(bloodydb.memtable.MemFilter.empty())
+    filters.push(move by_attr)
+    let f: u64 = 0u64
+    while f < filters.len() {
+        let rows = db.filter_records(branch, filters[f].clone(), .None)?
+        assert rows.len() == count
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let got = db.get(branch, rows[i].id, .None)?
+            assert got is .Some(r) && r.lsn == rows[i].lsn
+            i = i + 1u64
+        }
+        f = f + 1u64
+    }
+    out
+}
+
+fn assert_branches(
+    db: bloodydb.shard.ShardEngine,
+    compacted: bool,
+) needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+    assert visible(db, 0u64)? == "1:4:one v2;2:2:two;"
+    let four = if compacted { "4:6:four b1 v2;" } else { "4:5:four b1;" }
+    assert visible(db, 1u64)? == "1:1:one;2:4:two b1;3:3:three;${four}"
+    assert visible(db, 2u64)? == "1:1:one;3:3:three;4:5:four b1;5:7:five b2;"
+}
+
+/// Writes on every branch of the other engine's database and compacts `main` under its children.
+fn check_branch_fixture(
+    dir: str,
+    scratch: str,
+    compacted: bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    copy_db(dir, scratch)?
+    let db = bloodydb.shard.ShardEngine.open(scratch, 0u16, policy())?
+    assert_branches(db, compacted)?
+
+    let _ = db.put(0u64, record(1u64, "one v3"))?
+    let _ = db.delete(0u64, 2u64)?
+    let _ = db.flush_branch_to_segment(0u64, 0u8)?
+    let _ = db.put(0u64, record(9u64, "nine"))?
+    let _ = db.flush_branch_to_segment(0u64, 0u8)?
+    assert db.compact_branch(0u64)?.new_segment_id is .Some(_)
+
+    let reopened = bloodydb.shard.ShardEngine.open(scratch, 0u16, policy())?
+    let four = if compacted { "4:6:four b1 v2;" } else { "4:5:four b1;" }
+    assert visible(reopened, 1u64)? == "1:1:one;2:4:two b1;3:3:three;${four}"
+    assert visible(reopened, 2u64)? == "1:1:one;3:3:three;4:5:four b1;5:7:five b2;"
 }
 
 fn write_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
@@ -85,9 +246,7 @@ fn write_stage(dir: str, stage: u64) needs { std.sys.Fs, std.sys.Clock } fails {
     }
     if stage >= 2u64 {
         let _ = db.compact_branch(0u64)?
-        // Compaction leaves superseded folders for the caller; Rust unlinks them.
-        bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path(dir, 0u16, 1u64))?
-        bloodydb.segment.remove_segment_bundle(bloodydb.shard.segment_dir_path(dir, 0u16, 2u64))?
+        assert !segment_exists(dir, 1u64)? && !segment_exists(dir, 2u64)?
     }
     if stage >= 3u64 {
         let _ = db.put(0u64, record(5u64, "five"))?
@@ -155,6 +314,18 @@ test "cross engine: Blood writes database fixtures and reads Rust's" {
             stage = stage + 1u64
         }
 
+        let branch_names: Vec<str> = Vec.new()
+        branch_names.push("branch")
+        branch_names.push("branch_compact")
+        let b: u64 = 0u64
+        while b < branch_names.len() {
+            let name = branch_names[b]
+            let dir = "../golden_vectors/db_blood/$name"
+            write_branch_stage(dir, b == 1u64)?
+            assert_branches(bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?, b == 1u64)?
+            b = b + 1u64
+        }
+
         // The Rust fixtures are read in place: opening a cleanly closed database writes nothing.
         if std.sys.Fs.exists("../golden_vectors/db_rust")? {
             let r: u64 = 0u64
@@ -162,6 +333,14 @@ test "cross engine: Blood writes database fixtures and reads Rust's" {
                 let name = names[r]
                 assert_stage("../golden_vectors/db_rust/$name", r)?
                 r = r + 1u64
+            }
+            let c: u64 = 0u64
+            while c < branch_names.len() {
+                let name = branch_names[c]
+                let dir = "../golden_vectors/db_rust/$name"
+                assert_branches(bloodydb.shard.ShardEngine.open(dir, 0u16, policy())?, c == 1u64)?
+                check_branch_fixture(dir, "../target/cross_engine_blood/$name", c == 1u64)?
+                c = c + 1u64
             }
         }
     }
