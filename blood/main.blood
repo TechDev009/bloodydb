@@ -217,7 +217,7 @@ fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, s
 }
 
 fn bench_regime_queries(
-    col: bloodydb.query.HybridCollection,
+    mut col: bloodydb.query.HybridCollection,
     label: str,
     tenant_id: u32,
     dim: u64,
@@ -334,9 +334,9 @@ fn run_scale_benchmark(
     write_line("1. Group-commit WAL + HNSW + BM25 ingest: ${ingest_ms} ms (${ingest_rps} rec/s)")
 
     // Benchmark all 3 filtered vector regimes on the live 10k HNSW graph
-    bench_regime_queries(col, "2a. Regime 1 (1% sel, 100 rows)", 1u32, dim, n_queries)?
-    bench_regime_queries(col, "2b. Regime 2 (48% sel, ~4800 rows)", 2u32, dim, n_queries)?
-    bench_regime_queries(col, "2c. Regime 3 (3% sel, 300 rows)", 3u32, dim, n_queries)?
+    bench_regime_queries(mut col, "2a. Regime 1 (1% sel, 100 rows)", 1u32, dim, n_queries)?
+    bench_regime_queries(mut col, "2b. Regime 2 (48% sel, ~4800 rows)", 2u32, dim, n_queries)?
+    bench_regime_queries(mut col, "2c. Regime 3 (3% sel, 300 rows)", 3u32, dim, n_queries)?
 
     // Flush 10k records to immutable segment bundle
     let tf0 = std.sys.Clock.now()

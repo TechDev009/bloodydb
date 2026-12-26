@@ -320,6 +320,43 @@ fn format_score_4dp(score: f32) -> str {
     }
 }
 
+fn has_live_row(segment: bloodydb.view.SegmentRows, hidden: Set<u64>) -> bool {
+    if hidden.is_empty() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < segment.rows.len() {
+        if !hidden.contains(segment.row_to_pos[segment.rows[i].to_u64()].to_u64()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Searches the listed rows of one segment: through its graph when most of it is visible, by
+/// scanning otherwise.
+fn search_segment(
+    vr: bloodydb.companions.VecSegmentReader,
+    rows: Vec<u32>,
+    query: Vec<f32>,
+    top_k: u64,
+    ef_base: u64,
+    mut regime: Option<bloodydb.hnsw.SearchRegime>,
+) -> Vec<bloodydb.companions.VecSegHit> {
+    if vr.has_frozen_hnsw()
+        && rows.len() > bloodydb.hnsw.EXACT_SIMD_SCAN_THRESHOLD
+        && rows.len() >= vr.row_count / 2u64
+    {
+        if regime is .None {
+            regime = .Some(bloodydb.hnsw.SearchRegime.InlineFilteredHnsw)
+        }
+        vr.search_frozen_hnsw(rows, query, top_k, ef_base)
+    } else {
+        vr.search_3tier(rows, query, top_k)
+    }
+}
+
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
 /// and 1-hop CSR/graph adjacency.
 pub struct HybridCollection {
@@ -330,6 +367,7 @@ pub struct HybridCollection {
     pub version_to_row: Map<u64, u32>,
     pub graph_adj: Map<u64, Vec<GraphAdjEntry>>,
     pub next_row_idx: u32,
+    pub views: bloodydb.view.ViewCache,
 }
 
 pub fn HybridCollection.open(
@@ -401,6 +439,7 @@ pub fn HybridCollection.open(
         version_to_row: move version_to_row,
         graph_adj: move graph_adj,
         next_row_idx,
+        views: bloodydb.view.ViewCache.new(),
     }
 }
 
@@ -596,7 +635,7 @@ pub fn HybridCollection.create_branch(
 /// 4. Exponential recency decay + importance weighting
 /// 5. Optional `MAX_TOKENS` compact context serialization via `BudgetedWriter`
 pub fn HybridCollection.query(
-    col: HybridCollection,
+    mut col: HybridCollection,
     q: HybridQuery,
 ) -> HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     if q.top_k == 0u64 {
@@ -608,8 +647,16 @@ pub fn HybridCollection.query(
     }
 
     // Stage 1: Zero-clone MVCC + TTL + RoaringBitmap metadata pre-filter
-    let visible_metas = col.shard.filter_visible_meta(q.branch_id, q.filter, q.snapshot_lsn)?
-    if visible_metas.is_empty() {
+    let mem: Vec<bloodydb.shard.VisibleMeta> = Vec.new()
+    let cacheable = false
+    let at = col.views.find(col.shard, q.branch_id, q.filter, q.snapshot_lsn, mut mem, mut cacheable)?
+    let base = col.views.views[at].metas.len()
+    let hidden: Set<u64> = if cacheable {
+        bloodydb.view.hidden_positions(col.shard, col.views.views[at], q.branch_id)
+    } else {
+        Set.new()
+    }
+    if hidden.len() == base && mem.is_empty() {
         let empty_ctx: Option<str> = match q.max_tokens {
             .Some(budget) => {
                 let w = BudgetedWriter.new("# bloodydb hits (0)", budget)
@@ -624,37 +671,37 @@ pub fn HybridCollection.query(
         }
     }
 
+    // Cached segment rows are at positions `0..base`, memtable rows after them.
     let allowed_mask = bloodydb.primitives.RoaringBitmap.new()
     let row_to_pos: Map<u32, u64> = Map.new()
-    let seg_positions: Vec<u64> = Vec.new()
-    let id_to_pos: Map<u64, u64> = Map.new()
+    let mem_id_to_pos: Map<u64, u64> = Map.new()
     let need_graph = !q.graph_seed_ids.is_empty()
+    let id_to_pos: Map<u64, u64> = Map.new()
+    if need_graph {
+        let bi: u64 = 0u64
+        while bi < base {
+            if !hidden.contains(bi) {
+                id_to_pos.insert(col.views.views[at].metas[bi].record_id, bi)
+            }
+            bi = bi + 1u64
+        }
+    }
 
     let vi: u64 = 0u64
-    while vi < visible_metas.len() {
-        let meta = visible_metas[vi]
-        match meta.source {
-            .Memtable { .. } => {
-                let key = version_key(meta.source_branch_id, meta.lsn)
-                if col.version_to_row.lookup(key) is .Some(row_idx) {
-                    let _ = allowed_mask.insert(row_idx)
-                    row_to_pos.insert(row_idx, vi)
-                    if need_graph {
-                        id_to_pos.insert(meta.record_id, vi)
-                    }
-                }
-            },
-            .Segment { .. } => {
-                seg_positions.push(vi)
-                if need_graph {
-                    id_to_pos.insert(meta.record_id, vi)
-                }
-            },
+    while vi < mem.len() {
+        let meta = mem[vi]
+        let key = version_key(meta.source_branch_id, meta.lsn)
+        if col.version_to_row.lookup(key) is .Some(row_idx) {
+            let _ = allowed_mask.insert(row_idx)
+            row_to_pos.insert(row_idx, base + vi)
+            if need_graph {
+                id_to_pos.insert(meta.record_id, base + vi)
+            }
         }
         vi = vi + 1u64
     }
 
-    let has_segments = !seg_positions.is_empty()
+    let has_segments = !col.views.views[at].segments.is_empty()
     let candidate_k = q.top_k * 4u64
 
     // Stage 2a: 3-regime filtered vector search (memtable) + direct zero-alloc f16 segment scoring
@@ -674,76 +721,46 @@ pub fn HybridCollection.query(
                 }
             }
             if has_segments {
-                // seg_positions is already grouped by (branch_id, seg_idx) with ascending row_idx;
-                // iterate contiguous runs directly with zero Map allocations and binary-search hit rows.
                 let si: u64 = 0u64
-                while si < seg_positions.len() {
-                    let first_pos = seg_positions[si]
-                    if visible_metas[first_pos].source is .Segment { branch_id: sb, seg_idx: sidx, .. } {
-                        let run_end = si + 1u64
-                        while run_end < seg_positions.len() {
-                            let np = seg_positions[run_end]
-                            if visible_metas[np].source is .Segment { branch_id: nb, seg_idx: nidx, .. } {
-                                if nb == sb && nidx == sidx {
-                                    run_end = run_end + 1u64
-                                } else {
-                                    break
-                                }
-                            } else {
-                                break
+                while si < col.views.views[at].segments.len() {
+                    let sb = col.views.views[at].segments[si].branch_id
+                    let sidx = col.views.views[at].segments[si].seg_idx
+                    // Superseded rows are rare, so only then is the row list copied without them.
+                    let live: Vec<u32> = Vec.new()
+                    if !hidden.is_empty() {
+                        let ri: u64 = 0u64
+                        while ri < col.views.views[at].segments[si].rows.len() {
+                            let row = col.views.views[at].segments[si].rows[ri]
+                            let pos = col.views.views[at].segments[si].row_to_pos[row.to_u64()]
+                            if !hidden.contains(pos.to_u64()) {
+                                live.push(row)
                             }
+                            ri = ri + 1u64
                         }
-                        if col.shard.branches.get_view(sb) is .Some(branch) {
-                            if sidx < branch.segments.len() {
-                                if branch.segments[sidx].vec_index is .Some(vr) {
-                                    let run_len = run_end - si
-                                    let srows: Vec<u32> = Vec.with_capacity(run_len)
-                                    let rpos: Vec<u64> = Vec.with_capacity(run_len)
-                                    let pi = si
-                                    while pi < run_end {
-                                        let p = seg_positions[pi]
-                                        if visible_metas[p].source is .Segment { row_idx: srow, .. } {
-                                            srows.push(srow)
-                                            rpos.push(p)
-                                        }
-                                        pi = pi + 1u64
-                                    }
-                                    let shits = if vr.has_frozen_hnsw()
-                                        && srows.len() > bloodydb.hnsw.EXACT_SIMD_SCAN_THRESHOLD
-                                        && srows.len() >= vr.row_count / 2u64
-                                    {
-                                        if vector_regime is .None {
-                                            vector_regime = .Some(bloodydb.hnsw.SearchRegime.InlineFilteredHnsw)
-                                        }
-                                        vr.search_frozen_hnsw(srows, vq, candidate_k, q.ef_base)
-                                    } else {
-                                        vr.search_3tier(srows, vq, candidate_k)
-                                    }
-                                    let shi: u64 = 0u64
-                                    while shi < shits.len() {
-                                        let target_row = shits[shi].row_idx
-                                        let lo: u64 = 0u64
-                                        let hi = srows.len()
-                                        while lo < hi {
-                                            let mid = lo + (hi - lo) / 2u64
-                                            if srows[mid] < target_row {
-                                                lo = mid + 1u64
-                                            } else {
-                                                hi = mid
-                                            }
-                                        }
-                                        if lo < srows.len() && srows[lo] == target_row {
-                                            vec_hits.push(PosScore { pos: rpos[lo], score: shits[shi].score })
-                                        }
-                                        shi = shi + 1u64
-                                    }
-                                }
-                            }
-                        }
-                        si = run_end
-                    } else {
-                        si = si + 1u64
                     }
+                    if col.shard.branches.get_view(sb) is .Some(branch) {
+                        if sidx < branch.segments.len() {
+                            if branch.segments[sidx].vec_index is .Some(vr) {
+                                let shits = if hidden.is_empty() {
+                                    search_segment(vr, col.views.views[at].segments[si].rows, vq, candidate_k, q.ef_base, mut vector_regime)
+                                } else {
+                                    search_segment(vr, live, vq, candidate_k, q.ef_base, mut vector_regime)
+                                }
+                                let shi: u64 = 0u64
+                                while shi < shits.len() {
+                                    let row = shits[shi].row_idx.to_u64()
+                                    if row < col.views.views[at].segments[si].row_to_pos.len() {
+                                        let pos = col.views.views[at].segments[si].row_to_pos[row]
+                                        if pos != bloodydb.view.NO_POS {
+                                            vec_hits.push(PosScore { pos: pos.to_u64(), score: shits[shi].score })
+                                        }
+                                    }
+                                    shi = shi + 1u64
+                                }
+                            }
+                        }
+                    }
+                    si = si + 1u64
                 }
                 if vector_regime is .None && !vec_hits.is_empty() {
                     vector_regime = .Some(bloodydb.hnsw.SearchRegime.ExactSimdScan)
@@ -770,55 +787,31 @@ pub fn HybridCollection.query(
             }
         }
         if has_segments {
-            let seg_groups: Map<u64, Vec<u64>> = Map.new()
             let si: u64 = 0u64
-            while si < seg_positions.len() {
-                let pos = seg_positions[si]
-                if visible_metas[pos].source is .Segment { branch_id: sb, seg_idx: sidx, .. } {
-                    let sk = seg_key_pack(sb, sidx)
-                    let list = match seg_groups.remove(sk) {
-                        .Some(existing) => existing,
-                        .None => Vec.new(),
-                    }
-                    list.push(pos)
-                    seg_groups.insert(sk, move list)
-                }
-                si = si + 1u64
-            }
-            let skeys = seg_groups.keys_view()
-            let ski: u64 = 0u64
-            while ski < skeys.len() {
-                let sk = skeys[ski]
-                let sb = sk >> 32u64
-                let sidx = sk & 0xFFFFFFFFu64
-                if seg_groups.get_view(sk) is .Some(plist) {
-                    if col.shard.branches.get_view(sb) is .Some(branch) {
-                        if sidx < branch.segments.len() {
-                            if branch.segments[sidx].bm25 is .Some(bm) {
-                                let smask = bloodydb.primitives.RoaringBitmap.new()
-                                let srow_to_pos: Map<u32, u64> = Map.new()
-                                let pi: u64 = 0u64
-                                while pi < plist.len() {
-                                    let p = plist[pi]
-                                    if visible_metas[p].source is .Segment { row_idx: srow, .. } {
-                                        let _ = smask.insert(srow)
-                                        srow_to_pos.insert(srow, p)
+            while si < col.views.views[at].segments.len() {
+                let sb = col.views.views[at].segments[si].branch_id
+                let sidx = col.views.views[at].segments[si].seg_idx
+                if col.shard.branches.get_view(sb) is .Some(branch) {
+                    if sidx < branch.segments.len() {
+                        if branch.segments[sidx].bm25 is .Some(bm) {
+                            let smask = col.views.views[at].segments[si].mask.clone()
+                            // Superseded rows are dropped after scoring, so ask for that many more.
+                            let shits = bm.search(tq, .Some(smask), candidate_k + hidden.len())
+                            let shi: u64 = 0u64
+                            while shi < shits.len() {
+                                let row = shits[shi].row_idx.to_u64()
+                                if row < col.views.views[at].segments[si].row_to_pos.len() {
+                                    let pos = col.views.views[at].segments[si].row_to_pos[row]
+                                    if pos != bloodydb.view.NO_POS && !hidden.contains(pos.to_u64()) {
+                                        bm25_hits.push(PosScore { pos: pos.to_u64(), score: shits[shi].score })
                                     }
-                                    pi = pi + 1u64
                                 }
-                                let shits = bm.search(tq, .Some(smask), candidate_k)
-                                let shi: u64 = 0u64
-                                while shi < shits.len() {
-                                    if srow_to_pos.lookup(shits[shi].row_idx) is .Some(pos) {
-                                        bm25_hits.push(PosScore { pos, score: shits[shi].score })
-                                    }
-                                    shi = shi + 1u64
-                                }
+                                shi = shi + 1u64
                             }
                         }
                     }
                 }
-                ski = ski + 1u64
+                si = si + 1u64
             }
             sort_pos_scores_desc(mut bm25_hits)
             if bm25_hits.len() > candidate_k {
@@ -847,46 +840,45 @@ pub fn HybridCollection.query(
             gi = gi + 1u64
         }
         if has_segments {
-            let seen_segs: Set<u64> = Set.new()
             let si: u64 = 0u64
-            while si < seg_positions.len() {
-                let pos = seg_positions[si]
-                if visible_metas[pos].source is .Segment { branch_id: sb, seg_idx: sidx, .. } {
-                    let sk = seg_key_pack(sb, sidx)
-                    if !seen_segs.contains(sk) {
-                        let _ = seen_segs.insert(sk)
-                        if col.shard.branches.get_view(sb) is .Some(branch) {
-                            if sidx < branch.segments.len() {
-                                let seg = branch.segments[sidx]
-                                if seg.csr is .Some(csr) {
-                                    let sgi: u64 = 0u64
-                                    while sgi < q.graph_seed_ids.len() {
-                                        let seed_id = q.graph_seed_ids[sgi]
-                                        if seg.lookup_row_idx(seed_id) is .Some(srow) {
-                                            let fwd = csr.fwd_edges(srow)
-                                            let fi: u64 = 0u64
-                                            while fi < fwd.len() {
-                                                let e = fwd[fi]
-                                                if id_to_pos.lookup(e.target_record_id) is .Some(nb_pos) {
-                                                    let prev = graph_boosts.lookup(nb_pos) ?? 0.0f32
-                                                    graph_boosts.insert(nb_pos, prev + e.weight * q.graph_weight)
-                                                }
-                                                fi = fi + 1u64
-                                            }
-                                            let rev = csr.rev_edges(srow)
-                                            let ri: u64 = 0u64
-                                            while ri < rev.len() {
-                                                let e = rev[ri]
-                                                if id_to_pos.lookup(e.target_record_id) is .Some(nb_pos) {
-                                                    let prev = graph_boosts.lookup(nb_pos) ?? 0.0f32
-                                                    graph_boosts.insert(nb_pos, prev + e.weight * q.graph_weight)
-                                                }
-                                                ri = ri + 1u64
-                                            }
+            while si < col.views.views[at].segments.len() {
+                let sb = col.views.views[at].segments[si].branch_id
+                let sidx = col.views.views[at].segments[si].seg_idx
+                // A segment whose every row is superseded no longer contributes edges.
+                if !has_live_row(col.views.views[at].segments[si], hidden) {
+                    si = si + 1u64
+                    continue
+                }
+                if col.shard.branches.get_view(sb) is .Some(branch) {
+                    if sidx < branch.segments.len() {
+                        let seg = branch.segments[sidx]
+                        if seg.csr is .Some(csr) {
+                            let sgi: u64 = 0u64
+                            while sgi < q.graph_seed_ids.len() {
+                                let seed_id = q.graph_seed_ids[sgi]
+                                if seg.lookup_row_idx(seed_id) is .Some(srow) {
+                                    let fwd = csr.fwd_edges(srow)
+                                    let fi: u64 = 0u64
+                                    while fi < fwd.len() {
+                                        let e = fwd[fi]
+                                        if id_to_pos.lookup(e.target_record_id) is .Some(nb_pos) {
+                                            let prev = graph_boosts.lookup(nb_pos) ?? 0.0f32
+                                            graph_boosts.insert(nb_pos, prev + e.weight * q.graph_weight)
                                         }
-                                        sgi = sgi + 1u64
+                                        fi = fi + 1u64
+                                    }
+                                    let rev = csr.rev_edges(srow)
+                                    let ri: u64 = 0u64
+                                    while ri < rev.len() {
+                                        let e = rev[ri]
+                                        if id_to_pos.lookup(e.target_record_id) is .Some(nb_pos) {
+                                            let prev = graph_boosts.lookup(nb_pos) ?? 0.0f32
+                                            graph_boosts.insert(nb_pos, prev + e.weight * q.graph_weight)
+                                        }
+                                        ri = ri + 1u64
                                     }
                                 }
+                                sgi = sgi + 1u64
                             }
                         }
                     }
@@ -964,7 +956,11 @@ pub fn HybridCollection.query(
         && q.graph_seed_ids.is_empty()
     {
         let pi: u64 = 0u64
-        while pi < visible_metas.len() {
+        while pi < base + mem.len() && fused.len() < candidate_k {
+            if hidden.contains(pi) {
+                pi = pi + 1u64
+                continue
+            }
             fused.insert(pi, FusionAcc {
                 score: 1.0f32,
                 vec_rank: .None,
@@ -983,7 +979,8 @@ pub fn HybridCollection.query(
     while fk < fkeys.len() {
         let pos = fkeys[fk]
         if fused.lookup(pos) is .Some(acc) {
-            if col.shard.materialize_visible(visible_metas[pos])? is .Some(rec) {
+            let meta = if pos < base { col.views.views[at].metas[pos] } else { mem[pos - base] }
+            if col.shard.materialize_visible(meta)? is .Some(rec) {
                 let decay = match q.recency_half_life_ns {
                     .Some(hl) => recency_decay(now_ns, rec.created_at_ns, hl),
                     .None => 1.0f32,

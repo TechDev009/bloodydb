@@ -537,3 +537,85 @@ test "phase6: a fork ignores the files left by an interrupted drop" {
         assert_fork_ignores_leftover("/fork_half_drop")?
     }
 }
+
+/// (id, lsn, score) of every hit, for comparing two answers exactly.
+fn view_answer(mut col: bloodydb.query.HybridCollection, move q: bloodydb.query.HybridQuery) -> str
+    needs { std.sys.Clock } fails { bloodydb.error.DbError }
+{
+    let res = col.query(q)?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < res.hits.len() {
+        out.push_str("${res.hits[i].record.id}:${res.hits[i].record.lsn}:${res.hits[i].score};")
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn view_query(shape: u64, tenant: u64, seed_id: u64, snapshot: Option<u64>) -> bloodydb.query.HybridQuery {
+    let q = bloodydb.query.HybridQuery.new(0u64, 8u64)
+    q.snapshot_lsn = snapshot
+    if tenant < 3u64 { q.filter.tenant_id = .Some(tenant.to_u32()) }
+    if shape == 0u64 {
+        let v: Vec<f32> = Vec.new()
+        v.push(1.0f32)
+        v.push(0.5f32)
+        v.push(-0.5f32)
+        v.push(0.0f32)
+        q.vector_query = .Some(move v)
+    } else if shape == 1u64 {
+        q.text_query = .Some("alpha")
+    } else if shape == 2u64 {
+        q.graph_seed_ids.push(seed_id)
+    }
+    move q
+}
+
+/// A query without a snapshot reuses the cached segment view and lays newer writes over it; one
+/// pinned to the durable LSN lists every row again. They must answer alike.
+test "phase6: a cached view answers like a fresh one through writes and flushes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let col = bloodydb.query.HybridCollection.open("/view_cache", 0u16, fork_test_policy(), 4u64)?
+        let words: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+        let seed: u64 = 7u64
+        let step: u64 = 0u64
+        let compared: u64 = 0u64
+        while step < 400u64 {
+            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let roll = seed >> 33u64
+            let id = (roll >> 3u64) % 40u64 + 1u64
+            let action = roll % 20u64
+            if action == 0u64 && step > 40u64 {
+                let _ = col.shard.flush_branch_to_segment(0u64, 0u8)?
+            } else if action <= 2u64 {
+                let _ = col.delete(0u64, id)?
+            } else {
+                let rec = fork_test_record(id)
+                rec.tenant_id = ((roll >> 9u64) % 3u64).to_u32()
+                rec.text = .Some("${words[(roll >> 12u64) % 5u64]} ${words[(roll >> 16u64) % 5u64]}")
+                let v: Vec<f32> = Vec.new()
+                let d: u64 = 0u64
+                while d < 4u64 {
+                    v.push(((roll >> (d * 5u64)) % 100u64).to_f32() / 50.0f32 - 1.0f32)
+                    d = d + 1u64
+                }
+                rec.vector = .Some(move v)
+                rec.edges.push(bloodydb.record.Edge { target_id: (roll >> 20u64) % 40u64 + 1u64, kind: 1u16, weight: 1.0f32 })
+                let _ = col.put(0u64, move rec)?
+            }
+
+            let shape = (roll >> 24u64) % 4u64
+            let tenant = (roll >> 27u64) % 6u64
+            let seed_id = (roll >> 30u64) % 40u64 + 1u64
+            let durable = col.shard.durable_lsn(0u64)?
+            let cached = view_answer(mut col, view_query(shape, tenant, seed_id, .None))?
+            let again = view_answer(mut col, view_query(shape, tenant, seed_id, .None))?
+            let fresh = view_answer(mut col, view_query(shape, tenant, seed_id, .Some(durable)))?
+            assert again == cached
+            assert fresh == cached
+            if cached.len() > 0u64 { compared = compared + 1u64 }
+            step = step + 1u64
+        }
+        assert compared > 200u64
+    }
+}

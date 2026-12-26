@@ -1,0 +1,275 @@
+namespace bloodydb.view;
+
+// What a query can see. The segment half is the same until the segments change, so it is kept and
+// newer writes are laid over it, instead of listing every row on every query.
+
+/// Marks a row with no visible position in a dense row -> position table.
+pub const NO_POS: u32 = 4294967295u32
+
+/// Views kept at once, least recently used first out.
+const CACHED_VIEWS: u64 = 32u64
+
+/// The visible rows of one segment.
+pub struct SegmentRows {
+    pub branch_id: u64,
+    pub seg_idx: u64,
+    /// Visible row indexes, ascending.
+    pub rows: Vec<u32>,
+    /// Row index -> position in the view.
+    pub row_to_pos: Vec<u32>,
+    pub mask: bloodydb.primitives.RoaringBitmap,
+}
+
+pub struct SegmentView {
+    pub metas: Vec<bloodydb.shard.VisibleMeta>,
+    pub segments: Vec<SegmentRows>,
+    /// Earliest expiry among these rows, after which the view is stale.
+    pub expires_at_ns: u64,
+    /// The key this view was built for.
+    pub branch_id: u64,
+    pub tenant_id: Option<u32>,
+    pub agent_id: Option<u32>,
+    pub session_id: Option<u64>,
+    pub segment_ids: Vec<u64>,
+}
+
+fn same_u32(a: Option<u32>, b: Option<u32>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false },
+        .None => b is .None,
+    }
+}
+
+fn same_u64(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false },
+        .None => b is .None,
+    }
+}
+
+fn same_ids(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The segment rows among `all`, indexed per segment.
+fn build(
+    shard: bloodydb.shard.ShardEngine,
+    all: Vec<bloodydb.shard.VisibleMeta>,
+    mut mem: Vec<bloodydb.shard.VisibleMeta>,
+) -> SegmentView {
+    let metas: Vec<bloodydb.shard.VisibleMeta> = Vec.with_capacity(all.len())
+    let segments: Vec<SegmentRows> = Vec.new()
+    let expires_at_ns = std.u64.MAX
+    let i: u64 = 0u64
+    while i < all.len() {
+        let meta = all[i]
+        i = i + 1u64
+        if meta.source is .Segment { branch_id, seg_idx, row_idx } {
+            let last = segments.len()
+            if last == 0u64 || segments[last - 1u64].branch_id != branch_id || segments[last - 1u64].seg_idx != seg_idx {
+                segments.push(SegmentRows {
+                    branch_id,
+                    seg_idx,
+                    rows: Vec.new(),
+                    row_to_pos: Vec.new(),
+                    mask: bloodydb.primitives.RoaringBitmap.new(),
+                })
+            }
+            if shard.branches.get_view(branch_id) is .Some(branch) {
+                if seg_idx < branch.segments.len() {
+                    if branch.segments[seg_idx].row_meta(row_idx) is .Some(row) {
+                        if row.expires_at_ns != 0u64 && row.expires_at_ns < expires_at_ns {
+                            expires_at_ns = row.expires_at_ns
+                        }
+                    }
+                }
+            }
+            let at = segments.len() - 1u64
+            segments[at].rows.push(row_idx)
+            while segments[at].row_to_pos.len() <= row_idx.to_u64() {
+                segments[at].row_to_pos.push(NO_POS)
+            }
+            segments[at].row_to_pos[row_idx.to_u64()] = metas.len().to_u32()
+            let _ = segments[at].mask.insert(row_idx)
+            metas.push(meta)
+        } else {
+            mem.push(meta)
+        }
+    }
+    SegmentView {
+        metas: move metas,
+        segments: move segments,
+        expires_at_ns,
+        branch_id: 0u64,
+        tenant_id: .None,
+        agent_id: .None,
+        session_id: .None,
+        segment_ids: Vec.new(),
+    }
+}
+
+/// The memtable rows `filter` matches, on a branch without a parent.
+fn memtable_metas(
+    shard: bloodydb.shard.ShardEngine,
+    branch_id: u64,
+    filter: bloodydb.memtable.MemFilter,
+    mut out: Vec<bloodydb.shard.VisibleMeta>,
+) -> () needs { std.sys.Clock } {
+    let .Some(branch) = shard.branches.get_view(branch_id) else {
+        return
+    }
+    if branch.memtable.entries.len() == 0u64 {
+        return
+    }
+    let rows = branch.memtable.filter_visible_rows(filter, branch.wal.last_lsn, std.sys.Clock.now())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row_idx = rows[i]
+        if branch.memtable.entries[row_idx.to_u64()] is .Put(rec) {
+            out.push(bloodydb.shard.VisibleMeta {
+                record_id: rec.id,
+                lsn: rec.lsn,
+                source_branch_id: branch_id,
+                source: bloodydb.shard.RowSource.Memtable { branch_id, row_idx },
+            })
+        }
+        i = i + 1u64
+    }
+}
+
+fn take(mut views: Vec<SegmentView>, at: u64) -> Option<SegmentView> {
+    try { .Some(views.remove(at)?) } catch { _ => .None }
+}
+
+/// Views kept between queries, most recently used last.
+pub struct ViewCache {
+    pub views: Vec<SegmentView>,
+}
+
+pub fn ViewCache.new() -> ViewCache {
+    ViewCache { views: Vec.new() }
+}
+
+/// Returns the index in the cache of the view for everything `filter` matches on `branch_id`, and
+/// fills `mem` with the memtable rows that go with it. `cacheable` is false when the view was built
+/// for this query alone and already leaves superseded rows out.
+pub fn ViewCache.find(
+    mut cache: ViewCache,
+    shard: bloodydb.shard.ShardEngine,
+    branch_id: u64,
+    filter: bloodydb.memtable.MemFilter,
+    snapshot_lsn: Option<u64>,
+    mut mem: Vec<bloodydb.shard.VisibleMeta>,
+    mut cacheable: bool,
+) -> u64 needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+    // Attribute and time-window filters are built each time: the first is rare, the second moves
+    // with every query and would only churn the cache.
+    let plain = (snapshot_lsn is .None) && filter.attrs.is_empty() && (filter.min_created_at_ns is .None)
+    let ids_opt: Option<Vec<u64>> = if plain { shard.standalone_segment_ids(branch_id) } else { .None }
+    cacheable = ids_opt is .Some(_)
+
+    // Drop views built for one query only, and views of replaced segments.
+    let i: u64 = 0u64
+    while i < cache.views.len() {
+        let stale = cache.views[i].branch_id == std.u64.MAX
+            || (cache.views[i].branch_id == branch_id
+                && (ids_opt is .Some(ids) && !same_ids(cache.views[i].segment_ids, ids)))
+        if stale {
+            let _ = take(mut cache.views, i)
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let .Some(ids) = move ids_opt else {
+        let all = shard.filter_visible_meta(branch_id, filter, snapshot_lsn)?
+        let view = build(shard, all, mut mem)
+        view.branch_id = std.u64.MAX
+        cache.views.push(move view)
+        return cache.views.len() - 1u64
+    }
+
+    memtable_metas(shard, branch_id, filter, mut mem)
+    let now_ns = std.sys.Clock.now()
+    let j: u64 = 0u64
+    while j < cache.views.len() {
+        if cache.views[j].branch_id == branch_id
+            && same_u32(cache.views[j].tenant_id, filter.tenant_id)
+            && same_u32(cache.views[j].agent_id, filter.agent_id)
+            && same_u64(cache.views[j].session_id, filter.session_id)
+        {
+            if take(mut cache.views, j) is .Some(hit) {
+                if now_ns < hit.expires_at_ns {
+                    cache.views.push(move hit)
+                    return cache.views.len() - 1u64
+                }
+            }
+            break
+        }
+        j = j + 1u64
+    }
+
+    let all = shard.filter_visible_meta(branch_id, filter, .None)?
+    let superseded: Vec<bloodydb.shard.VisibleMeta> = Vec.new()
+    let view = build(shard, all, mut superseded)
+    view.branch_id = branch_id
+    view.tenant_id = filter.tenant_id
+    view.agent_id = filter.agent_id
+    view.session_id = filter.session_id
+    view.segment_ids = move ids
+    while cache.views.len() >= CACHED_VIEWS {
+        let _ = take(mut cache.views, 0u64)
+    }
+    cache.views.push(move view)
+    cache.views.len() - 1u64
+}
+
+/// Positions of cached rows that a memtable write supersedes.
+pub fn hidden_positions(
+    shard: bloodydb.shard.ShardEngine,
+    view: SegmentView,
+    branch_id: u64,
+) -> Set<u64> {
+    let hidden: Set<u64> = Set.new()
+    if view.segments.is_empty() {
+        return move hidden
+    }
+    let .Some(branch) = shard.branches.get_view(branch_id) else {
+        return move hidden
+    }
+    let ids = branch.memtable.versions.keys_view()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        i = i + 1u64
+        let s: u64 = 0u64
+        while s < view.segments.len() {
+            let sb = view.segments[s].branch_id
+            let si = view.segments[s].seg_idx
+            if shard.branches.get_view(sb) is .Some(owner) {
+                if si < owner.segments.len() {
+                    if owner.segments[si].lookup_row_idx(id) is .Some(row) {
+                        if row.to_u64() < view.segments[s].row_to_pos.len() {
+                            let pos = view.segments[s].row_to_pos[row.to_u64()]
+                            if pos != NO_POS {
+                                let _ = hidden.insert(pos.to_u64())
+                            }
+                        }
+                    }
+                }
+            }
+            s = s + 1u64
+        }
+    }
+    move hidden
+}

@@ -293,7 +293,7 @@ fn format_global_score_4dp(score: f32) -> str {
 /// Scatter-gather hybrid query across all shards, merging into global top-`k` and
 /// optionally projecting a single global `MAX_TOKENS` compact context.
 pub fn Database.query(
-    db: Database,
+    mut db: Database,
     q: bloodydb.query.HybridQuery,
 ) -> bloodydb.query.HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     if q.top_k == 0u64 {
