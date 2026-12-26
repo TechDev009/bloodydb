@@ -351,6 +351,16 @@ pub fn recover_wal_file<S: StorageIo>(
     })
 }
 
+/// Whether `path` holds at least one CRC-valid frame. A WAL after the `MANIFEST`'s `wal_file_seq`
+/// belongs to the replay sequence only if it does: a flush that crashed before `WalRotate` leaves a
+/// header-only file behind, which must be ignored.
+pub(crate) fn wal_has_frames<S: StorageIo>(io: &S, path: &Path) -> Result<bool> {
+    if !io.exists(path) {
+        return Ok(false);
+    }
+    Ok(WalFrame::decode_at(&io.read_all(path)?, WAL_HEADER_PADDED_LEN).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

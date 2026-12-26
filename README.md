@@ -153,10 +153,11 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 | `crates/db-realtime` | Change-data-capture broker |
 | `crates/db-server`, `crates/db-cli` | HTTP server and `bloodydb` binary |
 | `blood/` | The Blood implementation |
-| `golden_vectors/` | Fixtures proving both engines write identical bytes |
+| `golden_vectors/` | Fixtures proving both engines write identical bytes and open each other's databases |
 
 `cargo test` rewrites `golden_vectors/rust_out` and compares it byte for byte with
-`golden_vectors/blood_out`, which `blood test` writes.
+`golden_vectors/blood_out`, which `blood test` writes. Each engine also writes a database
+into `golden_vectors/db_rust` or `db_blood` and opens the other's.
 
 ## Documentation
 
