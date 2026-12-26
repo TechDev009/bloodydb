@@ -502,7 +502,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .copied()
             .collect();
         // From 1, not the manifest's `wal_file_seq`: a flush that crashed before unlinking the WAL
-        // it replaced leaves it behind, and a later branch reusing this ID would replay it.
+        // it replaced leaves it behind, and nothing else would reclaim it.
         let old_wal_seqs = 1..=removed.wal_seq;
         let old_manifest_path = removed.manifest.path().to_path_buf();
         drop(removed);
@@ -2139,6 +2139,7 @@ mod dst_tests {
             // Crash before that flush unlinked the WAL it replaced; the branch is dropped later.
             io.write_at(&wal2, 0, &superseded).unwrap();
             engine.drop_branch(child).unwrap();
+            assert!(!io.exists(&wal2));
         });
     }
 
