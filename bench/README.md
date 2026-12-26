@@ -60,9 +60,9 @@ took about 2 ms, against 0.3 ms after.
 ### Before a flush
 
 Records that have not been flushed are searched in memory. Their index, quantized vectors and graph,
-is built by the first search that needs it, not on insert. With 100,000 unflushed records on
-`ee7c5b2`, the first vector search took about 1 s in Rust and 6.5 s in Blood, which builds the graph
-on one thread; later ones took about 10 and 20 ms. Flush after a bulk load.
+is built by the first search that needs it, not on insert. With 100,000 unflushed records the first
+vector search took about 1 s in Rust (`ee7c5b2`) and 1.2 to 1.9 s in Blood (all cores, load average
+27 to 45); later ones took about 10 and 20 ms. Flush after a bulk load.
 
 ### Searches between writes
 

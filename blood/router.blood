@@ -295,7 +295,7 @@ fn format_global_score_4dp(score: f32) -> str {
 pub fn Database.query(
     mut db: Database,
     q: bloodydb.query.HybridQuery,
-) -> bloodydb.query.HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> bloodydb.query.HybridQueryResponse needs { std.tasks.Tasks, std.sys.Clock } fails { bloodydb.error.DbError } {
     if q.top_k == 0u64 {
         return bloodydb.query.HybridQueryResponse {
             hits: Vec.new(),

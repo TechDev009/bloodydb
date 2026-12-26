@@ -222,7 +222,7 @@ fn bench_regime_queries(
     tenant_id: u32,
     dim: u64,
     n_queries: u64,
-) needs { std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
     let q_latencies: Vec<u64> = Vec.with_capacity(n_queries)
     let total_q_ns: u64 = 0u64
     let regime_name = "none"

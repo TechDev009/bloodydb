@@ -243,7 +243,7 @@ pub fn BloodyDbService.query(
     mut svc: BloodyDbService,
     ctx: RequestContext,
     move query: bloodydb.query.HybridQuery,
-) -> bloodydb.query.HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> bloodydb.query.HybridQueryResponse needs { std.tasks.Tasks, std.sys.Clock } fails { bloodydb.error.DbError } {
     let q = move query
     svc.contract.enforce_query_rls(ctx, mut q)?
     svc.collection.query(q)?

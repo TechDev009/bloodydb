@@ -395,29 +395,44 @@ pub struct Unfilled {
     pub row_idx: u32,
 }
 
-/// Quantizes the vectors of the rows written since the last vector search.
+/// Quantizes the vectors of the rows written since the last vector search, on all cores.
 fn fill_vectors(
     shard: bloodydb.shard.ShardEngine,
     mut index: bloodydb.hnsw.VectorIndex,
     unfilled: Vec<Unfilled>,
-) fails { bloodydb.error.DbError } {
+) needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = Vec.with_capacity(unfilled.len())
     let i: u64 = 0u64
     while i < unfilled.len() {
-        let row = unfilled[i]
-        // A row flushed or dropped since it was written is no longer searched here.
-        if shard.branches.get_view(row.branch_id) is .Some(branch) {
-            if branch.memtable.find_row(row.record_id, row.lsn) is .Some(at) {
-                if branch.memtable.entries[at.to_u64()] is .Put(rec) {
-                    if rec.lsn == row.lsn {
-                        if rec.vector is .Some(v) {
-                            index.fill(row.row_idx, v)?
-                        }
+        ids.push(i)
+        i = i + 1u64
+    }
+    let quantized: Vec<Option<bloodydb.hnsw.Quantized>> = std.tasks.par_map_dynamic(ids, 256u64, |at: u64| -> Option<bloodydb.hnsw.Quantized> {
+        quantize_row(shard, unfilled[at])
+    })
+    let at: u64 = 0u64
+    for row in move quantized {
+        if row is .Some(q) {
+            index.place(unfilled[at].row_idx, move q)
+        }
+        at = at + 1u64
+    }
+}
+
+fn quantize_row(shard: bloodydb.shard.ShardEngine, row: Unfilled) -> Option<bloodydb.hnsw.Quantized> {
+    // A row flushed or dropped since it was written is no longer searched here.
+    if shard.branches.get_view(row.branch_id) is .Some(branch) {
+        if branch.memtable.find_row(row.record_id, row.lsn) is .Some(at) {
+            if branch.memtable.entries[at.to_u64()] is .Put(rec) {
+                if rec.lsn == row.lsn {
+                    if rec.vector is .Some(v) {
+                        return .Some(bloodydb.hnsw.Quantized.from_f32(v))
                     }
                 }
             }
         }
-        i = i + 1u64
     }
+    .None
 }
 
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
@@ -639,7 +654,7 @@ pub fn HybridCollection.create_branch(
 pub fn HybridCollection.query(
     mut col: HybridCollection,
     q: HybridQuery,
-) -> HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
+) -> HybridQueryResponse needs { std.tasks.Tasks, std.sys.Clock } fails { bloodydb.error.DbError } {
     if q.top_k == 0u64 {
         return HybridQueryResponse {
             hits: Vec.new(),
@@ -722,7 +737,7 @@ pub fn HybridCollection.query(
             }
             if !with_vector.is_empty() && !col.vector_index.is_empty() {
                 if !col.unfilled.is_empty() {
-                    fill_vectors(col.shard, mut col.vector_index, col.unfilled)?
+                    fill_vectors(col.shard, mut col.vector_index, col.unfilled)
                     col.unfilled = Vec.new()
                 }
                 if col.vector_index.needs_link(with_vector) {
