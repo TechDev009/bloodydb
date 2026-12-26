@@ -16,44 +16,44 @@ Add `--uniform` for unstructured vectors. Without `QDRANT_BIN`, Qdrant is skippe
 
 ## Results, 2026-12-26
 
-The comparison tables below were measured with BloodyDB `96ff3ff`, before flushed segments had a
-graph index; see the next section for what that changes. Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9,
-sqlite-vec 0.1.9, Qdrant 1.21.0. 384 dimensions, clustered unit vectors, top 10, 200 queries,
-median of three processes.
+BloodyDB `d70b5e2`, Apple M3 Max, 128 GB, macOS 15.6. LanceDB 0.42.1, Chroma 1.5.9, sqlite-vec
+0.1.9, Qdrant 1.21.0. 384 dimensions, clustered unit vectors, top 10, 200 queries. One run per
+engine on a shared machine (1-minute load average 8 to 12), so treat small gaps as noise.
 
 ### 10,000 records (p50, ms)
 
 | Query | BloodyDB | SQLite | LanceDB | Chroma | Qdrant |
 |---|---|---|---|---|---|
-| Vector | 0.30 | 2.49 | 2.10 | 0.49 | 0.39 |
-| Vector, one tenant of 10 | 0.20 | 2.31 | 4.29 | 5.76 | 0.36 |
-| Text | 0.14 | 0.12 | 1.01 | - | - |
-| Hybrid | 0.37 | 2.96 | 2.82 | - | - |
-| Cold open | 20 | 5.6 | 8.6 | 13 | 1155 |
-| Bulk load (s) | 1.02 | 0.19 | 0.65 | 2.07 | 0.38 |
-| Single durable write | 4.0 | 4.0 | 1.8 | 2.5 | 0.3 |
+| Vector | 0.21 | 2.31 | 2.08 | 0.55 | 0.39 |
+| Vector, one tenant of 10 | 0.20 | 2.22 | 4.05 | 5.74 | 0.36 |
+| Text | 0.14 | 0.12 | 0.98 | - | - |
+| Hybrid | 0.28 | 2.99 | 2.77 | - | - |
+| Cold open | 19 | 5.6 | 8.4 | 12 | 1207 |
+| Bulk load (s) | 0.87 | 0.18 | 1.98 | 2.77 | 0.36 |
+| Single durable write | 4.00 | 4.01 | 1.64 | 2.73 | 0.35 |
 
 ### 100,000 records (p50, ms)
 
 | Query | BloodyDB | SQLite | LanceDB | Chroma | Qdrant |
 |---|---|---|---|---|---|
-| Vector | 1.73 | 25.35 | 2.42 | 0.52 | 0.82 |
-| Vector, one tenant of 10 | 0.73 | 24.53 | 7.86 | 33.63 | 0.65 |
-| Text | 1.23 | 1.01 | 1.11 | - | - |
-| Hybrid | 2.04 | 28.66 | 3.19 | - | - |
-| Cold open | 181 | 28 | 26 | 77 | 2492 |
-| Bulk load (s) | 9.93 | 2.04 | 6.26 | 26.63 | 5.68 |
+| Vector | 1.51 | 27.78 | 2.84 | 0.65 | 0.89 |
+| Vector, one tenant of 10 | 0.82 | 26.42 | 9.03 | 35.78 | 0.67 |
+| Text | 1.38 | 1.03 | 2.25 | - | - |
+| Hybrid | 1.92 | 31.38 | 5.13 | - | - |
+| Cold open | 184 | 31 | 39 | 93 | 2386 |
+| Bulk load (s) | 15.30 | 2.20 | 10.25 | 41.63 | 7.94 |
+| Single durable write | 4.01 | 4.02 | 3.77 | 2.68 | 0.26 |
 
-`-` means not measured by this harness.
+`-` means not measured by this harness. Recall@10 was 0.998 or higher for every engine.
 
-### Recall@10 at 100,000 records
+### Recall@10 on unstructured vectors, 100,000 records
 
-| Vectors | BloodyDB | SQLite | LanceDB | Chroma | Qdrant |
-|---|---|---|---|---|---|
-| Clustered | 0.999 | 1.000 | 1.000 | 1.000 | 1.000 |
-| Unstructured | 0.521 | 1.000 | 0.164 | 0.113 | 0.641 |
+Measured earlier the same day with BloodyDB `96ff3ff`, whose scan of this data is unchanged at the
+default setting.
 
-At `96ff3ff` BloodyDB had no setting to raise its recall on flushed data. It does now, below.
+| BloodyDB | SQLite | LanceDB | Chroma | Qdrant |
+|---|---|---|---|---|
+| 0.521 | 1.000 | 0.164 | 0.113 | 0.641 |
 
 ## Graph index and recall setting
 
