@@ -1,10 +1,39 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="BloodyDB: agent memory, written twice" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/TechDev009/bloodydb/actions/workflows/ci.yml"><img src="https://github.com/TechDev009/bloodydb/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f2545b" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/status-experimental-555" alt="Status: experimental">
+</p>
+
+<p align="center">
+  <a href="https://techdev009.github.io/bloodydb/">Website</a> ·
+  <a href="#rust-quick-start">Quick start</a> ·
+  <a href="docs/STORAGE_FORMAT.md">File format</a> ·
+  <a href="#security">Security</a>
+</p>
+
 # BloodyDB
 
 An embeddable database for AI agent memory, written twice - in Rust and in
 [Blood](https://github.com/anomalyco/blood) - with byte-compatible on-disk formats.
 
-> **Status: 0.1, experimental.** APIs and formats may change. Read [Security](#security)
+> [!WARNING]
+> **Version 0.1, experimental.** APIs and formats may change. Read [Security](#security)
 > before exposing the server to anything.
+
+## How a query runs
+
+```mermaid
+flowchart LR
+    Q[Query] --> F[Pre-filter<br/>bitmap, snapshot, TTL]
+    F --> R[Retrieve<br/>vector, BM25, graph]
+    R --> M[Reciprocal<br/>rank fusion]
+    M --> W[Recency and<br/>importance]
+    W --> C[Context within<br/>max_tokens]
+```
 
 ## What works today
 

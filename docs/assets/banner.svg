@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="BloodyDB: agent memory, written twice">
+  <rect width="1280" height="360" rx="16" fill="#130c0d"/>
+  <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="72" y="152" font-size="88" font-weight="700" letter-spacing="-3" fill="#f4efec">Bloody<tspan fill="#f2545b">DB</tspan></text>
+    <text x="74" y="208" font-size="30" fill="#c2b6b3">Agent memory, written twice.</text>
+    <text x="74" y="290" font-size="20" fill="#968885">Rust and Blood engines. One on-disk format.</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" fill="#968885">
+    <text x="800" y="96" fill="#f4efec">rust</text>
+    <text x="800" y="132" fill="#f2545b">41 44 42 5f 57 41 4c 31</text>
+    <text x="800" y="162">01 00 00 00 00 00 00 00</text>
+    <text x="800" y="222" fill="#f4efec">blood</text>
+    <text x="800" y="258" fill="#f2545b">41 44 42 5f 57 41 4c 31</text>
+    <text x="800" y="288">01 00 00 00 00 00 00 00</text>
+  </g>
+  <path d="M760 80v216" stroke="#3b2a2b" stroke-width="1"/>
+</svg>

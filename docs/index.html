@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BloodyDB - an embeddable memory database for AI agents</title>
+  <meta name="description" content="An open-source agent memory database written twice, in Rust and in Blood, with byte-compatible on-disk formats.">
+  <meta property="og:title" content="BloodyDB - agent memory, written twice">
+  <meta property="og:description" content="Hybrid search, branches and crash-safe storage. Rust and Blood engines that write the same bytes.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231a0d0e'/%3E%3Cpath d='M16 5c5 7 8 10.5 8 14.5a8 8 0 0 1-16 0C8 15.500 11 12 16 5z' fill='%23f2545b'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <header class="wrap nav">
+    <a class="mark" href="./">Bloody<span>DB</span></a>
+    <a class="nav-link" href="https://github.com/TechDev009/bloodydb">GitHub</a>
+  </header>
+
+  <main>
+    <section class="wrap split hero">
+      <div>
+        <h1>Agent memory, written <em>twice.</em></h1>
+        <p class="lede">An embeddable database for AI agents, built in Rust and in Blood. Both engines write the same bytes to disk.</p>
+        <div class="actions">
+          <a class="btn btn--primary" href="https://github.com/TechDev009/bloodydb">View on GitHub</a>
+          <a class="btn" href="#start">Quick start</a>
+        </div>
+      </div>
+
+      <figure class="inspector">
+        <figcaption>The first 64 bytes of <code>wal_0_1.log</code>, from the committed test fixtures</figcaption>
+        <div class="dumps">
+          <div>
+            <h3>Rust engine</h3>
+<pre tabindex="0"><b data-f="magic">41 44 42 5f 57 41 4c 31</b>
+<b data-f="version">01 00</b> 00 00 00 00 00 00
+<b data-f="seq">01 00 00 00 00 00 00 00</b>
+<b data-f="lsn">01 00 00 00 00 00 00 00</b>
+<b data-f="ts">39 30 00 00 00 00 00 00</b>
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 <b data-f="crc">84 9d 62 42</b></pre>
+          </div>
+          <div>
+            <h3>Blood engine</h3>
+<pre tabindex="0"><b data-f="magic">41 44 42 5f 57 41 4c 31</b>
+<b data-f="version">01 00</b> 00 00 00 00 00 00
+<b data-f="seq">01 00 00 00 00 00 00 00</b>
+<b data-f="lsn">01 00 00 00 00 00 00 00</b>
+<b data-f="ts">39 30 00 00 00 00 00 00</b>
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 <b data-f="crc">84 9d 62 42</b></pre>
+          </div>
+        </div>
+        <ul class="fields" aria-label="Highlight a header field in both dumps">
+          <li><button type="button" data-k="magic">magic</button></li>
+          <li><button type="button" data-k="version">version</button></li>
+          <li><button type="button" data-k="seq">file_seq</button></li>
+          <li><button type="button" data-k="lsn">base_lsn</button></li>
+          <li><button type="button" data-k="ts">created_at_ns</button></li>
+          <li><button type="button" data-k="crc">crc32</button></li>
+        </ul>
+      </figure>
+    </section>
+
+    <section class="wrap split split--flip">
+      <div>
+        <h2>One query, five stages</h2>
+        <p class="body">Text, vector and graph signals are ranked together, then trimmed to the token budget you ask for.</p>
+        <ol class="stages">
+          <li>Pre-filter by bitmap, snapshot version and TTL</li>
+          <li>Retrieve with vector search, BM25 and a one-hop graph boost</li>
+          <li>Merge with reciprocal rank fusion</li>
+          <li>Weigh by recency and importance</li>
+          <li>Serialize compact context within <code>max_tokens</code></li>
+        </ol>
+      </div>
+      <div>
+        <div class="code">
+          <div class="code-head"><span>Write a memory</span><button class="copy" type="button">Copy</button></div>
+<pre tabindex="0"><code>curl http://127.0.0.1:7420/v1/records \
+  -H 'X-Tenant-Id: 1' \
+  -d '{"id":1,"text":"retry with backoff",
+       "vector":[1,0,0,0]}'</code></pre>
+        </div>
+        <div class="code">
+          <div class="code-head"><span>Ask for it back</span><button class="copy" type="button">Copy</button></div>
+<pre tabindex="0"><code>curl http://127.0.0.1:7420/v1/query \
+  -H 'X-Tenant-Id: 1' \
+  -d '{"text_query":"backoff","max_tokens":128}'</code></pre>
+        </div>
+        <div class="code">
+          <div class="code-head"><span>The <code>compact_context</code> it returns</span></div>
+<pre tabindex="0" class="out"># bloodydb hits
+<span class="hl">0.0164</span> | 1 | retry with backoff</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap split">
+      <div>
+        <h2>Fork the memory, then throw it away</h2>
+        <p class="body">A branch sees everything its parent held at the fork and keeps its own writes to itself. Let an agent experiment, then drop the branch. The protected main branch cannot be dropped.</p>
+      </div>
+      <div class="code">
+        <div class="code-head"><span>Branch, write, discard</span><button class="copy" type="button">Copy</button></div>
+<pre tabindex="0"><code>curl -X POST http://127.0.0.1:7420/v1/branches
+
+curl http://127.0.0.1:7420/v1/records \
+  -H 'X-Tenant-Id: 1' \
+  -d '{"id":2,"branch_id":1,"text":"try a new plan"}'
+
+curl -X DELETE http://127.0.0.1:7420/v1/branches/1</code></pre>
+      </div>
+    </section>
+
+    <section class="wrap section">
+      <h2>What works today</h2>
+      <dl class="spec">
+        <div><dt>Storage</dt><dd>Append-only WAL with CRC32 framing and crash recovery, MVCC memtable, TTL, immutable memory-mapped segments and leveled compaction.</dd></div>
+        <div><dt>Search</dt><dd>Roaring bitmap pre-filter, filtered vector search (exact SIMD, HNSW, ACORN), BM25 and graph boost.</dd></div>
+        <div><dt>Change streams</dt><dd>Writes, deletes and branch forks over server-sent events or WebSocket.</dd></div>
+        <div><dt>Tenants</dt><dd>Reads, writes and deletes are scoped by tenant ID.</dd></div>
+        <div><dt>Server</dt><dd>HTTP with JSON. Loopback only unless you set a token.</dd></div>
+      </dl>
+    </section>
+
+    <section class="wrap split">
+      <div>
+        <h2>Know before you use it</h2>
+        <p class="body">BloodyDB is version 0.1 and experimental. APIs and file formats may change.</p>
+      </div>
+      <ul class="limits">
+        <li><strong>Tenant IDs are not authenticated</strong>The server trusts the caller's headers. Put your own authentication in front.</li>
+        <li><strong>No TLS or rate limits</strong>Keep it off untrusted networks.</li>
+        <li><strong>Not standard gRPC or Arrow Flight</strong>JSON over HTTP/1.1 with gRPC-style framing.</li>
+        <li><strong>No cloud tiering yet</strong>Object storage has in-memory and local-directory backends only.</li>
+      </ul>
+    </section>
+
+    <section class="wrap section" id="start">
+      <h2>Quick start</h2>
+      <div class="start">
+        <div>
+          <h3>Rust 1.91 or newer</h3>
+          <div class="code">
+            <div class="code-head"><span>Build and run the demo</span><button class="copy" type="button">Copy</button></div>
+<pre tabindex="0"><code>git clone https://github.com/TechDev009/bloodydb
+cd bloodydb
+cargo build --release
+./target/release/bloodydb demo</code></pre>
+          </div>
+          <div class="code">
+            <div class="code-head"><span>Start the server</span><button class="copy" type="button">Copy</button></div>
+<pre tabindex="0"><code>./target/release/bloodydb serve --dim 4</code></pre>
+          </div>
+        </div>
+        <div>
+          <h3><a href="https://github.com/anomalyco/blood/releases/tag/v0.0.23">Blood toolchain 0.0.23</a></h3>
+          <div class="code">
+            <div class="code-head"><span>From the cloned repository</span><button class="copy" type="button">Copy</button></div>
+<pre tabindex="0"><code>cd blood
+blood pkg fetch
+blood test
+blood build --release -o bloodydb
+./bloodydb demo</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap foot">
+    <span>BloodyDB, MIT licensed</span>
+    <a href="https://github.com/TechDev009/bloodydb">Source</a>
+    <a href="https://github.com/TechDev009/bloodydb/blob/main/docs/STORAGE_FORMAT.md">File format</a>
+    <a href="https://github.com/TechDev009/bloodydb/blob/main/SECURITY.md">Security policy</a>
+  </footer>
+
+  <script>
+    for (const button of document.querySelectorAll(".copy")) {
+      button.addEventListener("click", async () => {
+        const text = button.closest(".code").querySelector("pre").textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          button.textContent = "Copied";
+        } catch {
+          button.textContent = "Select it";
+        }
+        setTimeout(() => (button.textContent = "Copy"), 1600);
+      });
+    }
+  </script>
+</body>
+</html>
