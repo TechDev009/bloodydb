@@ -1,6 +1,6 @@
 # On-Disk Storage Format & Crash Recovery Specification
 
-This specification defines the exact byte-level layouts, alignment rules, checksum policy, and crash-recovery state machine for AgenticDB's **WAL**, **Immutable Segment Bundles**, and **MANIFEST**.
+This specification defines the exact byte-level layouts, alignment rules, checksum policy, and crash-recovery state machine for BloodyDB's **WAL**, **Immutable Segment Bundles**, and **MANIFEST**.
 
 ---
 

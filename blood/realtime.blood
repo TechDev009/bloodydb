@@ -1,4 +1,4 @@
-namespace agenticdb.realtime;
+namespace bloodydb.realtime;
 
 /// Mutation kind emitted into the WAL-coupled CDC ring buffer.
 @derive(Copy, Eq, Show)
@@ -18,7 +18,7 @@ pub struct CdcEvent {
     pub agent_id: u32,
     pub session_id: u64,
     pub ts_ns: u64,
-    /// Pre-hashed `(key_id, AttrVal)` pairs matching `agenticdb.record.hash_attr` for O(1) filter checks.
+    /// Pre-hashed `(key_id, AttrVal)` pairs matching `bloodydb.record.hash_attr` for O(1) filter checks.
     pub attr_hashes: Vec<u64>,
 }
 
@@ -42,11 +42,11 @@ pub fn CdcEvent.duplicate(e: CdcEvent) -> CdcEvent {
     }
 }
 
-pub fn CdcEvent.from_put(branch_id: u64, ts_ns: u64, rec: agenticdb.record.Record) -> CdcEvent {
+pub fn CdcEvent.from_put(branch_id: u64, ts_ns: u64, rec: bloodydb.record.Record) -> CdcEvent {
     let hashes: Vec<u64> = Vec.with_capacity(rec.attrs.len())
     let i: u64 = 0u64
     while i < rec.attrs.len() {
-        hashes.push(agenticdb.record.hash_attr(rec.attrs[i].key_id, rec.attrs[i].val))
+        hashes.push(bloodydb.record.hash_attr(rec.attrs[i].key_id, rec.attrs[i].val))
         i = i + 1u64
     }
     CdcEvent {
@@ -237,8 +237,8 @@ pub fn SubscriptionFilter.empty() -> SubscriptionFilter {
     }
 }
 
-pub fn SubscriptionFilter.add_attr(mut f: SubscriptionFilter, key_id: u32, val: agenticdb.record.AttrVal) {
-    f.required_attr_hashes.push(agenticdb.record.hash_attr(key_id, val))
+pub fn SubscriptionFilter.add_attr(mut f: SubscriptionFilter, key_id: u32, val: bloodydb.record.AttrVal) {
+    f.required_attr_hashes.push(bloodydb.record.hash_attr(key_id, val))
 }
 
 fn vec_contains_u64(v: Vec<u64>, target: u64) -> bool {
@@ -338,7 +338,7 @@ pub fn SubscriptionBroker.publish_put(
     mut b: SubscriptionBroker,
     branch_id: u64,
     ts_ns: u64,
-    rec: agenticdb.record.Record,
+    rec: bloodydb.record.Record,
 ) {
     b.ring.publish(CdcEvent.from_put(branch_id, ts_ns, rec))
 }

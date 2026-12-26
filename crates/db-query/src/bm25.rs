@@ -119,7 +119,7 @@ mod tests {
     fn bm25_ranks_exact_matches_and_respects_roaring_mask() {
         let mut bm25 = Bm25Index::new();
         bm25.insert(0, "rust database wal crash recovery");
-        bm25.insert(1, "agenticdb wal segment recovery and roaring bitmaps");
+        bm25.insert(1, "bloodydb wal segment recovery and roaring bitmaps");
         bm25.insert(2, "python script for image resizing");
 
         let mask: RoaringBitmap = [0u32, 1, 2].into_iter().collect();

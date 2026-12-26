@@ -7,7 +7,7 @@ pub mod ws;
 
 pub use contract::{AgentContract, RequestContext};
 pub use http::HttpServer;
-pub use service::{AgenticDbService, AutoMaintenanceConfig};
+pub use service::{AutoMaintenanceConfig, BloodyDbService};
 pub use ws::{
     decode_grpc_frame, decode_ws_frame, encode_grpc_frame, encode_ws_close, encode_ws_frame,
     encode_ws_text, websocket_accept_key, WsFrame, WsOpcode,

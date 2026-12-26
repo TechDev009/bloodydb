@@ -1,10 +1,10 @@
-namespace agenticdb.quant;
+namespace bloodydb.quant;
 
 /// Converts `f32` to its IEEE-754 `u32` bit representation via `bind.Pack` (zero unsafe).
 pub fn f32_to_bits(val: f32) -> u32 {
     let v: Vec<u8> = Vec.with_capacity(4u64)
     bind.Pack.pack(val, mut v.items)
-    agenticdb.primitives.read_u32_le(v, 0u64) ?? 0u32
+    bloodydb.primitives.read_u32_le(v, 0u64) ?? 0u32
 }
 
 /// Converts IEEE-754 `u32` bits back to `f32` via `bind.Pack` (zero unsafe).
@@ -132,7 +132,7 @@ fn round_f32(x: f32) -> f32 {
 pub fn QuantizedInt8.from_f32(vec: Vec<f32>) -> QuantizedInt8 {
     let dim = vec.len()
     let base_len = if dim == 0u64 { 1u64 } else { dim }
-    let padded_dim = agenticdb.primitives.align_up(base_len, 64u64)
+    let padded_dim = bloodydb.primitives.align_up(base_len, 64u64)
     let data: Vec<i8> = Vec.with_capacity(padded_dim)
     let z: u64 = 0u64
     while z < padded_dim {
@@ -216,7 +216,7 @@ pub struct BinaryVec {
 pub fn BinaryVec.from_f32(vec: Vec<f32>) -> BinaryVec {
     let dim = vec.len()
     let raw_words = if dim == 0u64 { 1u64 } else { (dim + 63u64) / 64u64 }
-    let padded_words = agenticdb.primitives.align_up(raw_words, 8u64)
+    let padded_words = bloodydb.primitives.align_up(raw_words, 8u64)
     let words: Vec<u64> = Vec.with_capacity(padded_words)
     let z: u64 = 0u64
     while z < padded_words {

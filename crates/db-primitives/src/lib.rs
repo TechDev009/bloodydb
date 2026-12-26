@@ -1,6 +1,6 @@
-//! Shared storage, hashing, byte-codec, and token-budgeting primitives for AgenticDB.
+//! Shared storage, hashing, byte-codec, and token-budgeting primitives for BloodyDB.
 //!
-//! Backed by the zero-parser `fcg-primitives` foundation crate so AgenticDB never pulls in
+//! Backed by the zero-parser `fcg-primitives` foundation crate so BloodyDB never pulls in
 //! `fcg-core` or tree-sitter grammars.
 
 pub use blake3;
@@ -28,7 +28,7 @@ mod tests {
 
     #[test]
     fn budget_reexport_works() {
-        let mut w = budget::BudgetedWriter::new("# agenticdb", 64);
+        let mut w = budget::BudgetedWriter::new("# bloodydb", 64);
         assert!(w.push_line("0.95 | 1 | ok"));
         let out = w.finish(None);
         assert!(out.contains("0.95 | 1 | ok"));

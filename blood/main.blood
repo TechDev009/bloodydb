@@ -1,4 +1,4 @@
-namespace agenticdb.main;
+namespace bloodydb.main;
 
 fn write_line(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
@@ -24,20 +24,20 @@ fn parse_u64_default(s: str, default_val: u64) -> u64 {
     acc
 }
 
-fn default_main_policy() -> agenticdb.record.BranchPolicy {
-    agenticdb.record.BranchPolicy {
-        branch_id: agenticdb.record.MAIN_BRANCH_ID,
-        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+fn default_main_policy() -> bloodydb.record.BranchPolicy {
+    bloodydb.record.BranchPolicy {
+        branch_id: bloodydb.record.MAIN_BRANCH_ID,
+        parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
         fork_lsn: 0u64,
         created_at_ns: 0u64,
         expires_at_ns: 0u64,
         tombstone_retention_ns: 0u64,
-        flags: agenticdb.record.FLAG_PROTECTED_PROD,
+        flags: bloodydb.record.FLAG_PROTECTED_PROD,
     }
 }
 
 // Strict: a typo'd id must never fall back to a default and overwrite that record.
-fn parse_num(s: str, max: u64) -> u64 fails { agenticdb.error.DbError } {
+fn parse_num(s: str, max: u64) -> u64 fails { bloodydb.error.DbError } {
     let acc: u64 = 0u64
     let ok = s.len() > 0u64
     let i: u64 = 0u64
@@ -56,7 +56,7 @@ fn parse_num(s: str, max: u64) -> u64 fails { agenticdb.error.DbError } {
         }
     }
     if !ok {
-        fail agenticdb.error.DbError.Codec { msg: "invalid number: ${s}" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid number: ${s}" }
     }
     acc
 }
@@ -67,21 +67,21 @@ fn str_to_bytes(s: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-fn make_cli_record(id: u64, tenant_id: u32, text: str, now_ns: u64) -> agenticdb.record.Record {
-    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
-    attrs.push(agenticdb.record.AttrEntry {
+fn make_cli_record(id: u64, tenant_id: u32, text: str, now_ns: u64) -> bloodydb.record.Record {
+    let attrs: Vec<bloodydb.record.AttrEntry> = Vec.new()
+    attrs.push(bloodydb.record.AttrEntry {
         key_id: 1u32,
-        val: agenticdb.record.AttrVal.Uint(tenant_id.to_u64()),
+        val: bloodydb.record.AttrVal.Uint(tenant_id.to_u64()),
     })
     let vec: Vec<f32> = Vec.new()
-    let h = agenticdb.primitives.fnv1a_64_lower(text)
+    let h = bloodydb.primitives.fnv1a_64_lower(text)
     let d: u64 = 0u64
     while d < 4u64 {
         let byte_val = ((h >> (d * 8u64)) & 0xFFu64).to_f32()
         vec.push((byte_val / 127.5f32) - 1.0f32)
         d = d + 1u64
     }
-    agenticdb.record.Record {
+    bloodydb.record.Record {
         id,
         lsn: 0u64,
         tenant_id,
@@ -113,13 +113,13 @@ fn make_bench_vec(seed: u64, dim: u64) -> Vec<f32> {
 }
 
 @overflow(wrap)
-fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
-    write_line("=== AgenticDB (Blood) Benchmark ===")
+fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+    write_line("=== BloodyDB (Blood) Benchmark ===")
     write_line("records=${n_records} dim=${dim} queries=${n_queries}")
 
-    let bench_dir = "/tmp/agenticdb_blood_bench_${std.sys.Clock.now()}"
+    let bench_dir = "/tmp/bloodydb_blood_bench_${std.sys.Clock.now()}"
     let t0 = std.sys.Clock.now()
-    let col = agenticdb.query.HybridCollection.open(
+    let col = bloodydb.query.HybridCollection.open(
         bench_dir,
         0u16,
         default_main_policy(),
@@ -135,12 +135,12 @@ fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, s
         } else {
             "immutable roaring bitmap segment compaction log"
         }
-        let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
-        attrs.push(agenticdb.record.AttrEntry {
+        let attrs: Vec<bloodydb.record.AttrEntry> = Vec.new()
+        attrs.push(bloodydb.record.AttrEntry {
             key_id: 1u32,
-            val: agenticdb.record.AttrVal.Uint(tenant.to_u64()),
+            val: bloodydb.record.AttrVal.Uint(tenant.to_u64()),
         })
-        let rec = agenticdb.record.Record {
+        let rec = bloodydb.record.Record {
             id: i + 1u64,
             lsn: 0u64,
             tenant_id: tenant,
@@ -176,7 +176,7 @@ fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, s
     let total_q_ns: u64 = 0u64
     let qi: u64 = 0u64
     while qi < n_queries {
-        let q = agenticdb.query.HybridQuery.new(0u64, 10u64)
+        let q = bloodydb.query.HybridQuery.new(0u64, 10u64)
         q.filter.tenant_id = .Some(1u32)
         q.text_query = .Some("quantum vector database")
         q.vector_query = .Some(make_bench_vec(qi + 9999u64, dim))
@@ -200,7 +200,7 @@ fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, s
     write_line("3. 5-stage Hybrid Query (filtered 25% selectivity): avg=${avg_us} us | p50=${p50_us} us | p99=${p99_us} us (${qps} qps)")
 
     // 4. CasStore BLAKE3 write + verified read
-    let cas = agenticdb.cas.CasStore.open(bench_dir)?
+    let cas = bloodydb.cas.CasStore.open(bench_dir)?
     let blob_buf = std.bytes.Bytes.with_capacity(4096u64)
     let bi: u64 = 0u64
     while bi < 4096u64 {
@@ -217,19 +217,19 @@ fn run_benchmark(n_records: u64, dim: u64, n_queries: u64) needs { std.sys.Fs, s
 }
 
 fn bench_regime_queries(
-    col: agenticdb.query.HybridCollection,
+    col: bloodydb.query.HybridCollection,
     label: str,
     tenant_id: u32,
     dim: u64,
     n_queries: u64,
-) needs { std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
+) needs { std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
     let q_latencies: Vec<u64> = Vec.with_capacity(n_queries)
     let total_q_ns: u64 = 0u64
     let regime_name = "none"
     let last_hits: u64 = 0u64
     let qi: u64 = 0u64
     while qi < n_queries {
-        let q = agenticdb.query.HybridQuery.new(0u64, 10u64)
+        let q = bloodydb.query.HybridQuery.new(0u64, 10u64)
         q.filter.tenant_id = .Some(tenant_id)
         q.text_query = .Some("quantum vector database")
         q.vector_query = .Some(make_bench_vec(qi + 9999u64, dim))
@@ -265,13 +265,13 @@ fn run_scale_benchmark(
     dim: u64,
     batch_size: u64,
     n_queries: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
-    write_line("=== AgenticDB (Blood) Group-Commit + 10k 3-Regime Benchmark ===")
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+    write_line("=== BloodyDB (Blood) Group-Commit + 10k 3-Regime Benchmark ===")
     write_line("records=${n_records} dim=${dim} batch_size=${batch_size} queries=${n_queries}")
 
-    let bench_dir = "/tmp/agenticdb_blood_scale_${std.sys.Clock.now()}"
+    let bench_dir = "/tmp/bloodydb_blood_scale_${std.sys.Clock.now()}"
     let t0 = std.sys.Clock.now()
-    let col = agenticdb.query.HybridCollection.open(
+    let col = bloodydb.query.HybridCollection.open(
         bench_dir,
         0u16,
         default_main_policy(),
@@ -282,7 +282,7 @@ fn run_scale_benchmark(
     let i: u64 = 0u64
     while i < n_records {
         let end = if i + batch_size < n_records { i + batch_size } else { n_records }
-        let batch: Vec<agenticdb.record.Record> = Vec.with_capacity(end - i)
+        let batch: Vec<bloodydb.record.Record> = Vec.with_capacity(end - i)
         let j = i
         while j < end {
             let m = j % 100u64
@@ -302,12 +302,12 @@ fn run_scale_benchmark(
             } else {
                 "immutable roaring bitmap segment compaction log"
             }
-            let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
-            attrs.push(agenticdb.record.AttrEntry {
+            let attrs: Vec<bloodydb.record.AttrEntry> = Vec.new()
+            attrs.push(bloodydb.record.AttrEntry {
                 key_id: 1u32,
-                val: agenticdb.record.AttrVal.Uint(tenant.to_u64()),
+                val: bloodydb.record.AttrVal.Uint(tenant.to_u64()),
             })
-            batch.push(agenticdb.record.Record {
+            batch.push(bloodydb.record.Record {
                 id: j + 1u64,
                 lsn: 0u64,
                 tenant_id: tenant,
@@ -378,15 +378,15 @@ fn run_scale_benchmark(
 
                     // Ground-truth exact f16 scan across all 10k rows
                     let te0 = std.sys.Clock.now()
-                    let exact_hits: Vec<agenticdb.companions.VecSegHit> = Vec.with_capacity(rc)
+                    let exact_hits: Vec<bloodydb.companions.VecSegHit> = Vec.with_capacity(rc)
                     let er: u64 = 0u64
                     while er < rc {
                         if vr.dot_f16_f32(er.to_u32(), vq) is .Some(sc) {
-                            exact_hits.push(agenticdb.companions.VecSegHit { row_idx: er.to_u32(), score: sc })
+                            exact_hits.push(bloodydb.companions.VecSegHit { row_idx: er.to_u32(), score: sc })
                         }
                         er = er + 1u64
                     }
-                    exact_hits.sort_by { (a: agenticdb.companions.VecSegHit, b: agenticdb.companions.VecSegHit) -> Ordering =>
+                    exact_hits.sort_by { (a: bloodydb.companions.VecSegHit, b: bloodydb.companions.VecSegHit) -> Ordering =>
                         if a.score > b.score { Ordering.Less }
                         else if a.score < b.score { Ordering.Greater }
                         else if a.row_idx < b.row_idx { Ordering.Less }
@@ -407,7 +407,7 @@ fn run_scale_benchmark(
                     let _ = bare_hits.len()
 
                     // End-to-end HybridCollection query over flushed 10k segment
-                    let q = agenticdb.query.HybridQuery.new(0u64, top_k)
+                    let q = bloodydb.query.HybridQuery.new(0u64, top_k)
                     q.vector_query = .Some(move vq)
                     let tq0 = std.sys.Clock.now()
                     let resp = col.query(q)?
@@ -482,8 +482,8 @@ fn join_from(toks: Vec<str>, start_idx: u64) -> str {
 
 /// Batch line protocol over stdin/stdout: reads until EOF, then runs each command in order
 /// against one open `Database`. Not a long-running interactive server.
-fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { agenticdb.error.DbError } {
-    let db = agenticdb.router.Database.open(dir, num_shards, default_main_policy(), 4u64)?
+fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError } {
+    let db = bloodydb.router.Database.open(dir, num_shards, default_main_policy(), 4u64)?
     write_line("{\"ok\":true,\"event\":\"ready\",\"dir\":${std.json.encode(dir)},\"shards\":${num_shards}}")
 
     let raw = std.bytes.Bytes.new()
@@ -542,7 +542,7 @@ fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, 
                     } else if op == "query" && toks.len() >= 3u64 {
                         let tenant = parse_num(toks[1], 4294967295u64)?.to_u32()
                         let tq = join_from(toks, 2u64)
-                        let q = agenticdb.query.HybridQuery.new(0u64, 5u64)
+                        let q = bloodydb.query.HybridQuery.new(0u64, 5u64)
                         q.filter.tenant_id = .Some(tenant)
                         q.text_query = .Some(tq.clone())
                         let qres = db.query(q)?
@@ -558,7 +558,7 @@ fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, 
                         write_line("{\"ok\":false,\"error\":\"unknown_or_invalid_command\"}")
                     }
                     } catch {
-                        agenticdb.error.DbError.Codec { msg } => write_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}"),
+                        bloodydb.error.DbError.Codec { msg } => write_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}"),
                         _ => write_line("{\"ok\":false,\"error\":\"command_failed\"}"),
                     }
                     let _ = handled
@@ -572,17 +572,17 @@ fn run_serve_loop(dir: str, num_shards: u16) needs { std.sys.Fs, std.sys.Clock, 
 }
 
 fn print_usage() needs { std.sys.Stdio } {
-    write_line("agenticdb (Blood) v0.1.0 — Real-time Multi-Modal Embedded AI Database")
+    write_line("bloodydb (Blood) v0.1.0 — Real-time Multi-Modal Embedded AI Database")
     write_line("Usage:")
-    write_line("  agenticdb demo")
-    write_line("  agenticdb init <dir> [num_shards]")
-    write_line("  agenticdb put <dir> <id> <tenant_id> <text> [blob_text]")
-    write_line("  agenticdb get <dir> <id> [branch_id]")
-    write_line("  agenticdb query <dir> <tenant_id> <text_query> [top_k]")
-    write_line("  agenticdb flush <dir>")
-    write_line("  agenticdb compact <dir>")
-    write_line("  agenticdb serve <dir> [num_shards]")
-    write_line("  agenticdb bench [n_records] [dim] [n_queries]")
+    write_line("  bloodydb demo")
+    write_line("  bloodydb init <dir> [num_shards]")
+    write_line("  bloodydb put <dir> <id> <tenant_id> <text> [blob_text]")
+    write_line("  bloodydb get <dir> <id> [branch_id]")
+    write_line("  bloodydb query <dir> <tenant_id> <text_query> [top_k]")
+    write_line("  bloodydb flush <dir>")
+    write_line("  bloodydb compact <dir>")
+    write_line("  bloodydb serve <dir> [num_shards]")
+    write_line("  bloodydb bench [n_records] [dim] [n_queries]")
 }
 
 /// Exit status: 0 success, 1 operation failed, 2 usage error.
@@ -602,30 +602,30 @@ pub fn main() -> u8 {
         let res = try {
             if cmd == "demo" {
                 provide { std.sys.MemFs } {
-                    let out = agenticdb.server.run_cli_demo()?
+                    let out = bloodydb.server.run_cli_demo()?
                     write_line(out)
                 }
             } else if cmd == "init" {
-                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
+                let dir = if args.len() > 1u64 { args[1] } else { "./bloodydb_data" }
                 let shards = if args.len() > 2u64 { parse_u64_default(args[2], 4u64).to_u16() } else { 4u16 }
-                let _ = agenticdb.router.Database.open(dir, shards, default_main_policy(), 4u64)?
-                let contract = agenticdb.server.AgentContract.new(4u64)
+                let _ = bloodydb.router.Database.open(dir, shards, default_main_policy(), 4u64)?
+                let contract = bloodydb.server.AgentContract.new(4u64)
                 std.sys.Fs.write(std.path.join(dir, "contract.json"), str_to_bytes(contract.to_json()))?
-                write_line("initialized agenticdb at ${dir} (shards=${shards})")
+                write_line("initialized bloodydb at ${dir} (shards=${shards})")
             } else if cmd == "put" {
                 if args.len() < 5u64 {
-                    write_line("usage: agenticdb put <dir> <id> <tenant_id> <text> [blob_text]")
+                    write_line("usage: bloodydb put <dir> <id> <tenant_id> <text> [blob_text]")
                     return 2u8
                 } else {
                     let dir = args[1]
                     let id = parse_num(args[2], std.u64.MAX)?
                     let tenant = parse_num(args[3], 4294967295u64)?.to_u32()
                     let text = args[4]
-                    let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                    let db = bloodydb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
                     let rec = make_cli_record(id, tenant, text, std.sys.Clock.now())
                     if args.len() > 5u64 {
                         let (sid, lsn, hash) = db.put_with_blob(0u64, move rec, str_to_bytes(args[5]))?
-                        let hex = agenticdb.cas.hex_encode_32(hash)
+                        let hex = bloodydb.cas.hex_encode_32(hash)
                         write_line("ok put id=${id} shard=${sid} lsn=${lsn} blob_blake3=${hex}")
                     } else {
                         let (sid, lsn) = db.put(0u64, move rec)?
@@ -634,18 +634,18 @@ pub fn main() -> u8 {
                 }
             } else if cmd == "get" {
                 if args.len() < 3u64 {
-                    write_line("usage: agenticdb get <dir> <id> [branch_id]")
+                    write_line("usage: bloodydb get <dir> <id> [branch_id]")
                     return 2u8
                 } else {
                     let dir = args[1]
                     let id = parse_num(args[2], std.u64.MAX)?
                     let branch = if args.len() > 3u64 { parse_num(args[3], std.u64.MAX)? } else { 0u64 }
-                    let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                    let db = bloodydb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
                     match db.get(branch, id, .None)? {
                         .Some(r) => {
                             let txt = match r.text { .Some(t) => t, .None => "" }
                             let bhex = match r.blob_ref {
-                                .Some(h) => agenticdb.cas.hex_encode_32(h),
+                                .Some(h) => bloodydb.cas.hex_encode_32(h),
                                 .None => "none",
                             }
                             write_line("found id=${r.id} lsn=${r.lsn} tenant=${r.tenant_id} blob=${bhex} text=\"${txt}\"")
@@ -655,15 +655,15 @@ pub fn main() -> u8 {
                 }
             } else if cmd == "query" {
                 if args.len() < 4u64 {
-                    write_line("usage: agenticdb query <dir> <tenant_id> <text_query> [top_k]")
+                    write_line("usage: bloodydb query <dir> <tenant_id> <text_query> [top_k]")
                     return 2u8
                 } else {
                     let dir = args[1]
                     let tenant = parse_num(args[2], 4294967295u64)?.to_u32()
                     let tq = args[3]
                     let k = if args.len() > 4u64 { parse_u64_default(args[4], 5u64) } else { 5u64 }
-                    let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
-                    let q = agenticdb.query.HybridQuery.new(0u64, k)
+                    let db = bloodydb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                    let q = bloodydb.query.HybridQuery.new(0u64, k)
                     q.filter.tenant_id = .Some(tenant)
                     q.text_query = .Some(tq.clone())
                     q.max_tokens = .Some(256u64)
@@ -674,17 +674,17 @@ pub fn main() -> u8 {
                     }
                 }
             } else if cmd == "flush" {
-                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
-                let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                let dir = if args.len() > 1u64 { args[1] } else { "./bloodydb_data" }
+                let db = bloodydb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
                 let n = db.flush_branch(0u64, 0u8)?
                 write_line("flushed shards=${n}")
             } else if cmd == "compact" {
-                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
-                let db = agenticdb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
+                let dir = if args.len() > 1u64 { args[1] } else { "./bloodydb_data" }
+                let db = bloodydb.router.Database.open(dir, 4u16, default_main_policy(), 4u64)?
                 let rep = db.compact_branch(0u64)?
                 write_line("compacted shards=${rep.shards_compacted} in=${rep.total_input_rows} out=${rep.total_output_rows} purged=${rep.total_purged_rows}")
             } else if cmd == "serve" {
-                let dir = if args.len() > 1u64 { args[1] } else { "./agenticdb_data" }
+                let dir = if args.len() > 1u64 { args[1] } else { "./bloodydb_data" }
                 let shards = if args.len() > 2u64 { parse_u64_default(args[2], 4u64).to_u16() } else { 4u16 }
                 run_serve_loop(dir, shards)?
             } else if cmd == "bench" {
@@ -705,14 +705,14 @@ pub fn main() -> u8 {
             }
             return 0u8
         } catch {
-            agenticdb.error.DbError.Codec { msg } => std.sys.Stdio.eprintln("codec error: ${msg}"),
-            agenticdb.error.DbError.Io { path, msg } => std.sys.Stdio.eprintln("io error (${path}): ${msg}"),
-            agenticdb.error.DbError.DestructiveBlocked { branch_id, op } => std.sys.Stdio.eprintln("destructive op '${op}' blocked on branch ${branch_id}"),
-            agenticdb.error.DbError.ReadOnlyBranch { branch_id } => std.sys.Stdio.eprintln("branch ${branch_id} is read-only"),
-            agenticdb.error.DbError.BranchNotFound { branch_id } => std.sys.Stdio.eprintln("branch ${branch_id} not found"),
-            agenticdb.error.DbError.InvalidSegment { msg } => std.sys.Stdio.eprintln("invalid segment: ${msg}"),
-            agenticdb.error.DbError.CorruptWalHeader { msg } => std.sys.Stdio.eprintln("corrupt wal header: ${msg}"),
-            agenticdb.error.DbError.CorruptWalFrame { msg, .. } => std.sys.Stdio.eprintln("corrupt wal frame: ${msg}"),
+            bloodydb.error.DbError.Codec { msg } => std.sys.Stdio.eprintln("codec error: ${msg}"),
+            bloodydb.error.DbError.Io { path, msg } => std.sys.Stdio.eprintln("io error (${path}): ${msg}"),
+            bloodydb.error.DbError.DestructiveBlocked { branch_id, op } => std.sys.Stdio.eprintln("destructive op '${op}' blocked on branch ${branch_id}"),
+            bloodydb.error.DbError.ReadOnlyBranch { branch_id } => std.sys.Stdio.eprintln("branch ${branch_id} is read-only"),
+            bloodydb.error.DbError.BranchNotFound { branch_id } => std.sys.Stdio.eprintln("branch ${branch_id} not found"),
+            bloodydb.error.DbError.InvalidSegment { msg } => std.sys.Stdio.eprintln("invalid segment: ${msg}"),
+            bloodydb.error.DbError.CorruptWalHeader { msg } => std.sys.Stdio.eprintln("corrupt wal header: ${msg}"),
+            bloodydb.error.DbError.CorruptWalFrame { msg, .. } => std.sys.Stdio.eprintln("corrupt wal frame: ${msg}"),
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("system io error"),
             _ => std.sys.Stdio.eprintln("unexpected error"),
         }

@@ -1,4 +1,4 @@
-namespace agenticdb.hnsw;
+namespace bloodydb.hnsw;
 
 pub const EXACT_SIMD_SCAN_THRESHOLD: u64 = 2000u64
 pub const ACORN_SELECTIVITY_THRESHOLD: f64 = 0.05f64
@@ -183,8 +183,8 @@ fn vec_contains_u32(v: Vec<u32>, target: u32) -> bool {
 
 pub struct VectorIndex {
     pub dim: u64,
-    pub int8_arena: Vec<agenticdb.quant.QuantizedInt8>,
-    pub bin_arena: Vec<agenticdb.quant.BinaryVec>,
+    pub int8_arena: Vec<bloodydb.quant.QuantizedInt8>,
+    pub bin_arena: Vec<bloodydb.quant.BinaryVec>,
     pub f16_arena: Vec<Vec<u16>>,
     pub layer0: Vec<Vec<u32>>,
     pub upper_layers: Vec<Map<u32, Vec<u32>>>,
@@ -238,9 +238,9 @@ fn sample_level(mut idx: VectorIndex) -> u64 {
     if lv < 0.0f64 { 0u64 } else { lv.to_u64() }
 }
 
-fn score_i8(idx: VectorIndex, q: agenticdb.quant.QuantizedInt8, doc_id: u32) -> f32 {
+fn score_i8(idx: VectorIndex, q: bloodydb.quant.QuantizedInt8, doc_id: u32) -> f32 {
     let d = idx.int8_arena[doc_id.to_u64()]
-    let raw = agenticdb.quant.dot_i8(q.data, d.data)
+    let raw = bloodydb.quant.dot_i8(q.data, d.data)
     q.reconstruct_dot(d, raw)
 }
 
@@ -263,7 +263,7 @@ fn prune_neighbors(idx: VectorIndex, center: u32, mut adj: Vec<u32>, max_deg: u6
     }
 }
 
-fn greedy_search_upper(idx: VectorIndex, q: agenticdb.quant.QuantizedInt8, start: u32, layer: u64) -> u32 {
+fn greedy_search_upper(idx: VectorIndex, q: bloodydb.quant.QuantizedInt8, start: u32, layer: u64) -> u32 {
     let curr = start
     let curr_score = score_i8(idx, q, curr)
     while true {
@@ -321,7 +321,7 @@ fn bitset_contains(bs: Vec<u64>, id: u32) -> bool {
 
 fn search_layer_unfiltered(
     idx: VectorIndex,
-    q: agenticdb.quant.QuantizedInt8,
+    q: bloodydb.quant.QuantizedInt8,
     entry: u32,
     ef: u64,
     upper_layer: Option<u64>,
@@ -395,14 +395,14 @@ fn search_layer_unfiltered(
 }
 
 /// Inserts `vec` (assumed L2-normalized for cosine similarity) and returns its dense `row_idx`.
-pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { agenticdb.error.DbError } {
+pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { bloodydb.error.DbError } {
     if vec.len() != idx.dim {
-        fail agenticdb.error.DbError.Codec { msg: "vector dimension mismatch" }
+        fail bloodydb.error.DbError.Codec { msg: "vector dimension mismatch" }
     }
     let id = idx.int8_arena.len().to_u32()
-    let q = agenticdb.quant.QuantizedInt8.from_f32(vec)
-    let b = agenticdb.quant.BinaryVec.from_f32(vec)
-    let f16_v = agenticdb.quant.encode_f16_vec(vec)
+    let q = bloodydb.quant.QuantizedInt8.from_f32(vec)
+    let b = bloodydb.quant.BinaryVec.from_f32(vec)
+    let f16_v = bloodydb.quant.encode_f16_vec(vec)
 
     idx.int8_arena.push(move q)
     idx.bin_arena.push(move b)
@@ -427,7 +427,7 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { ag
         },
     }
 
-    let q_ins = agenticdb.quant.QuantizedInt8.from_f32(vec)
+    let q_ins = bloodydb.quant.QuantizedInt8.from_f32(vec)
     let top_level = idx.upper_layers.len()
 
     // Greedy descent on upper layers above `level`
@@ -525,8 +525,8 @@ pub fn VectorIndex.insert(mut idx: VectorIndex, vec: Vec<f32>) -> u32 fails { ag
 
 fn exact_simd_scan(
     idx: VectorIndex,
-    q_i8: agenticdb.quant.QuantizedInt8,
-    allowed_mask: agenticdb.primitives.RoaringBitmap,
+    q_i8: bloodydb.quant.QuantizedInt8,
+    allowed_mask: bloodydb.primitives.RoaringBitmap,
     limit: u64,
 ) -> Vec<VectorHit> {
     let heap: Vec<VectorHit> = Vec.with_capacity(limit + 1u64)
@@ -552,8 +552,8 @@ fn exact_simd_scan(
 
 fn hnsw_filtered_search(
     idx: VectorIndex,
-    q_i8: agenticdb.quant.QuantizedInt8,
-    allowed_mask: agenticdb.primitives.RoaringBitmap,
+    q_i8: bloodydb.quant.QuantizedInt8,
+    allowed_mask: bloodydb.primitives.RoaringBitmap,
     ef: u64,
     acorn_two_hop: bool,
 ) -> Vec<VectorHit> {
@@ -681,12 +681,12 @@ fn hnsw_filtered_search(
 pub fn VectorIndex.search_filtered(
     idx: VectorIndex,
     query: Vec<f32>,
-    allowed_mask: agenticdb.primitives.RoaringBitmap,
+    allowed_mask: bloodydb.primitives.RoaringBitmap,
     k: u64,
     ef_base: u64,
-) -> SearchResult fails { agenticdb.error.DbError } {
+) -> SearchResult fails { bloodydb.error.DbError } {
     if query.len() != idx.dim {
-        fail agenticdb.error.DbError.Codec { msg: "query dimension mismatch" }
+        fail bloodydb.error.DbError.Codec { msg: "query dimension mismatch" }
     }
     if k == 0u64 || allowed_mask.is_empty() || idx.is_empty() {
         return SearchResult {
@@ -695,7 +695,7 @@ pub fn VectorIndex.search_filtered(
         }
     }
 
-    let q_i8 = agenticdb.quant.QuantizedInt8.from_f32(query)
+    let q_i8 = bloodydb.quant.QuantizedInt8.from_f32(query)
     let cardinality = allowed_mask.len()
     let selectivity = cardinality.to_f64() / idx.len().to_f64()
     let rerank_k = k * 4u64
@@ -720,7 +720,7 @@ pub fn VectorIndex.search_filtered(
     let i: u64 = 0u64
     while i < take_n {
         let rid = prelim[i].row_idx
-        let exact = agenticdb.quant.dot_f16_f32(idx.f16_arena[rid.to_u64()], query)
+        let exact = bloodydb.quant.dot_f16_f32(idx.f16_arena[rid.to_u64()], query)
         reranked.push(VectorHit { row_idx: rid, score: exact })
         i = i + 1u64
     }
@@ -736,8 +736,8 @@ pub fn VectorIndex.search_filtered(
 }
 
 /// Exports the 3-tier quantized vector arenas to `vec.idx` (`ADB_VEC1`) binary format.
-pub fn VectorIndex.export_vec_idx(idx: VectorIndex) -> Vec<u8> fails { agenticdb.error.DbError } {
-    let rows: Vec<agenticdb.companions.VecRowInput> = Vec.with_capacity(idx.len())
+pub fn VectorIndex.export_vec_idx(idx: VectorIndex) -> Vec<u8> fails { bloodydb.error.DbError } {
+    let rows: Vec<bloodydb.companions.VecRowInput> = Vec.with_capacity(idx.len())
     let i: u64 = 0u64
     while i < idx.len() {
         let q = idx.int8_arena[i]
@@ -765,7 +765,7 @@ pub fn VectorIndex.export_vec_idx(idx: VectorIndex) -> Vec<u8> fails { agenticdb
             fi = fi + 1u64
         }
 
-        rows.push(agenticdb.companions.VecRowInput {
+        rows.push(bloodydb.companions.VecRowInput {
             scale: q.scale,
             min_val: q.min_val,
             int8_vec: move q_copy,
@@ -774,12 +774,12 @@ pub fn VectorIndex.export_vec_idx(idx: VectorIndex) -> Vec<u8> fails { agenticdb
         })
         i = i + 1u64
     }
-    agenticdb.companions.encode_vec_file(idx.dim.to_u16(), rows)?
+    bloodydb.companions.encode_vec_file(idx.dim.to_u16(), rows)?
 }
 
 /// Exports the 3-tier quantized vector arenas PLUS the frozen CSR HNSW graph section
 /// appended at `hnsw_off` with a trailing CRC32 checksum, allowing instant zero-rebuild reload.
-pub fn VectorIndex.export_frozen_vec_idx(idx: VectorIndex) -> Vec<u8> fails { agenticdb.error.DbError } {
+pub fn VectorIndex.export_frozen_vec_idx(idx: VectorIndex) -> Vec<u8> fails { bloodydb.error.DbError } {
     let base = idx.export_vec_idx()?
     let hnsw_off = base.len()
 
@@ -844,7 +844,7 @@ pub fn VectorIndex.export_frozen_vec_idx(idx: VectorIndex) -> Vec<u8> fails { ag
         ul = ul + 1u64
     }
 
-    let crc = agenticdb.primitives.checksum_crc32(tail.view_of())
+    let crc = bloodydb.primitives.checksum_crc32(tail.view_of())
     tail.push_u32_le(crc)
 
     let out = std.bytes.Bytes.with_capacity(hnsw_off + tail.len())
@@ -855,43 +855,43 @@ pub fn VectorIndex.export_frozen_vec_idx(idx: VectorIndex) -> Vec<u8> fails { ag
 
 /// Loads a `VectorIndex` directly from a frozen `vec.idx` (`ADB_VEC1` + `HNSW` CSR tail)
 /// without re-running HNSW graph construction.
-pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails { agenticdb.error.DbError } {
-    let reader = agenticdb.companions.VecSegmentReader.from_bytes(move bytes)?
+pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails { bloodydb.error.DbError } {
+    let reader = bloodydb.companions.VecSegmentReader.from_bytes(move bytes)?
     let dim = reader.dim
     let row_count = reader.row_count
-    let hnsw_off = agenticdb.primitives.read_u64_le(reader.bytes, 40u64) ?? reader.bytes.len()
+    let hnsw_off = bloodydb.primitives.read_u64_le(reader.bytes, 40u64) ?? reader.bytes.len()
 
     if hnsw_off + 20u64 > reader.bytes.len() {
-        fail agenticdb.error.DbError.Codec { msg: "vec.idx missing frozen HNSW section" }
+        fail bloodydb.error.DbError.Codec { msg: "vec.idx missing frozen HNSW section" }
     }
     if reader.bytes[hnsw_off] != 72u8
         || reader.bytes[hnsw_off + 1u64] != 78u8
         || reader.bytes[hnsw_off + 2u64] != 83u8
         || reader.bytes[hnsw_off + 3u64] != 87u8
     {
-        fail agenticdb.error.DbError.Codec { msg: "invalid frozen HNSW magic" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid frozen HNSW magic" }
     }
     let crc_off = reader.bytes.len() - 4u64
-    let stored_crc = agenticdb.primitives.read_u32_le(reader.bytes, crc_off) ?? 0u32
-    let computed_crc = agenticdb.primitives.checksum_crc32(reader.bytes[hnsw_off..crc_off])
+    let stored_crc = bloodydb.primitives.read_u32_le(reader.bytes, crc_off) ?? 0u32
+    let computed_crc = bloodydb.primitives.checksum_crc32(reader.bytes[hnsw_off..crc_off])
     if stored_crc != computed_crc {
-        fail agenticdb.error.DbError.Codec { msg: "frozen HNSW CRC32 mismatch" }
+        fail bloodydb.error.DbError.Codec { msg: "frozen HNSW CRC32 mismatch" }
     }
 
     // Reconstruct 64-byte aligned int8, 1-bit, and f16 arenas directly from ADB_VEC1
-    let padded_dim = agenticdb.primitives.align_up(if dim == 0u64 { 1u64 } else { dim }, 64u64)
+    let padded_dim = bloodydb.primitives.align_up(if dim == 0u64 { 1u64 } else { dim }, 64u64)
     let raw_words = if dim == 0u64 { 1u64 } else { (dim + 63u64) / 64u64 }
-    let padded_words = agenticdb.primitives.align_up(raw_words, 8u64)
+    let padded_words = bloodydb.primitives.align_up(raw_words, 8u64)
 
-    let int8_arena: Vec<agenticdb.quant.QuantizedInt8> = Vec.with_capacity(row_count)
-    let bin_arena: Vec<agenticdb.quant.BinaryVec> = Vec.with_capacity(row_count)
+    let int8_arena: Vec<bloodydb.quant.QuantizedInt8> = Vec.with_capacity(row_count)
+    let bin_arena: Vec<bloodydb.quant.BinaryVec> = Vec.with_capacity(row_count)
     let f16_arena: Vec<Vec<u16>> = Vec.with_capacity(row_count)
 
     let r: u64 = 0u64
     while r < row_count {
         let (scale, min_val, raw_q) = match reader.int8_row(r.to_u32()) {
             .Some(v) => v,
-            .None => fail agenticdb.error.DbError.Codec { msg: "truncated int8 row in vec.idx" },
+            .None => fail bloodydb.error.DbError.Codec { msg: "truncated int8 row in vec.idx" },
         }
         let data: Vec<i8> = Vec.with_capacity(padded_dim)
         let sum_q: i32 = 0i32
@@ -906,7 +906,7 @@ pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails
             j = j + 1u64
         }
         let center = if scale == 0.0f32 { min_val } else { min_val + 128.0f32 * scale }
-        int8_arena.push(agenticdb.quant.QuantizedInt8 {
+        int8_arena.push(bloodydb.quant.QuantizedInt8 {
             scale,
             center,
             min_val,
@@ -920,17 +920,17 @@ pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails
         let bw: u64 = 0u64
         while bw < padded_words {
             if bw < raw_words {
-                words.push(agenticdb.primitives.read_u64_le(reader.bytes, bin_base + bw * 8u64) ?? 0u64)
+                words.push(bloodydb.primitives.read_u64_le(reader.bytes, bin_base + bw * 8u64) ?? 0u64)
             } else {
                 words.push(0u64)
             }
             bw = bw + 1u64
         }
-        bin_arena.push(agenticdb.quant.BinaryVec { dim, words: move words })
+        bin_arena.push(bloodydb.quant.BinaryVec { dim, words: move words })
 
         let f16_v = match reader.f16_row(r.to_u32()) {
             .Some(v) => v,
-            .None => fail agenticdb.error.DbError.Codec { msg: "truncated f16 row in vec.idx" },
+            .None => fail bloodydb.error.DbError.Codec { msg: "truncated f16 row in vec.idx" },
         }
         f16_arena.push(move f16_v)
         r = r + 1u64
@@ -938,30 +938,30 @@ pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails
 
     // Parse frozen HNSW CSR graph
     let pos = hnsw_off + 4u64
-    let ep_raw = agenticdb.primitives.read_u32_le(reader.bytes, pos) ?? 0xFFFFFFFFu32
+    let ep_raw = bloodydb.primitives.read_u32_le(reader.bytes, pos) ?? 0xFFFFFFFFu32
     let entry_point: Option<u32> = if ep_raw == 0xFFFFFFFFu32 { .None } else { .Some(ep_raw) }
-    let node_count = (agenticdb.primitives.read_u32_le(reader.bytes, pos + 4u64) ?? 0u32).to_u64()
-    let upper_count = (agenticdb.primitives.read_u32_le(reader.bytes, pos + 8u64) ?? 0u32).to_u64()
+    let node_count = (bloodydb.primitives.read_u32_le(reader.bytes, pos + 4u64) ?? 0u32).to_u64()
+    let upper_count = (bloodydb.primitives.read_u32_le(reader.bytes, pos + 8u64) ?? 0u32).to_u64()
     pos = pos + 12u64
 
     if node_count != row_count {
-        fail agenticdb.error.DbError.Codec { msg: "frozen HNSW node_count mismatch" }
+        fail bloodydb.error.DbError.Codec { msg: "frozen HNSW node_count mismatch" }
     }
     let offsets_bytes = (node_count + 1u64) * 4u64
     if pos + offsets_bytes > crc_off {
-        fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 offsets" }
+        fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 offsets" }
     }
     let offsets: Vec<u64> = Vec.with_capacity(node_count + 1u64)
     let oi: u64 = 0u64
     while oi <= node_count {
-        offsets.push((agenticdb.primitives.read_u32_le(reader.bytes, pos + oi * 4u64) ?? 0u32).to_u64())
+        offsets.push((bloodydb.primitives.read_u32_le(reader.bytes, pos + oi * 4u64) ?? 0u32).to_u64())
         oi = oi + 1u64
     }
     pos = pos + offsets_bytes
 
     let total_l0_edges = offsets[node_count]
     if pos + total_l0_edges * 4u64 > crc_off {
-        fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 edges" }
+        fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 edges" }
     }
     let layer0: Vec<Vec<u32>> = Vec.with_capacity(node_count)
     let ni: u64 = 0u64
@@ -971,7 +971,7 @@ pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails
         let nbs: Vec<u32> = Vec.with_capacity(if e >= s { e - s } else { 0u64 })
         let ei = s
         while ei < e {
-            nbs.push(agenticdb.primitives.read_u32_le(reader.bytes, pos + ei * 4u64) ?? 0u32)
+            nbs.push(bloodydb.primitives.read_u32_le(reader.bytes, pos + ei * 4u64) ?? 0u32)
             ei = ei + 1u64
         }
         layer0.push(move nbs)
@@ -983,26 +983,26 @@ pub fn VectorIndex.load_frozen_vec_idx(move bytes: Vec<u8>) -> VectorIndex fails
     let ul: u64 = 0u64
     while ul < upper_count {
         if pos + 4u64 > crc_off {
-            fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW upper layer" }
+            fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW upper layer" }
         }
-        let entries = (agenticdb.primitives.read_u32_le(reader.bytes, pos) ?? 0u32).to_u64()
+        let entries = (bloodydb.primitives.read_u32_le(reader.bytes, pos) ?? 0u32).to_u64()
         pos = pos + 4u64
         let lmap: Map<u32, Vec<u32>> = Map.new()
         let ei: u64 = 0u64
         while ei < entries {
             if pos + 8u64 > crc_off {
-                fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW upper node" }
+                fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW upper node" }
             }
-            let nid = agenticdb.primitives.read_u32_le(reader.bytes, pos) ?? 0u32
-            let deg = (agenticdb.primitives.read_u32_le(reader.bytes, pos + 4u64) ?? 0u32).to_u64()
+            let nid = bloodydb.primitives.read_u32_le(reader.bytes, pos) ?? 0u32
+            let deg = (bloodydb.primitives.read_u32_le(reader.bytes, pos + 4u64) ?? 0u32).to_u64()
             pos = pos + 8u64
             if pos + deg * 4u64 > crc_off {
-                fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW upper neighbors" }
+                fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW upper neighbors" }
             }
             let nbs: Vec<u32> = Vec.with_capacity(deg)
             let bi: u64 = 0u64
             while bi < deg {
-                nbs.push(agenticdb.primitives.read_u32_le(reader.bytes, pos + bi * 4u64) ?? 0u32)
+                nbs.push(bloodydb.primitives.read_u32_le(reader.bytes, pos + bi * 4u64) ?? 0u32)
                 bi = bi + 1u64
             }
             pos = pos + deg * 4u64

@@ -1,4 +1,4 @@
-namespace agenticdb.cas;
+namespace bloodydb.cas;
 
 /// Encodes a 32-byte BLAKE3 digest as a 64-character lowercase hex string.
 pub fn hex_encode_32(hash: [u8; 32]) -> str {
@@ -36,12 +36,12 @@ pub struct CasStore {
     pub root: str,
 }
 
-pub fn CasStore.open(root: str) -> CasStore needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+pub fn CasStore.open(root: str) -> CasStore needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let cas_root = std.path.join(root, "cas")
     try {
         std.sys.Fs.make_dir_all(cas_root)?
     } catch {
-        e => fail agenticdb.error.from_io(cas_root, e),
+        e => fail bloodydb.error.from_io(cas_root, e),
     }
     CasStore { root: move cas_root }
 }
@@ -71,13 +71,13 @@ fn blob_subdir(store: CasStore, hash: [u8; 32]) -> str {
 pub fn CasStore.put_blob(
     store: CasStore,
     data: [u8],
-) -> [u8; 32] needs { std.sys.Fs } fails { agenticdb.error.DbError } {
-    let hash = agenticdb.primitives.blake3_hash(data)
+) -> [u8; 32] needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let hash = bloodydb.primitives.blake3_hash(data)
     let path = store.blob_path(hash)
     let already_exists = try {
         std.sys.Fs.exists(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     if already_exists {
         return hash
@@ -87,14 +87,14 @@ pub fn CasStore.put_blob(
     try {
         std.sys.Fs.make_dir_all(subdir)?
     } catch {
-        e => fail agenticdb.error.from_io(subdir, e),
+        e => fail bloodydb.error.from_io(subdir, e),
     }
 
     let tmp_path = "${path}.tmp"
     let fd = try {
         std.sys.Fs.open(tmp_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
     } catch {
-        e => fail agenticdb.error.from_io(tmp_path, e),
+        e => fail bloodydb.error.from_io(tmp_path, e),
     }
     defer {
         let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
@@ -103,13 +103,13 @@ pub fn CasStore.put_blob(
         std.sys.Fs.write_all(fd, data)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } catch {
-        e => fail agenticdb.error.from_io(tmp_path, e),
+        e => fail bloodydb.error.from_io(tmp_path, e),
     }
 
     try {
         std.sys.Fs.rename(tmp_path, path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     hash
 }
@@ -125,12 +125,12 @@ pub fn CasStore.exists_blob(store: CasStore, hash: [u8; 32]) -> bool needs { std
 pub fn CasStore.get_blob(
     store: CasStore,
     hash: [u8; 32],
-) -> Option<Vec<u8>> needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let path = store.blob_path(hash)
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     if !exists {
         return .None
@@ -138,12 +138,12 @@ pub fn CasStore.get_blob(
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
-    let actual = agenticdb.primitives.blake3_hash(bytes)
+    let actual = bloodydb.primitives.blake3_hash(bytes)
     if !bytes32_eq(actual, hash) {
         let hex = hex_encode_32(hash)
-        fail agenticdb.error.DbError.Codec {
+        fail bloodydb.error.DbError.Codec {
             msg: "CAS blob corruption detected for blake3=${hex}",
         }
     }
@@ -154,12 +154,12 @@ pub fn CasStore.get_blob(
 pub fn CasStore.delete_blob(
     store: CasStore,
     hash: [u8; 32],
-) -> bool needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> bool needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let path = store.blob_path(hash)
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     if !exists {
         return false
@@ -167,7 +167,7 @@ pub fn CasStore.delete_blob(
     try {
         std.sys.Fs.remove(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     true
 }
@@ -178,7 +178,7 @@ pub fn CasStore.gc_unreferenced_blobs(
     store: CasStore,
     candidates: Vec<[u8; 32]>,
     live_hex_refs: Set<str>,
-) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let deleted: Vec<[u8; 32]> = Vec.new()
     let i: u64 = 0u64
     while i < candidates.len() {

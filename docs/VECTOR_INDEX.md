@@ -1,6 +1,6 @@
 # Filtered Vector Index & SIMD Quantization Specification (`db-index`)
 
-This document specifies AgenticDB's **filtered vector search engine**, including the cost-based execution planner, mutable vs. frozen HNSW graph layouts, ACORN-style 2-hop filtered traversal, and 64-byte aligned SIMD `int8` / `1-bit` quantization kernels with `f16` reranking.
+This document specifies BloodyDB's **filtered vector search engine**, including the cost-based execution planner, mutable vs. frozen HNSW graph layouts, ACORN-style 2-hop filtered traversal, and 64-byte aligned SIMD `int8` / `1-bit` quantization kernels with `f16` reranking.
 
 ---
 
@@ -12,7 +12,7 @@ Standard HNSW degrades sharply under tight filters:
 - **Post-filtering** wastes CPU fetching top-$k$ global hits that get discarded, returning fewer than $k$ results.
 - **Naive pre-filtered HNSW** hits disconnected subgraphs ("predicate islands") where a node's immediate neighbors fail the filter, causing greedy search to stall prematurely and tank recall.
 
-AgenticDB solves this with a **three-regime cost-based executor** backed by `RoaringBitmap` cardinality estimates.
+BloodyDB solves this with a **three-regime cost-based executor** backed by `RoaringBitmap` cardinality estimates.
 
 ---
 
@@ -87,7 +87,7 @@ When a memtable flushes or compacts, the HNSW graph is serialized into a flat, z
 
 ## 5. Two-Stage Quantization & 64-Byte Aligned Memory Layout
 
-Storing raw `f32` vectors in RAM consumes 6 KB per 1,536-dim vector (6 GB per 1M records). AgenticDB uses a three-tier precision hierarchy inside `vec.idx`:
+Storing raw `f32` vectors in RAM consumes 6 KB per 1,536-dim vector (6 GB per 1M records). BloodyDB uses a three-tier precision hierarchy inside `vec.idx`:
 
 | Tier | Storage Location | Bytes / 1536-dim Vec | Purpose |
 | :--- | :--- | :--- | :--- |

@@ -3,7 +3,7 @@
 > Design document: the `AgentDb` API, namespace contract, gRPC and Arrow Flight below are
 > not implemented as written. For the routes that exist, see the [README](../README.md).
 
-This document specifies AgenticDB's **embedded Rust API**, **declarative `contract.json` schema & RLS policy**, **hybrid query DSL**, and **real-time WebSocket / gRPC streaming protocols**.
+This document specifies BloodyDB's **embedded Rust API**, **declarative `contract.json` schema & RLS policy**, **hybrid query DSL**, and **real-time WebSocket / gRPC streaming protocols**.
 
 ---
 
@@ -104,7 +104,7 @@ Any contract change compiles to an idempotent plan (`precheck → execute → po
 When `max_tokens` is set, the query engine formats rows through `BudgetedWriter` (reused from `fcg-core::budget`) so agents never burn context windows on verbose JSON keys:
 
 ```text
-# agenticdb hits=6/41 lsn=90412 branch=main (~310 tok)
+# bloodydb hits=6/41 lsn=90412 branch=main (~310 tok)
 # fmt: score | id | age | kind | text
 0.94 | 88210 | 14m | tool_error | Rate limit hit while refreshing OAuth token; backoff succeeded.
 0.89 | 88194 | 2h  | decision   | Switched retry policy to exponential jitter (max 5 attempts).

@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Admin CLI, WAL inspector, benchmarks, and DST runner for AgenticDB."
+description = "Admin CLI, WAL inspector, benchmarks, and DST runner for BloodyDB."
 
 [[bin]]
-name = "agenticdb"
+name = "bloodydb"
 path = "src/main.rs"
 
 [dependencies]

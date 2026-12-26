@@ -44,10 +44,10 @@ fn bench_head_to_head_rust_vs_blood() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
-    let bench_dir = std::env::temp_dir().join(format!("agenticdb_rust_bench_{now_ns}"));
+    let bench_dir = std::env::temp_dir().join(format!("bloodydb_rust_bench_{now_ns}"));
     let _ = std::fs::remove_dir_all(&bench_dir);
 
-    println!("=== AgenticDB (Rust) Benchmark ===");
+    println!("=== BloodyDB (Rust) Benchmark ===");
     println!("records={n_records} dim={dim} queries={n_queries}");
 
     let t0 = Instant::now();
@@ -188,10 +188,10 @@ fn bench_group_commit_and_10k_regimes() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
-    let bench_dir = std::env::temp_dir().join(format!("agenticdb_rust_scale_{now_ns}"));
+    let bench_dir = std::env::temp_dir().join(format!("bloodydb_rust_scale_{now_ns}"));
     let _ = std::fs::remove_dir_all(&bench_dir);
 
-    println!("=== AgenticDB (Rust) Group-Commit + 10k 3-Regime Benchmark ===");
+    println!("=== BloodyDB (Rust) Group-Commit + 10k 3-Regime Benchmark ===");
     println!("records={n_records} dim={dim} batch_size={batch_size} queries={n_queries}");
 
     let t0 = Instant::now();

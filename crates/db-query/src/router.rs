@@ -181,7 +181,7 @@ impl MultiShardRouter {
             let worker_shutdown = Arc::clone(&shutdown);
 
             let worker = thread::Builder::new()
-                .name(format!("agenticdb-shard-{shard_idx}"))
+                .name(format!("bloodydb-shard-{shard_idx}"))
                 .spawn(move || {
                     let mut idle_spins = 0u32;
                     loop {
@@ -394,7 +394,7 @@ impl MultiShardRouter {
         merged_hits.truncate(query.top_k);
 
         let compact_context = query.max_tokens.map(|budget| {
-            let mut writer = BudgetedWriter::new("# agenticdb", budget);
+            let mut writer = BudgetedWriter::new("# bloodydb", budget);
             for hit in &merged_hits {
                 if let Some(text) = hit.record.text.as_deref() {
                     let line = format!("{:.4} | {} | {text}", hit.score, hit.record.id);

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Networked gRPC, Apache Arrow Flight, and WebSocket server for AgenticDB."
+description = "Networked gRPC, Apache Arrow Flight, and WebSocket server for BloodyDB."
 
 [dependencies]
 db-core = { path = "../db-core" }

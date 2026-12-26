@@ -1,6 +1,6 @@
 //! Cross-engine Rust <-> Blood Golden Binary Vector Interoperability Test.
 //!
-//! Generates canonical on-disk binaries for all 6 AgenticDB binary formats:
+//! Generates canonical on-disk binaries for all 6 BloodyDB binary formats:
 //! - `ADB_WAL1`  (`wal_0_1.log`)
 //! - `ADB_BRN1`  (`branch_0.manifest`)
 //! - `ADB_SEG1` / `ADB_REC1` / `ADB_ROR1` (`seg_1/{segment.meta,records.dat,meta.roar}`)
@@ -131,7 +131,7 @@ fn write_rust_golden_vectors(out_dir: &Path) {
 
     // 4. text.bm25 (`ADB_BM25`)
     let mut postings: BTreeMap<u64, Vec<(u32, u16)>> = BTreeMap::new();
-    postings.insert(fnv1a_64_lower("agenticdb"), vec![(0, 1), (1, 2)]);
+    postings.insert(fnv1a_64_lower("bloodydb"), vec![(0, 1), (1, 2)]);
     postings.insert(fnv1a_64_lower("blood"), vec![(1, 1)]);
     postings.insert(fnv1a_64_lower("wal"), vec![(0, 1)]);
     let bm25_bytes = encode_bm25_file(&[2, 3], &postings).expect("encode bm25");
@@ -228,7 +228,7 @@ fn rust_blood_golden_binary_interop() {
 
         let bm25 = Bm25SegmentReader::open(&io, &blood_dir.join("text.bm25"))
             .expect("rust decode blood bm25");
-        assert_eq!(bm25.postings(fnv1a_64_lower("agenticdb")).len(), 2);
+        assert_eq!(bm25.postings(fnv1a_64_lower("bloodydb")).len(), 2);
 
         let vidx = VecSegmentReader::open(&io, &blood_dir.join("vec.idx"))
             .expect("rust decode blood vec.idx");

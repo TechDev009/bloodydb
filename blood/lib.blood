@@ -1,20 +1,20 @@
-namespace agenticdb;
+namespace bloodydb;
 
-/// AgenticDB (Blood variant) — Full 4-Phase Embedded Multi-Modal AI Database + `verify` Formal Models.
+/// BloodyDB (Blood variant) — Full 4-Phase Embedded Multi-Modal AI Database + `verify` Formal Models.
 ///
 /// Modules:
-/// - `agenticdb.error`      — Typed storage, codec, and destructive-guard errors
-/// - `agenticdb.primitives` — LE readers, IEEE CRC32, FNV-1a 64-bit, pure-Blood BLAKE3, portable RoaringBitmap
-/// - `agenticdb.record`     — Multi-modal `Record`, `BranchPolicy`, `hash_attr`, and postcard wire codec
-/// - `agenticdb.wal`        — `ADB_WAL1` 4KB header, 8B-aligned chained frames, group-commit writer & crash recovery
-/// - `agenticdb.manifest`   — `ADB_BRN1` 80B branch manifest, CRC-framed deltas, and union-based GC helpers
-/// - `agenticdb.memtable`   — Shard-local MVCC memtable with live RoaringBitmap deltas & native TTL
-/// - `agenticdb.segment`    — Immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`) with atomic publish
-/// - `agenticdb.shard`      — `ShardEngine` wiring `std.sys.Fs`/`std.sys.Clock`, MVCC branching, and destructive guards
-/// - `agenticdb.quant`      — 3-tier quantization (`1-bit` binary, 64B-aligned `int8`, IEEE-754 `f16`)
-/// - `agenticdb.companions` — Companion codecs: `text.bm25` (`ADB_BM25`), `vec.idx` (`ADB_VEC1`), `graph.csr` (`ADB_CSR1`)
-/// - `agenticdb.hnsw`       — 3-regime cost-based filtered `VectorIndex` (`ExactSimdScan`, `InlineFilteredHnsw`, `AcornTwoHopHnsw`)
-/// - `agenticdb.query`      — 5-stage Hybrid Query Pipeline (Roaring pre-filter, Vector + BM25 + Graph, RRF, decay, `MAX_TOKENS`)
-/// - `agenticdb.realtime`   — WAL-coupled `CdcRingBuffer` with wrap-around lag detection & resumable `SubscriptionBroker`
-/// - `agenticdb.server`     — `AgentContract` (`contract.json`), Row-Level Security (RLS), `AgenticDbService`, WS frames & CLI
+/// - `bloodydb.error`      — Typed storage, codec, and destructive-guard errors
+/// - `bloodydb.primitives` — LE readers, IEEE CRC32, FNV-1a 64-bit, pure-Blood BLAKE3, portable RoaringBitmap
+/// - `bloodydb.record`     — Multi-modal `Record`, `BranchPolicy`, `hash_attr`, and postcard wire codec
+/// - `bloodydb.wal`        — `ADB_WAL1` 4KB header, 8B-aligned chained frames, group-commit writer & crash recovery
+/// - `bloodydb.manifest`   — `ADB_BRN1` 80B branch manifest, CRC-framed deltas, and union-based GC helpers
+/// - `bloodydb.memtable`   — Shard-local MVCC memtable with live RoaringBitmap deltas & native TTL
+/// - `bloodydb.segment`    — Immutable Segment Bundle (`ADB_SEG1`/`ADB_REC1`/`ADB_ROR1`) with atomic publish
+/// - `bloodydb.shard`      — `ShardEngine` wiring `std.sys.Fs`/`std.sys.Clock`, MVCC branching, and destructive guards
+/// - `bloodydb.quant`      — 3-tier quantization (`1-bit` binary, 64B-aligned `int8`, IEEE-754 `f16`)
+/// - `bloodydb.companions` — Companion codecs: `text.bm25` (`ADB_BM25`), `vec.idx` (`ADB_VEC1`), `graph.csr` (`ADB_CSR1`)
+/// - `bloodydb.hnsw`       — 3-regime cost-based filtered `VectorIndex` (`ExactSimdScan`, `InlineFilteredHnsw`, `AcornTwoHopHnsw`)
+/// - `bloodydb.query`      — 5-stage Hybrid Query Pipeline (Roaring pre-filter, Vector + BM25 + Graph, RRF, decay, `MAX_TOKENS`)
+/// - `bloodydb.realtime`   — WAL-coupled `CdcRingBuffer` with wrap-around lag detection & resumable `SubscriptionBroker`
+/// - `bloodydb.server`     — `AgentContract` (`contract.json`), Row-Level Security (RLS), `BloodyDbService`, WS frames & CLI
 pub const ENGINE_VERSION: u16 = 1u16

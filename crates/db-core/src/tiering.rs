@@ -9,10 +9,10 @@ use crate::io::StorageIo;
 use crate::record::Record;
 use crate::segment::SegmentReader;
 
-/// Magic bytes for AgenticDB columnar IPC batch exports (`AGDBCOL1`).
+/// Magic bytes for BloodyDB columnar IPC batch exports (`AGDBCOL1`).
 pub const COLUMNAR_IPC_MAGIC: [u8; 8] = *b"AGDBCOL1";
 
-/// Known files in an AgenticDB immutable Segment Bundle directory.
+/// Known files in an BloodyDB immutable Segment Bundle directory.
 const SEGMENT_BUNDLE_FILES: &[&str] = &[
     "segment.meta",
     "records.dat",

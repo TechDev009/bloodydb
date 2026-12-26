@@ -1,29 +1,29 @@
-namespace agenticdb.phase5_tests;
+namespace bloodydb.phase5_tests;
 
-fn make_policy(retention_ns: u64) -> agenticdb.record.BranchPolicy {
-    agenticdb.record.BranchPolicy {
-        branch_id: agenticdb.record.MAIN_BRANCH_ID,
-        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+fn make_policy(retention_ns: u64) -> bloodydb.record.BranchPolicy {
+    bloodydb.record.BranchPolicy {
+        branch_id: bloodydb.record.MAIN_BRANCH_ID,
+        parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
         fork_lsn: 0u64,
         created_at_ns: 100u64,
         expires_at_ns: 0u64,
         tombstone_retention_ns: retention_ns,
-        flags: agenticdb.record.FLAG_PROTECTED_PROD,
+        flags: bloodydb.record.FLAG_PROTECTED_PROD,
     }
 }
 
-fn make_rec(id: u64, tenant_id: u32, text: str, v0: f32, v1: f32, v2: f32, v3: f32, created_at_ns: u64, expires_at_ns: u64) -> agenticdb.record.Record {
-    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
-    attrs.push(agenticdb.record.AttrEntry {
+fn make_rec(id: u64, tenant_id: u32, text: str, v0: f32, v1: f32, v2: f32, v3: f32, created_at_ns: u64, expires_at_ns: u64) -> bloodydb.record.Record {
+    let attrs: Vec<bloodydb.record.AttrEntry> = Vec.new()
+    attrs.push(bloodydb.record.AttrEntry {
         key_id: 1u32,
-        val: agenticdb.record.AttrVal.Uint(tenant_id.to_u64()),
+        val: bloodydb.record.AttrVal.Uint(tenant_id.to_u64()),
     })
     let vec: Vec<f32> = Vec.new()
     vec.push(v0)
     vec.push(v1)
     vec.push(v2)
     vec.push(v3)
-    agenticdb.record.Record {
+    bloodydb.record.Record {
         id,
         lsn: 0u64,
         tenant_id,
@@ -48,11 +48,11 @@ fn str_to_bytes(s: str) -> Vec<u8> {
 
 test "phase5: CasStore dedup, BLAKE3 corruption detection, and union-based blob GC" {
     provide { std.sys.MemFs } {
-        let store = agenticdb.cas.CasStore.open("/cas_test")?
-        let payload = str_to_bytes("agenticdb content-addressed payload v1")
+        let store = bloodydb.cas.CasStore.open("/cas_test")?
+        let payload = str_to_bytes("bloodydb content-addressed payload v1")
         let h1 = store.put_blob(payload)?
         let h2 = store.put_blob(payload)?
-        assert agenticdb.cas.hex_encode_32(h1) == agenticdb.cas.hex_encode_32(h2)
+        assert bloodydb.cas.hex_encode_32(h1) == bloodydb.cas.hex_encode_32(h2)
         assert store.exists_blob(h1)
 
         // Integrity-verified read
@@ -70,20 +70,20 @@ test "phase5: CasStore dedup, BLAKE3 corruption detection, and union-based blob 
             let _ = store.get_blob(h_bad)?
             false
         } catch {
-            agenticdb.error.DbError.Codec { .. } => true,
+            bloodydb.error.DbError.Codec { .. } => true,
             _ => false,
         }
         assert corrupt_detected
 
         // Union-based GC: keep h1 live, reclaim h_bad
         let live: Set<str> = Set.new()
-        let _ = live.insert(agenticdb.cas.hex_encode_32(h1))
+        let _ = live.insert(bloodydb.cas.hex_encode_32(h1))
         let candidates: Vec<[u8; 32]> = Vec.new()
         candidates.push(h1)
         candidates.push(h_bad)
         let reclaimed = store.gc_unreferenced_blobs(candidates, live)?
         assert reclaimed.len() == 1u64
-        assert agenticdb.cas.hex_encode_32(reclaimed[0]) == agenticdb.cas.hex_encode_32(h_bad)
+        assert bloodydb.cas.hex_encode_32(reclaimed[0]) == bloodydb.cas.hex_encode_32(h_bad)
         assert store.exists_blob(h1)
         assert !store.exists_blob(h_bad)
     }
@@ -93,7 +93,7 @@ test "phase5: L0->L1 compaction preserves child fork_lsn snapshots & purges supe
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
         // tombstone_retention_ns = 500
-        let engine = agenticdb.shard.ShardEngine.open("/compact_test", 0u16, make_policy(500u64))?
+        let engine = bloodydb.shard.ShardEngine.open("/compact_test", 0u16, make_policy(500u64))?
 
         // L0 segment 1: record 1 (v1), record 2 (v1, expires at 1200), record 3 (v1)
         let _ = engine.put(0u64, make_rec(1u64, 1u32, "r1_v1", 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1000u64, 0u64))?
@@ -147,7 +147,7 @@ test "phase5: L0->L1 compaction preserves child fork_lsn snapshots & purges supe
 test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, compaction & scatter-gather query" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5000i64 })
-        let db = agenticdb.router.Database.open("/cluster_test", 4u16, make_policy(0u64), 4u64)?
+        let db = bloodydb.router.Database.open("/cluster_test", 4u16, make_policy(0u64), 4u64)?
         assert db.num_shards == 4u16
 
         // Insert 12 records across 4 shards, attaching CAS blobs to two of them
@@ -164,7 +164,7 @@ test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, co
             blob_b,
         )?
 
-        let batch: Vec<agenticdb.record.Record> = Vec.new()
+        let batch: Vec<bloodydb.record.Record> = Vec.new()
         let i: u64 = 103u64
         while i <= 112u64 {
             batch.push(make_rec(i, 7u32, "background telemetry log entry", 0.0f32, 0.0f32, 1.0f32, 0.0f32, 5000u64, 0u64))
@@ -186,7 +186,7 @@ test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, co
         assert db.get(0u64, 102u64, .None)? is .Some(_)
 
         // Scatter-gather hybrid query across all 4 shards with MAX_TOKENS budget
-        let q = agenticdb.query.HybridQuery.new(0u64, 3u64)
+        let q = bloodydb.query.HybridQuery.new(0u64, 3u64)
         q.filter.tenant_id = .Some(7u32)
         q.text_query = .Some("quantum database")
         let qv: Vec<f32> = Vec.new()
@@ -220,7 +220,7 @@ test "phase5: multi-shard Database routing, CAS blobs, coordinated branching, co
         blob_cands.push(orphan_hash)
         let reclaimed_blobs = db.gc_unreferenced_blobs(blob_cands)?
         assert reclaimed_blobs.len() == 1u64
-        assert agenticdb.cas.hex_encode_32(reclaimed_blobs[0]) == agenticdb.cas.hex_encode_32(orphan_hash)
+        assert bloodydb.cas.hex_encode_32(reclaimed_blobs[0]) == bloodydb.cas.hex_encode_32(orphan_hash)
         assert db.cas.exists_blob(hash_a)
         assert db.cas.exists_blob(hash_b)
         assert !db.cas.exists_blob(orphan_hash)

@@ -1,4 +1,4 @@
-namespace agenticdb.verify_models;
+namespace bloodydb.verify_models;
 
 // ============================================================================
 // Model 1: Union-Based Segment GC Safety
@@ -247,17 +247,17 @@ impl verify.Model<GuardState, GuardAction> for DestructiveGuardModel {
     fn init(_m: DestructiveGuardModel, mut out: Vec<GuardState>) {
         // Start with both protected prod branch and unprotected dev branch
         out.push(GuardState {
-            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+            flags: bloodydb.record.FLAG_PROTECTED_PROD,
             live_records: 2u8,
             illegal_mutation: false,
         })
         out.push(GuardState {
-            flags: agenticdb.record.FLAG_PROTECTED_PROD | agenticdb.record.FLAG_READ_ONLY,
+            flags: bloodydb.record.FLAG_PROTECTED_PROD | bloodydb.record.FLAG_READ_ONLY,
             live_records: 2u8,
             illegal_mutation: false,
         })
         out.push(GuardState {
-            flags: agenticdb.record.FLAG_ALLOW_DESTRUCTIVE,
+            flags: bloodydb.record.FLAG_ALLOW_DESTRUCTIVE,
             live_records: 2u8,
             illegal_mutation: false,
         })
@@ -273,7 +273,7 @@ impl verify.Model<GuardState, GuardAction> for DestructiveGuardModel {
 
     fn step(_m: DestructiveGuardModel, s: GuardState, a: GuardAction) -> Option<GuardState> {
         let next = s
-        let pol = agenticdb.record.BranchPolicy {
+        let pol = bloodydb.record.BranchPolicy {
             branch_id: 0u64,
             parent_branch_id: 0u64,
             fork_lsn: 0u64,
@@ -290,13 +290,13 @@ impl verify.Model<GuardState, GuardAction> for DestructiveGuardModel {
             },
             .TryDropNamespace | .TryTruncate | .TryForceCompactPurge | .TryShortenTtl => {
                 let op = match a {
-                    .TryDropNamespace => agenticdb.shard.DestructiveOp.DropNamespace,
-                    .TryTruncate => agenticdb.shard.DestructiveOp.Truncate,
-                    .TryForceCompactPurge => agenticdb.shard.DestructiveOp.ForceCompactPurge,
-                    _ => agenticdb.shard.DestructiveOp.ShortenTtl,
+                    .TryDropNamespace => bloodydb.shard.DestructiveOp.DropNamespace,
+                    .TryTruncate => bloodydb.shard.DestructiveOp.Truncate,
+                    .TryForceCompactPurge => bloodydb.shard.DestructiveOp.ForceCompactPurge,
+                    _ => bloodydb.shard.DestructiveOp.ShortenTtl,
                 }
                 let allowed = try {
-                    agenticdb.shard.check_destructive_guard(pol, op, false)?
+                    bloodydb.shard.check_destructive_guard(pol, op, false)?
                     true
                 } catch {
                     _ => false,
@@ -320,8 +320,8 @@ impl verify.Model<GuardState, GuardAction> for DestructiveGuardModel {
                 verify.FailureKind.Custom("destructive_op_bypassed_guard"),
             ))
         }
-        let is_protected = (s.flags & agenticdb.record.FLAG_PROTECTED_PROD) != 0u32
-            && (s.flags & agenticdb.record.FLAG_ALLOW_DESTRUCTIVE) == 0u32
+        let is_protected = (s.flags & bloodydb.record.FLAG_PROTECTED_PROD) != 0u32
+            && (s.flags & bloodydb.record.FLAG_ALLOW_DESTRUCTIVE) == 0u32
         if is_protected && s.live_records < 2u8 {
             broken.push(verify.FailureId.invariant(
                 "destructive_guard",

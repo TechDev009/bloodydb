@@ -1,4 +1,4 @@
-namespace agenticdb.record;
+namespace bloodydb.record;
 
 pub const MAIN_BRANCH_ID: u64 = 0u64
 
@@ -75,7 +75,7 @@ pub fn hash_attr(key_id: u32, val: AttrVal) -> u64 {
     match val {
         .Str(s) => {
             h = (h ^ 1u64) * prime
-            h ^ agenticdb.primitives.fnv1a_64_lower(s)
+            h ^ bloodydb.primitives.fnv1a_64_lower(s)
         },
         .Int(i) => {
             h = (h ^ 2u64) * prime
@@ -148,12 +148,12 @@ fn push_postcard_str(mut out: std.bytes.Bytes, s: str) {
     out.push_str(s)
 }
 
-fn read_varint_u64(bytes: [u8], mut pos: u64) -> u64 fails { agenticdb.error.DbError } {
+fn read_varint_u64(bytes: [u8], mut pos: u64) -> u64 fails { bloodydb.error.DbError } {
     let res: u64 = 0u64
     let shift: u64 = 0u64
     while shift < 64u64 {
         if pos >= bytes.len() {
-            fail agenticdb.error.DbError.Codec { msg: "unexpected eof in varint" }
+            fail bloodydb.error.DbError.Codec { msg: "unexpected eof in varint" }
         }
         let b = bytes[pos]
         pos = pos + 1u64
@@ -163,42 +163,42 @@ fn read_varint_u64(bytes: [u8], mut pos: u64) -> u64 fails { agenticdb.error.DbE
         }
         shift = shift + 7u64
     }
-    fail agenticdb.error.DbError.Codec { msg: "varint overflow" }
+    fail bloodydb.error.DbError.Codec { msg: "varint overflow" }
 }
 
-fn read_u8(bytes: [u8], mut pos: u64) -> u8 fails { agenticdb.error.DbError } {
+fn read_u8(bytes: [u8], mut pos: u64) -> u8 fails { bloodydb.error.DbError } {
     if pos >= bytes.len() {
-        fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading u8" }
+        fail bloodydb.error.DbError.Codec { msg: "unexpected eof reading u8" }
     }
     let v = bytes[pos]
     pos = pos + 1u64
     v
 }
 
-fn read_f32_le(bytes: [u8], mut pos: u64) -> f32 fails { agenticdb.error.DbError } {
+fn read_f32_le(bytes: [u8], mut pos: u64) -> f32 fails { bloodydb.error.DbError } {
     if pos > bytes.len() || bytes.len() - pos < 4u64 {
-        fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading f32" }
+        fail bloodydb.error.DbError.Codec { msg: "unexpected eof reading f32" }
     }
     let slice = bytes[pos..pos + 4u64]
     let r = bind.reader_with_budget(0u64, 64u64, 64u64)
     let val = try {
         bind.Pack.unpack<f32>(slice, mut r)?
     } catch {
-        _ => fail agenticdb.error.DbError.Codec { msg: "malformed f32 bytes" },
+        _ => fail bloodydb.error.DbError.Codec { msg: "malformed f32 bytes" },
     }
     pos = pos + 4u64
     val
 }
 
-fn read_postcard_str(bytes: [u8], mut pos: u64) -> str fails { agenticdb.error.DbError } {
+fn read_postcard_str(bytes: [u8], mut pos: u64) -> str fails { bloodydb.error.DbError } {
     let len = read_varint_u64(bytes, mut pos)?
     if pos > bytes.len() || bytes.len() - pos < len {
-        fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading str" }
+        fail bloodydb.error.DbError.Codec { msg: "unexpected eof reading str" }
     }
     let s = try {
         std.text.from_utf8_slice(bytes[pos..pos + len])?
     } catch {
-        _ => fail agenticdb.error.DbError.Codec { msg: "invalid utf-8 in str" },
+        _ => fail bloodydb.error.DbError.Codec { msg: "invalid utf-8 in str" },
     }
     pos = pos + len
     s
@@ -289,7 +289,7 @@ pub fn encode_record(rec: Record) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.error.DbError } {
+pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { bloodydb.error.DbError } {
     let id = read_varint_u64(bytes, mut pos)?
     let lsn = read_varint_u64(bytes, mut pos)?
     let tenant_id = read_varint_u64(bytes, mut pos)?.to_u32()
@@ -310,7 +310,7 @@ pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.e
             1u8 => AttrVal.Int(unzigzag_i64(read_varint_u64(bytes, mut pos)?)),
             2u8 => AttrVal.Uint(read_varint_u64(bytes, mut pos)?),
             3u8 => AttrVal.Bool(read_u8(bytes, mut pos)? != 0u8),
-            _ => fail agenticdb.error.DbError.Codec { msg: "unknown AttrVal tag $tag" },
+            _ => fail bloodydb.error.DbError.Codec { msg: "unknown AttrVal tag $tag" },
         }
         attrs.push(AttrEntry { key_id, val: move val })
         i = i + 1u64
@@ -322,7 +322,7 @@ pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.e
     } else if text_tag == 1u8 {
         .Some(read_postcard_str(bytes, mut pos)?)
     } else {
-        fail agenticdb.error.DbError.Codec { msg: "invalid Option<str> tag $text_tag" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid Option<str> tag $text_tag" }
     }
 
     let vec_tag = read_u8(bytes, mut pos)?
@@ -338,7 +338,7 @@ pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.e
         }
         .Some(move vf)
     } else {
-        fail agenticdb.error.DbError.Codec { msg: "invalid Option<Vec<f32>> tag $vec_tag" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid Option<Vec<f32>> tag $vec_tag" }
     }
 
     let edge_len = read_varint_u64(bytes, mut pos)?
@@ -357,7 +357,7 @@ pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.e
         .None
     } else if blob_tag == 1u8 {
         if pos > bytes.len() || bytes.len() - pos < 32u64 {
-            fail agenticdb.error.DbError.Codec { msg: "unexpected eof reading blob_ref" }
+            fail bloodydb.error.DbError.Codec { msg: "unexpected eof reading blob_ref" }
         }
         let arr: [u8; 32] = [0u8; 32]
         let k: u64 = 0u64
@@ -368,7 +368,7 @@ pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.e
         pos = pos + 32u64
         .Some(arr)
     } else {
-        fail agenticdb.error.DbError.Codec { msg: "invalid Option<blob_ref> tag $blob_tag" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid Option<blob_ref> tag $blob_tag" }
     }
 
     Record {
@@ -388,7 +388,7 @@ pub fn decode_record_at(bytes: [u8], mut pos: u64) -> Record fails { agenticdb.e
     }
 }
 
-pub fn decode_record(bytes: [u8]) -> Record fails { agenticdb.error.DbError } {
+pub fn decode_record(bytes: [u8]) -> Record fails { bloodydb.error.DbError } {
     let pos: u64 = 0u64
     decode_record_at(bytes, mut pos)?
 }
@@ -409,7 +409,7 @@ pub fn encode_wal_payload(p: WalPayload) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn decode_wal_payload(bytes: [u8]) -> WalPayload fails { agenticdb.error.DbError } {
+pub fn decode_wal_payload(bytes: [u8]) -> WalPayload fails { bloodydb.error.DbError } {
     let pos: u64 = 0u64
     let tag = read_u8(bytes, mut pos)?
     match tag {
@@ -419,6 +419,6 @@ pub fn decode_wal_payload(bytes: [u8]) -> WalPayload fails { agenticdb.error.DbE
             let created_at_ns = read_varint_u64(bytes, mut pos)?
             WalPayload.Delete { record_id, created_at_ns }
         },
-        _ => fail agenticdb.error.DbError.Codec { msg: "unknown WalPayload tag $tag" },
+        _ => fail bloodydb.error.DbError.Codec { msg: "unknown WalPayload tag $tag" },
     }
 }

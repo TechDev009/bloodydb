@@ -1,4 +1,4 @@
-namespace agenticdb.query;
+namespace bloodydb.query;
 
 /// Standard Reciprocal Rank Fusion constant (`weight / (RRF_K + rank_1_based)`).
 pub const RRF_K: f32 = 60.0f32
@@ -87,7 +87,7 @@ pub struct Bm25Index {
     pub doc_lens: Vec<u16>,
     pub total_tokens: u64,
     pub doc_count: u32,
-    pub postings: Map<u64, Vec<agenticdb.companions.Bm25Posting>>,
+    pub postings: Map<u64, Vec<bloodydb.companions.Bm25Posting>>,
 }
 
 pub fn Bm25Index.new() -> Bm25Index {
@@ -100,7 +100,7 @@ pub fn Bm25Index.new() -> Bm25Index {
 }
 
 pub fn Bm25Index.insert(mut idx: Bm25Index, row_idx: u32, text: str) {
-    let toks = agenticdb.companions.tokenize_text(text)
+    let toks = bloodydb.companions.tokenize_text(text)
     let r = row_idx.to_u64()
     while idx.doc_lens.len() <= r {
         idx.doc_lens.push(0u16)
@@ -113,7 +113,7 @@ pub fn Bm25Index.insert(mut idx: Bm25Index, row_idx: u32, text: str) {
     let tf_map: Map<u64, u16> = Map.new()
     let i: u64 = 0u64
     while i < toks.len() {
-        let h = agenticdb.primitives.fnv1a_64_lower(toks[i])
+        let h = bloodydb.primitives.fnv1a_64_lower(toks[i])
         let prev = tf_map.lookup(h) ?? 0u16
         let next = if prev < 65535u16 { prev + 1u16 } else { 65535u16 }
         tf_map.insert(h, next)
@@ -129,7 +129,7 @@ pub fn Bm25Index.insert(mut idx: Bm25Index, row_idx: u32, text: str) {
             .Some(existing) => existing,
             .None => Vec.new(),
         }
-        plist.push(agenticdb.companions.Bm25Posting { row_idx, tf })
+        plist.push(bloodydb.companions.Bm25Posting { row_idx, tf })
         idx.postings.insert(th, move plist)
         ki = ki + 1u64
     }
@@ -138,13 +138,13 @@ pub fn Bm25Index.insert(mut idx: Bm25Index, row_idx: u32, text: str) {
 pub fn Bm25Index.search_filtered(
     idx: Bm25Index,
     query: str,
-    allowed_mask: agenticdb.primitives.RoaringBitmap,
+    allowed_mask: bloodydb.primitives.RoaringBitmap,
     k: u64,
-) -> Vec<agenticdb.companions.Bm25Hit> {
+) -> Vec<bloodydb.companions.Bm25Hit> {
     if k == 0u64 || idx.doc_count == 0u32 || allowed_mask.is_empty() {
         return Vec.new()
     }
-    let qtoks = agenticdb.companions.tokenize_text(query)
+    let qtoks = bloodydb.companions.tokenize_text(query)
     if qtoks.is_empty() {
         return Vec.new()
     }
@@ -156,7 +156,7 @@ pub fn Bm25Index.search_filtered(
 
     let ti: u64 = 0u64
     while ti < qtoks.len() {
-        let th = agenticdb.primitives.fnv1a_64_lower(qtoks[ti])
+        let th = bloodydb.primitives.fnv1a_64_lower(qtoks[ti])
         if idx.postings.get_view(th) is .Some(plist) {
             let df = plist.len().to_f32()
             let idf = std.f32.ln((n - df + 0.5f32) / (df + 0.5f32) + 1.0f32)
@@ -178,16 +178,16 @@ pub fn Bm25Index.search_filtered(
         ti = ti + 1u64
     }
 
-    let ranked: Vec<agenticdb.companions.Bm25Hit> = Vec.with_capacity(scores.len())
+    let ranked: Vec<bloodydb.companions.Bm25Hit> = Vec.with_capacity(scores.len())
     let skeys = scores.keys_view()
     let si: u64 = 0u64
     while si < skeys.len() {
         let row = skeys[si]
         let sc = scores.lookup(row) ?? 0.0f32
-        ranked.push(agenticdb.companions.Bm25Hit { row_idx: row, score: sc })
+        ranked.push(bloodydb.companions.Bm25Hit { row_idx: row, score: sc })
         si = si + 1u64
     }
-    ranked.sort_by { (a: agenticdb.companions.Bm25Hit, b: agenticdb.companions.Bm25Hit) -> Ordering =>
+    ranked.sort_by { (a: bloodydb.companions.Bm25Hit, b: bloodydb.companions.Bm25Hit) -> Ordering =>
         if a.score > b.score {
             Ordering.Less
         } else if a.score < b.score {
@@ -213,7 +213,7 @@ pub fn Bm25Index.search_filtered(
 pub struct HybridQuery {
     pub branch_id: u64,
     pub snapshot_lsn: Option<u64>,
-    pub filter: agenticdb.memtable.MemFilter,
+    pub filter: bloodydb.memtable.MemFilter,
     pub text_query: Option<str>,
     pub vector_query: Option<Vec<f32>>,
     pub graph_seed_ids: Vec<u64>,
@@ -230,7 +230,7 @@ pub fn HybridQuery.new(branch_id: u64, top_k: u64) -> HybridQuery {
     HybridQuery {
         branch_id,
         snapshot_lsn: .None,
-        filter: agenticdb.memtable.MemFilter.empty(),
+        filter: bloodydb.memtable.MemFilter.empty(),
         text_query: .None,
         vector_query: .None,
         graph_seed_ids: Vec.new(),
@@ -245,7 +245,7 @@ pub fn HybridQuery.new(branch_id: u64, top_k: u64) -> HybridQuery {
 }
 
 pub struct HybridHit {
-    pub record: agenticdb.record.Record,
+    pub record: bloodydb.record.Record,
     pub score: f32,
     pub vec_rank: Option<u64>,
     pub bm25_rank: Option<u64>,
@@ -254,7 +254,7 @@ pub struct HybridHit {
 
 pub struct HybridQueryResponse {
     pub hits: Vec<HybridHit>,
-    pub vector_regime: Option<agenticdb.hnsw.SearchRegime>,
+    pub vector_regime: Option<bloodydb.hnsw.SearchRegime>,
     pub compact_context: Option<str>,
 }
 
@@ -323,9 +323,9 @@ fn format_score_4dp(score: f32) -> str {
 /// End-to-end shard-local hybrid collection wiring `ShardEngine`, `VectorIndex`, `Bm25Index`,
 /// and 1-hop CSR/graph adjacency.
 pub struct HybridCollection {
-    pub shard: agenticdb.shard.ShardEngine,
+    pub shard: bloodydb.shard.ShardEngine,
     pub vec_dim: u64,
-    pub vector_index: agenticdb.hnsw.VectorIndex,
+    pub vector_index: bloodydb.hnsw.VectorIndex,
     pub bm25_index: Bm25Index,
     pub version_to_row: Map<u64, u32>,
     pub graph_adj: Map<u64, Vec<GraphAdjEntry>>,
@@ -335,11 +335,11 @@ pub struct HybridCollection {
 pub fn HybridCollection.open(
     root: str,
     shard_id: u16,
-    main_policy: agenticdb.record.BranchPolicy,
+    main_policy: bloodydb.record.BranchPolicy,
     vec_dim: u64,
-) -> HybridCollection needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
-    let shard = agenticdb.shard.ShardEngine.open(root, shard_id, main_policy)?
-    let vector_index = agenticdb.hnsw.VectorIndex.new(vec_dim)
+) -> HybridCollection needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
+    let shard = bloodydb.shard.ShardEngine.open(root, shard_id, main_policy)?
+    let vector_index = bloodydb.hnsw.VectorIndex.new(vec_dim)
     let bm25_index = Bm25Index.new()
     let version_to_row: Map<u64, u32> = Map.new()
     let graph_adj: Map<u64, Vec<GraphAdjEntry>> = Map.new()
@@ -417,8 +417,8 @@ fn add_graph_edge(mut adj: Map<u64, Vec<GraphAdjEntry>>, src: u64, dst: u64, wei
 pub fn HybridCollection.put(
     mut col: HybridCollection,
     branch_id: u64,
-    move rec: agenticdb.record.Record,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    move rec: bloodydb.record.Record,
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let rec_id = rec.id
     let text_opt: Option<str> = match rec.text {
         .Some(t) => .Some(t.clone()),
@@ -436,7 +436,7 @@ pub fn HybridCollection.put(
         },
         .None => .None,
     }
-    let edges_copy: Vec<agenticdb.record.Edge> = Vec.with_capacity(rec.edges.len())
+    let edges_copy: Vec<bloodydb.record.Edge> = Vec.with_capacity(rec.edges.len())
     let ei: u64 = 0u64
     while ei < rec.edges.len() {
         edges_copy.push(rec.edges[ei])
@@ -486,8 +486,8 @@ pub fn HybridCollection.put(
 pub fn HybridCollection.put_batch(
     mut col: HybridCollection,
     branch_id: u64,
-    move records: Vec<agenticdb.record.Record>,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    move records: Vec<bloodydb.record.Record>,
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     if records.len() == 0u64 {
         return col.shard.durable_lsn(branch_id)?
     }
@@ -495,7 +495,7 @@ pub fn HybridCollection.put_batch(
     let ids: Vec<u64> = Vec.with_capacity(count)
     let texts: Vec<Option<str>> = Vec.with_capacity(count)
     let vecs: Vec<Option<Vec<f32>>> = Vec.with_capacity(count)
-    let edges_all: Vec<Vec<agenticdb.record.Edge>> = Vec.with_capacity(count)
+    let edges_all: Vec<Vec<bloodydb.record.Edge>> = Vec.with_capacity(count)
 
     let i: u64 = 0u64
     while i < count {
@@ -518,7 +518,7 @@ pub fn HybridCollection.put_batch(
             .None => .None,
         }
         vecs.push(move vopt)
-        let ec: Vec<agenticdb.record.Edge> = Vec.with_capacity(records[i].edges.len())
+        let ec: Vec<bloodydb.record.Edge> = Vec.with_capacity(records[i].edges.len())
         let ei: u64 = 0u64
         while ei < records[i].edges.len() {
             ec.push(records[i].edges[ei])
@@ -575,7 +575,7 @@ pub fn HybridCollection.delete(
     mut col: HybridCollection,
     branch_id: u64,
     record_id: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     col.shard.delete(branch_id, record_id)?
 }
 
@@ -585,7 +585,7 @@ pub fn HybridCollection.create_branch(
     expires_at_ns: u64,
     tombstone_retention_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     col.shard.create_branch(parent_branch_id, expires_at_ns, tombstone_retention_ns, protected_prod)?
 }
 
@@ -598,7 +598,7 @@ pub fn HybridCollection.create_branch(
 pub fn HybridCollection.query(
     col: HybridCollection,
     q: HybridQuery,
-) -> HybridQueryResponse needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     if q.top_k == 0u64 {
         return HybridQueryResponse {
             hits: Vec.new(),
@@ -612,7 +612,7 @@ pub fn HybridCollection.query(
     if visible_metas.is_empty() {
         let empty_ctx: Option<str> = match q.max_tokens {
             .Some(budget) => {
-                let w = BudgetedWriter.new("# agenticdb hits (0)", budget)
+                let w = BudgetedWriter.new("# bloodydb hits (0)", budget)
                 .Some(w.finish(.None))
             },
             .None => .None,
@@ -624,7 +624,7 @@ pub fn HybridCollection.query(
         }
     }
 
-    let allowed_mask = agenticdb.primitives.RoaringBitmap.new()
+    let allowed_mask = bloodydb.primitives.RoaringBitmap.new()
     let row_to_pos: Map<u32, u64> = Map.new()
     let seg_positions: Vec<u64> = Vec.new()
     let id_to_pos: Map<u64, u64> = Map.new()
@@ -658,7 +658,7 @@ pub fn HybridCollection.query(
     let candidate_k = q.top_k * 4u64
 
     // Stage 2a: 3-regime filtered vector search (memtable) + direct zero-alloc f16 segment scoring
-    let vector_regime: Option<agenticdb.hnsw.SearchRegime> = .None
+    let vector_regime: Option<bloodydb.hnsw.SearchRegime> = .None
     let vec_hits: Vec<PosScore> = Vec.new()
     if q.vector_query is .Some(vq) {
         if col.vec_dim > 0u64 && vq.len() == col.vec_dim {
@@ -709,14 +709,14 @@ pub fn HybridCollection.query(
                                         pi = pi + 1u64
                                     }
                                     let shits = if vr.has_frozen_hnsw()
-                                        && srows.len() > agenticdb.hnsw.EXACT_SIMD_SCAN_THRESHOLD
+                                        && srows.len() > bloodydb.hnsw.EXACT_SIMD_SCAN_THRESHOLD
                                     {
                                         if vector_regime is .None {
                                             let sel = srows.len().to_f64() / vr.row_count.to_f64()
-                                            vector_regime = if sel < agenticdb.hnsw.ACORN_SELECTIVITY_THRESHOLD {
-                                                .Some(agenticdb.hnsw.SearchRegime.AcornTwoHopHnsw)
+                                            vector_regime = if sel < bloodydb.hnsw.ACORN_SELECTIVITY_THRESHOLD {
+                                                .Some(bloodydb.hnsw.SearchRegime.AcornTwoHopHnsw)
                                             } else {
-                                                .Some(agenticdb.hnsw.SearchRegime.InlineFilteredHnsw)
+                                                .Some(bloodydb.hnsw.SearchRegime.InlineFilteredHnsw)
                                             }
                                         }
                                         vr.search_frozen_hnsw(srows, vq, candidate_k, q.ef_base)
@@ -750,7 +750,7 @@ pub fn HybridCollection.query(
                     }
                 }
                 if vector_regime is .None && !vec_hits.is_empty() {
-                    vector_regime = .Some(agenticdb.hnsw.SearchRegime.ExactSimdScan)
+                    vector_regime = .Some(bloodydb.hnsw.SearchRegime.ExactSimdScan)
                 }
                 sort_pos_scores_desc(mut vec_hits)
                 if vec_hits.len() > candidate_k {
@@ -799,7 +799,7 @@ pub fn HybridCollection.query(
                     if col.shard.branches.get_view(sb) is .Some(branch) {
                         if sidx < branch.segments.len() {
                             if branch.segments[sidx].bm25 is .Some(bm) {
-                                let smask = agenticdb.primitives.RoaringBitmap.new()
+                                let smask = bloodydb.primitives.RoaringBitmap.new()
                                 let srow_to_pos: Map<u32, u64> = Map.new()
                                 let pi: u64 = 0u64
                                 while pi < plist.len() {
@@ -1026,7 +1026,7 @@ pub fn HybridCollection.query(
     // Stage 5: Optional MAX_TOKENS compact context projection
     let compact_context: Option<str> = match q.max_tokens {
         .Some(budget) => {
-            let writer = BudgetedWriter.new("# agenticdb hits", budget)
+            let writer = BudgetedWriter.new("# bloodydb hits", budget)
             let omitted: u64 = 0u64
             let hi: u64 = 0u64
             while hi < hits.len() {

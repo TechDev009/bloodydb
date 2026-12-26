@@ -13,8 +13,8 @@
 //! - `POST /v1/compact`
 //! - `GET  /v1/cdc/stream?branch_id=0&from_lsn=0&limit=<optional>`
 //! - `GET  /v1/ws?branch_id=0&from_lsn=0&limit=<optional>` (RFC 6455 WebSocket CDC)
-//! - `POST /agenticdb.v1.AgenticDb/Put` (gRPC 5-byte length-prefixed framing)
-//! - `POST /agenticdb.v1.AgenticDb/Query` (gRPC 5-byte length-prefixed framing)
+//! - `POST /bloodydb.v1.BloodyDb/Put` (gRPC 5-byte length-prefixed framing)
+//! - `POST /bloodydb.v1.BloodyDb/Query` (gRPC 5-byte length-prefixed framing)
 //!
 //! Access control: with a token, every route except `/health` needs `Authorization: Bearer`;
 //! without one the server binds loopback only. Browser-originated requests are always refused.
@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::contract::RequestContext;
-use crate::service::AgenticDbService;
+use crate::service::BloodyDbService;
 use crate::ws::{
     decode_grpc_frame, encode_grpc_frame, encode_ws_close, encode_ws_text, websocket_accept_key,
 };
@@ -134,22 +134,22 @@ struct QueryHitDto {
     text: Option<String>,
 }
 
-/// Lightweight multi-threaded HTTP/1.1 + SSE server wrapping `AgenticDbService`.
+/// Lightweight multi-threaded HTTP/1.1 + SSE server wrapping `BloodyDbService`.
 pub struct HttpServer<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> {
     listener: TcpListener,
-    service: Arc<Mutex<AgenticDbService<S, C>>>,
+    service: Arc<Mutex<BloodyDbService<S, C>>>,
     token: Option<Arc<str>>,
 }
 
 impl<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> HttpServer<S, C> {
     /// Unauthenticated server. Fails for a non-loopback `addr`.
-    pub fn bind(addr: &str, service: AgenticDbService<S, C>) -> std::io::Result<Self> {
+    pub fn bind(addr: &str, service: BloodyDbService<S, C>) -> std::io::Result<Self> {
         Self::bind_with_token(addr, service, None)
     }
 
     pub fn bind_with_token(
         addr: &str,
-        service: AgenticDbService<S, C>,
+        service: BloodyDbService<S, C>,
         token: Option<String>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
@@ -171,7 +171,7 @@ impl<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> HttpServer<S, C
         self.listener.local_addr()
     }
 
-    pub fn service(&self) -> Arc<Mutex<AgenticDbService<S, C>>> {
+    pub fn service(&self) -> Arc<Mutex<BloodyDbService<S, C>>> {
         Arc::clone(&self.service)
     }
 
@@ -304,7 +304,7 @@ fn write_json<W: Write>(
 
 fn handle_connection<S: StorageIo + Clone, C: Clock + Clone>(
     stream: TcpStream,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
     token: Option<&str>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
@@ -368,7 +368,7 @@ fn refusal(req: &HttpRequest, token: Option<&str>) -> Option<(u16, &'static str,
 pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     reader: R,
     stream: W,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
     handle_request(reader, stream, service, None)
 }
@@ -376,7 +376,7 @@ pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Cl
 fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     reader: R,
     mut stream: W,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
     token: Option<&str>,
 ) -> std::io::Result<()> {
     let Some(req) = parse_request(reader)? else {
@@ -701,10 +701,8 @@ fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
             }
         }
         ("POST", "/v1/flight/ingest") => handle_flight_ingest(&mut stream, &req, &ctx, service),
-        ("POST", "/agenticdb.v1.AgenticDb/Put") => {
-            handle_grpc_put(&mut stream, &req, &ctx, service)
-        }
-        ("POST", "/agenticdb.v1.AgenticDb/Query") => {
+        ("POST", "/bloodydb.v1.BloodyDb/Put") => handle_grpc_put(&mut stream, &req, &ctx, service),
+        ("POST", "/bloodydb.v1.BloodyDb/Query") => {
             handle_grpc_query(&mut stream, &req, &ctx, service)
         }
         ("GET", "/v1/cdc/stream") => handle_cdc_sse(&mut stream, &req, &ctx, service),
@@ -728,7 +726,7 @@ fn handle_flight_ingest<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     stream: &mut W,
     req: &HttpRequest,
     ctx: &RequestContext,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
     let payload: FlightIngestRequest = match serde_json::from_slice(&req.body) {
         Ok(p) => p,
@@ -789,7 +787,7 @@ fn handle_grpc_put<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     stream: &mut W,
     req: &HttpRequest,
     ctx: &RequestContext,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
     let (_compressed, raw_payload) = match decode_grpc_frame(&req.body) {
         Ok(frame) => frame,
@@ -840,7 +838,7 @@ fn handle_grpc_query<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     stream: &mut W,
     req: &HttpRequest,
     ctx: &RequestContext,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
     let (_compressed, raw_payload) = match decode_grpc_frame(&req.body) {
         Ok(frame) => frame,
@@ -898,7 +896,7 @@ fn handle_cdc_ws<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     stream: &mut W,
     req: &HttpRequest,
     ctx: &RequestContext,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
     let Some(client_key) = req.headers.get("sec-websocket-key") else {
         return write_json(
@@ -997,7 +995,7 @@ fn handle_cdc_sse<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     stream: &mut W,
     req: &HttpRequest,
     ctx: &RequestContext,
-    service: &Arc<Mutex<AgenticDbService<S, C>>>,
+    service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
     let from_lsn = req
         .query
@@ -1090,7 +1088,7 @@ mod tests {
     use crate::contract::AgentContract;
 
     fn send_http<S: StorageIo + Clone, C: Clock + Clone>(
-        svc: &Arc<Mutex<AgenticDbService<S, C>>>,
+        svc: &Arc<Mutex<BloodyDbService<S, C>>>,
         raw: &str,
     ) -> String {
         let mut out = Vec::new();
@@ -1139,7 +1137,7 @@ mod tests {
         contract.allowed_tenants = vec![1, 2];
 
         let svc = Arc::new(Mutex::new(
-            AgenticDbService::open(io, clock, PathBuf::from("/http_test"), 0, contract, 64)
+            BloodyDbService::open(io, clock, PathBuf::from("/http_test"), 0, contract, 64)
                 .expect("open service"),
         ));
 
@@ -1257,7 +1255,7 @@ mod tests {
         let clock = Arc::new(MockClock::new(20_000));
         let contract = AgentContract::new(4);
         let svc = Arc::new(Mutex::new(
-            AgenticDbService::open(io, clock, PathBuf::from("/proto_test"), 0, contract, 128)
+            BloodyDbService::open(io, clock, PathBuf::from("/proto_test"), 0, contract, 128)
                 .expect("open service"),
         ));
 
@@ -1277,7 +1275,7 @@ mod tests {
             br#"{"id":3,"text":"grpc framed record gamma","vector":[0.5,0.5,0.0,0.0]}"#,
         );
         let mut grpc_put_req = format!(
-            "POST /agenticdb.v1.AgenticDb/Put HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Type: application/grpc+json\r\nContent-Length: {}\r\n\r\n",
+            "POST /bloodydb.v1.BloodyDb/Put HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Type: application/grpc+json\r\nContent-Length: {}\r\n\r\n",
             grpc_put_payload.len()
         )
         .into_bytes();
@@ -1297,7 +1295,7 @@ mod tests {
 
         let grpc_q_payload = encode_grpc_frame(false, br#"{"text_query":"gamma","top_k":3}"#);
         let mut grpc_q_req = format!(
-            "POST /agenticdb.v1.AgenticDb/Query HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Length: {}\r\n\r\n",
+            "POST /bloodydb.v1.BloodyDb/Query HTTP/1.1\r\nHost: localhost\r\nX-Tenant-Id: 1\r\nContent-Length: {}\r\n\r\n",
             grpc_q_payload.len()
         )
         .into_bytes();

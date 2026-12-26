@@ -1,6 +1,6 @@
 # Implementation Roadmap & Benchmark Gates
 
-AgenticDB is built in vertical slices—starting as an embeddable, deterministic single-node Rust library before adding network protocols or distributed replication. Every phase ships with reproducible release benchmarks and Deterministic Simulation Tests (DST).
+BloodyDB is built in vertical slices—starting as an embeddable, deterministic single-node Rust library before adding network protocols or distributed replication. Every phase ships with reproducible release benchmarks and Deterministic Simulation Tests (DST).
 
 ---
 
@@ -32,11 +32,11 @@ AgenticDB is built in vertical slices—starting as an embeddable, deterministic
 ## Phase 4: Real-Time CDC Engine & Network Server (`db-realtime` + `db-server`)
 - [x] Implement WAL-coupled per-shard CDC ring buffer (`CdcEvent` pushed post-`fdatasync`).
 - [x] Implement compiled predicate matcher indexed by `(tenant_id, agent_id)` with `from_lsn` replay (`SubscriptionBroker`).
-- [x] Expose HTTP/1.1 + SSE (`/v1/cdc/stream`), zero-dependency RFC 6455 WebSocket (`/v1/ws`), bulk Flight-style batch ingest (`/v1/flight/ingest`), and gRPC 5-byte length-prefixed endpoints (`/agenticdb.v1.AgenticDb/{Put,Query}`) with tenant RLS enforcement.
+- [x] Expose HTTP/1.1 + SSE (`/v1/cdc/stream`), zero-dependency RFC 6455 WebSocket (`/v1/ws`), bulk Flight-style batch ingest (`/v1/flight/ingest`), and gRPC 5-byte length-prefixed endpoints (`/bloodydb.v1.BloodyDb/{Put,Query}`) with tenant RLS enforcement.
 - [x] **Gate:** 1,000-subscriber CDC fan-out gate (`crates/db-realtime/tests/bench_cdc_fanout.rs`) passes at `p50 = 0.33 µs | p99 = 0.96 µs` (target `< 500 µs`).
 
 ## Phase 5: Multi-Core Sharding, Compaction & Cold Tiering
 - [x] Lock-free cache-line-padded `SpscRing<T>` multi-shard router (`db-query/src/router.rs`) with 1 dedicated worker thread per shard partitioned by `(tenant_id, agent_id)` and scatter-gather hybrid RRF merge + `BudgetedWriter` (`4 shards | scatter-gather top-10 = 1,707.0 µs`).
 - [x] Userspace scan-resistant S3-FIFO page cache (`db-core/src/cache.rs`, `CachedStorageIo`, `80.39%` hit rate under 80/20 hot+scan workload) + `DirectOsStorageIo` (`db-core/src/io.rs`, Linux `O_DIRECT`/`io_uring`-ready path with macOS/Windows `pread`/`mmap` fallback).
 - [x] Multi-level compaction (`L0 -> L1 -> L2` with tombstone & TTL reclamation and branch-aware union GC) and cold-segment offloading to `ObjectStore` (`InMemoryObjectStore`, `LocalObjectStore`, `TierManager`) + self-verifying columnar IPC batch export (`AGDBCOL1`).
-- [x] `db-primitives` facade cleanly decouples AgenticDB crates from `fcg-core`, keeping downstream `fast code graph` (`--features agenticdb`) green alongside its zero-dependency default build.
+- [x] `db-primitives` facade cleanly decouples BloodyDB crates from `fcg-core`, keeping downstream `fast code graph` (`--features bloodydb`) green alongside its zero-dependency default build.

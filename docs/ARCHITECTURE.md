@@ -1,9 +1,9 @@
-# AgenticDB System Architecture
+# BloodyDB System Architecture
 
 > Design document: it describes the target system. See "Not implemented" in the
 > [README](../README.md) for what differs today.
 
-This document defines the end-to-end architecture of **AgenticDB**, a high-throughput, low-latency Rust database engineered for AI agent memory, tool-trace ingestion, filtered hybrid retrieval, and real-time reactive workloads.
+This document defines the end-to-end architecture of **BloodyDB**, a high-throughput, low-latency Rust database engineered for AI agent memory, tool-trace ingestion, filtered hybrid retrieval, and real-time reactive workloads.
 
 ---
 
@@ -111,7 +111,7 @@ Every retrieval query executes in five stages:
 
 ## 7. Zero-Copy MVCC Branching & Agent Safety Guardrails
 
-AI agents frequently run speculative workflows, schema/index updates, and bulk mutations. AgenticDB makes isolation and non-destructive operation first-class storage primitives rather than external wrappers.
+AI agents frequently run speculative workflows, schema/index updates, and bulk mutations. BloodyDB makes isolation and non-destructive operation first-class storage primitives rather than external wrappers.
 
 ### Instant Zero-Copy MVCC Branching
 Because compacted Segment Bundles (`seg_*`) are strictly immutable, branching a database or namespace is an $O(1)$ metadata operation (`< 1 ms`, zero data copy):
@@ -124,4 +124,4 @@ Because compacted Segment Bundles (`seg_*`) are strictly immutable, branching a 
 - **Protected Namespaces & Soft-Delete Retention:** Every delete writes a tombstone (`op_type = Delete`) carrying a `tombstone_retention_ns` window (default 24 h on protected production namespaces). Compaction cannot physically purge tombstones until the retention window passes and no branch pins the LSN, enabling instant `restore_to_lsn` recovery.
 - **Role-Gated Destructive Operations:** Agent API keys default to `AgentSafe` mode, which blocks `DropNamespace`, `Truncate`, `ForceCompactPurge`, and bulk TTL shortening on protected branches. Agents can freely run destructive tests inside an isolated scratch branch, while production mutations require an explicit admin token.
 - **Machine-Readable `contract.json` & Prechecked Plans:** Namespace definitions (indexed attributes, vector dimensions/metrics, edge kinds, TTL defaults, and tenant/agent Row-Level Security rules) compile to a single `contract.json`. Schema or index changes execute as idempotent `precheck → execute → postcheck` plans that reject data-losing steps on protected namespaces.
-- **First-Party Agent Skills (`agenticdb skills sync`):** The CLI ships a version-matched `SKILL.md` so coding agents immediately use `contract.json`, branch workflows, hybrid queries, and `MAX_TOKENS` budgets accurately.
+- **First-Party Agent Skills (`bloodydb skills sync`):** The CLI ships a version-matched `SKILL.md` so coding agents immediately use `contract.json`, branch workflows, hybrid queries, and `MAX_TOKENS` budgets accurately.

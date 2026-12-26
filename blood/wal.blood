@@ -1,4 +1,4 @@
-namespace agenticdb.wal;
+namespace bloodydb.wal;
 
 pub const WAL_VERSION: u16 = 1u16
 pub const WAL_HEADER_LEN: u64 = 64u64
@@ -75,44 +75,44 @@ pub fn WalFileHeader.encode_padded_4k(h: WalFileHeader) -> Vec<u8> {
         buf.push_byte(0u8)
         r = r + 1u64
     }
-    let crc = agenticdb.primitives.checksum_crc32(buf.view_of())
+    let crc = bloodydb.primitives.checksum_crc32(buf.view_of())
     buf.push_u32_le(crc)
     buf.resize(WAL_HEADER_PADDED_LEN, 0u8)
     std.bytes.Bytes.into_vec(move buf)
 }
 
-pub fn WalFileHeader.decode_and_verify(bytes: [u8]) -> WalFileHeader fails { agenticdb.error.DbError } {
+pub fn WalFileHeader.decode_and_verify(bytes: [u8]) -> WalFileHeader fails { bloodydb.error.DbError } {
     if bytes.len() < WAL_HEADER_PADDED_LEN {
-        fail agenticdb.error.DbError.CorruptWalHeader {
+        fail bloodydb.error.DbError.CorruptWalHeader {
             msg: "file shorter than 4096-byte header (${bytes.len()} bytes)",
         }
     }
     if !has_wal_magic(bytes) {
-        fail agenticdb.error.DbError.CorruptWalHeader { msg: "invalid WAL magic" }
+        fail bloodydb.error.DbError.CorruptWalHeader { msg: "invalid WAL magic" }
     }
-    let stored_crc = match agenticdb.primitives.read_u32_le(bytes, 60u64) {
+    let stored_crc = match bloodydb.primitives.read_u32_le(bytes, 60u64) {
         .Some(v) => v,
-        .None => fail agenticdb.error.DbError.CorruptWalHeader { msg: "missing header crc" },
+        .None => fail bloodydb.error.DbError.CorruptWalHeader { msg: "missing header crc" },
     }
-    let computed_crc = agenticdb.primitives.checksum_crc32(bytes[0u64..60u64])
+    let computed_crc = bloodydb.primitives.checksum_crc32(bytes[0u64..60u64])
     if stored_crc != computed_crc {
-        fail agenticdb.error.DbError.CorruptWalHeader {
+        fail bloodydb.error.DbError.CorruptWalHeader {
             msg: "header crc mismatch: stored $stored_crc != computed $computed_crc",
         }
     }
-    let version = agenticdb.primitives.read_u16_le(bytes, 8u64) ?? 0u16
+    let version = bloodydb.primitives.read_u16_le(bytes, 8u64) ?? 0u16
     if version != WAL_VERSION {
-        fail agenticdb.error.DbError.CorruptWalHeader {
+        fail bloodydb.error.DbError.CorruptWalHeader {
             msg: "unsupported WAL version $version",
         }
     }
     WalFileHeader {
         version,
-        shard_id: agenticdb.primitives.read_u16_le(bytes, 10u64) ?? 0u16,
-        flags: agenticdb.primitives.read_u32_le(bytes, 12u64) ?? 0u32,
-        file_seq: agenticdb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
-        base_lsn: agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
-        created_at_ns: agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
+        shard_id: bloodydb.primitives.read_u16_le(bytes, 10u64) ?? 0u16,
+        flags: bloodydb.primitives.read_u32_le(bytes, 12u64) ?? 0u32,
+        file_seq: bloodydb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
+        base_lsn: bloodydb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
+        created_at_ns: bloodydb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
     }
 }
 
@@ -126,16 +126,16 @@ pub struct WalFrame {
     pub payload: Vec<u8>,
 }
 
-pub fn WalFrame.encode_aligned_into(f: WalFrame, mut out: std.bytes.Bytes) fails { agenticdb.error.DbError } {
+pub fn WalFrame.encode_aligned_into(f: WalFrame, mut out: std.bytes.Bytes) fails { bloodydb.error.DbError } {
     if f.payload.len() > MAX_WAL_PAYLOAD_BYTES {
-        fail agenticdb.error.DbError.PayloadTooLarge {
+        fail bloodydb.error.DbError.PayloadTooLarge {
             len: f.payload.len(),
             max: MAX_WAL_PAYLOAD_BYTES,
         }
     }
     let start = out.len()
     let raw_len = WAL_FRAME_HEADER_LEN + f.payload.len()
-    let aligned_len = agenticdb.primitives.align_up(raw_len, 8u64)
+    let aligned_len = bloodydb.primitives.align_up(raw_len, 8u64)
 
     out.push_u32_le(0u32) // placeholder for crc32
     out.push_u32_le(f.payload.len().to_u32())
@@ -147,7 +147,7 @@ pub fn WalFrame.encode_aligned_into(f: WalFrame, mut out: std.bytes.Bytes) fails
     out.push_u32_le(0u32) // _pad
     out.push_bytes(f.payload)
 
-    let crc = agenticdb.primitives.checksum_crc32(out.view_of()[start + 4u64..start + raw_len])
+    let crc = bloodydb.primitives.checksum_crc32(out.view_of()[start + 4u64..start + raw_len])
     out.put_u32_le(start, crc)
 
     let pad = aligned_len - raw_len
@@ -158,44 +158,44 @@ pub fn WalFrame.encode_aligned_into(f: WalFrame, mut out: std.bytes.Bytes) fails
     }
 }
 
-pub fn WalFrame.decode_at(bytes: [u8], offset: u64) -> (WalFrame, u64) fails { agenticdb.error.DbError } {
+pub fn WalFrame.decode_at(bytes: [u8], offset: u64) -> (WalFrame, u64) fails { bloodydb.error.DbError } {
     if offset > bytes.len() || bytes.len() - offset < WAL_FRAME_HEADER_LEN {
-        fail agenticdb.error.DbError.CorruptWalFrame { offset, msg: "truncated frame header" }
+        fail bloodydb.error.DbError.CorruptWalFrame { offset, msg: "truncated frame header" }
     }
-    let stored_crc = match agenticdb.primitives.read_u32_le(bytes, offset) {
+    let stored_crc = match bloodydb.primitives.read_u32_le(bytes, offset) {
         .Some(v) => v,
-        .None => fail agenticdb.error.DbError.CorruptWalFrame { offset, msg: "missing crc" },
+        .None => fail bloodydb.error.DbError.CorruptWalFrame { offset, msg: "missing crc" },
     }
-    let payload_len = match agenticdb.primitives.read_u32_le(bytes, offset + 4u64) {
+    let payload_len = match bloodydb.primitives.read_u32_le(bytes, offset + 4u64) {
         .Some(v) => v.to_u64(),
-        .None => fail agenticdb.error.DbError.CorruptWalFrame { offset, msg: "missing payload_len" },
+        .None => fail bloodydb.error.DbError.CorruptWalFrame { offset, msg: "missing payload_len" },
     }
     if payload_len > MAX_WAL_PAYLOAD_BYTES {
-        fail agenticdb.error.DbError.CorruptWalFrame {
+        fail bloodydb.error.DbError.CorruptWalFrame {
             offset,
             msg: "payload_len $payload_len exceeds cap",
         }
     }
     let raw_end = offset + WAL_FRAME_HEADER_LEN + payload_len
-    let next_off = agenticdb.primitives.align_up(raw_end, 8u64)
+    let next_off = bloodydb.primitives.align_up(raw_end, 8u64)
     if next_off > bytes.len() {
-        fail agenticdb.error.DbError.CorruptWalFrame { offset, msg: "truncated frame payload" }
+        fail bloodydb.error.DbError.CorruptWalFrame { offset, msg: "truncated frame payload" }
     }
-    let computed_crc = agenticdb.primitives.checksum_crc32(bytes[offset + 4u64..raw_end])
+    let computed_crc = bloodydb.primitives.checksum_crc32(bytes[offset + 4u64..raw_end])
     if stored_crc != computed_crc {
-        fail agenticdb.error.DbError.CorruptWalFrame {
+        fail bloodydb.error.DbError.CorruptWalFrame {
             offset,
             msg: "crc mismatch: stored $stored_crc != computed $computed_crc",
         }
     }
-    let lsn = agenticdb.primitives.read_u64_le(bytes, offset + 8u64) ?? 0u64
-    let prev_lsn = agenticdb.primitives.read_u64_le(bytes, offset + 16u64) ?? 0u64
+    let lsn = bloodydb.primitives.read_u64_le(bytes, offset + 8u64) ?? 0u64
+    let prev_lsn = bloodydb.primitives.read_u64_le(bytes, offset + 16u64) ?? 0u64
     let op = match WalOp.from_u8(bytes[offset + 24u64]) {
         .Some(o) => o,
-        .None => fail agenticdb.error.DbError.CorruptWalFrame { offset, msg: "unknown wal op" },
+        .None => fail bloodydb.error.DbError.CorruptWalFrame { offset, msg: "unknown wal op" },
     }
     let codec = bytes[offset + 25u64]
-    let flags = agenticdb.primitives.read_u16_le(bytes, offset + 26u64) ?? 0u16
+    let flags = bloodydb.primitives.read_u16_le(bytes, offset + 26u64) ?? 0u16
 
     let payload: Vec<u8> = Vec.with_capacity(payload_len)
     let i: u64 = 0u64
@@ -225,11 +225,11 @@ pub struct WalRecoveryReport {
     pub truncated_tail_bytes: u64,
 }
 
-fn write_at_and_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+fn write_at_and_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     defer {
         let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
@@ -237,23 +237,23 @@ fn write_at_and_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fa
     let written = try {
         std.sys.Fs.write_at(fd, offset, data)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     if written != data.len() {
-        fail agenticdb.error.DbError.Io { path: path.clone(), msg: "short write" }
+        fail bloodydb.error.DbError.Io { path: path.clone(), msg: "short write" }
     }
     try {
         std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
 }
 
-fn truncate_and_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+fn truncate_and_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     defer {
         let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
@@ -262,7 +262,7 @@ fn truncate_and_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { agent
         std.sys.Fs.truncate(fd, new_len)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
 }
 
@@ -274,7 +274,7 @@ pub struct WalWriter {
     pub staging: std.bytes.Bytes,
 }
 
-pub fn WalWriter.create(path: str, header: WalFileHeader) -> WalWriter needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+pub fn WalWriter.create(path: str, header: WalFileHeader) -> WalWriter needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let encoded_hdr = header.encode_padded_4k()
     write_at_and_sync(path, 0u64, encoded_hdr)?
     let init_lsn = if header.base_lsn > 0u64 { header.base_lsn - 1u64 } else { 0u64 }
@@ -300,7 +300,7 @@ pub fn WalWriter.stage_record(
     op: WalOp,
     flags: u16,
     move payload: Vec<u8>,
-) -> u64 fails { agenticdb.error.DbError } {
+) -> u64 fails { bloodydb.error.DbError } {
     let prev_lsn = w.last_lsn
     let lsn = prev_lsn + 1u64
     let frame = WalFrame {
@@ -316,7 +316,7 @@ pub fn WalWriter.stage_record(
     lsn
 }
 
-pub fn WalWriter.commit_batch(mut w: WalWriter) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+pub fn WalWriter.commit_batch(mut w: WalWriter) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     if w.staging.is_empty() {
         return w.last_lsn
     }
@@ -334,11 +334,11 @@ pub fn recover_wal_file(
     path: str,
     expected_prev_lsn: u64,
     is_final_file: bool,
-) -> WalRecoveryReport needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> WalRecoveryReport needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     let header = WalFileHeader.decode_and_verify(bytes)?
 
@@ -351,13 +351,13 @@ pub fn recover_wal_file(
         let decoded = try {
             WalFrame.decode_at(bytes, offset)?
         } catch {
-            agenticdb.error.DbError.CorruptWalFrame { offset: err_off, msg } => {
+            bloodydb.error.DbError.CorruptWalFrame { offset: err_off, msg } => {
                 if is_final_file {
                     truncated_tail = bytes.len() - offset
                     truncate_and_sync(path, offset)?
                     break
                 } else {
-                    fail agenticdb.error.DbError.CorruptWalFrame { offset: err_off, msg }
+                    fail bloodydb.error.DbError.CorruptWalFrame { offset: err_off, msg }
                 }
             },
             other => fail other,
@@ -370,7 +370,7 @@ pub fn recover_wal_file(
                 truncate_and_sync(path, offset)?
                 break
             } else {
-                fail agenticdb.error.DbError.CorruptWalFrame {
+                fail bloodydb.error.DbError.CorruptWalFrame {
                     offset,
                     msg: "lsn chain break: expected prev=$prev_lsn, got prev=${frame.prev_lsn} lsn=${frame.lsn}",
                 }
@@ -406,9 +406,9 @@ pub struct WalSequenceRecoveryReport {
 pub fn recover_wal_sequence(
     paths: Vec<str>,
     expected_prev_lsn: u64,
-) -> WalSequenceRecoveryReport needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> WalSequenceRecoveryReport needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     if paths.len() == 0u64 {
-        fail agenticdb.error.DbError.CorruptWalHeader { msg: "empty WAL sequence" }
+        fail bloodydb.error.DbError.CorruptWalHeader { msg: "empty WAL sequence" }
     }
     let all_frames: Vec<WalFrame> = Vec.new()
     let prev_lsn = expected_prev_lsn

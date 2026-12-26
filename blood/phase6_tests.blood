@@ -1,4 +1,4 @@
-namespace agenticdb.phase6_tests;
+namespace bloodydb.phase6_tests;
 
 @overflow(wrap)
 fn unit_vec(seed: u64, dim: u64) -> Vec<f32> {
@@ -25,7 +25,7 @@ fn unit_vec(seed: u64, dim: u64) -> Vec<f32> {
 
 test "phase6: frozen CSR HNSW vec.idx roundtrip gives identical filtered search & catches CRC tampering" {
     let dim: u64 = 16u64
-    let idx = agenticdb.hnsw.VectorIndex.new(dim)
+    let idx = bloodydb.hnsw.VectorIndex.new(dim)
     idx.set_exact_scan_threshold(10u64)
 
     let i: u64 = 0u64
@@ -50,23 +50,23 @@ test "phase6: frozen CSR HNSW vec.idx roundtrip gives identical filtered search 
         ti = ti + 1u64
     }
     let crc_rejected = try {
-        let _ = agenticdb.hnsw.VectorIndex.load_frozen_vec_idx(move tampered)?
+        let _ = bloodydb.hnsw.VectorIndex.load_frozen_vec_idx(move tampered)?
         false
     } catch {
-        agenticdb.error.DbError.Codec { .. } => true,
+        bloodydb.error.DbError.Codec { .. } => true,
         _ => false,
     }
     assert crc_rejected
 
     // Reload cleanly with zero graph rebuild
-    let reloaded = agenticdb.hnsw.VectorIndex.load_frozen_vec_idx(move frozen)?
+    let reloaded = bloodydb.hnsw.VectorIndex.load_frozen_vec_idx(move frozen)?
     reloaded.set_exact_scan_threshold(10u64)
     assert reloaded.len() == idx.len()
     assert reloaded.entry_point == idx.entry_point
     assert reloaded.upper_layers.len() == idx.upper_layers.len()
 
     // Compare InlineFilteredHnsw (50% selectivity) search results: must match identically
-    let mask = agenticdb.primitives.RoaringBitmap.new()
+    let mask = bloodydb.primitives.RoaringBitmap.new()
     let m: u32 = 0u32
     while m < 80u32 {
         if (m % 2u32) == 0u32 {
@@ -77,8 +77,8 @@ test "phase6: frozen CSR HNSW vec.idx roundtrip gives identical filtered search 
     let q = unit_vec(42u64, dim)
     let r_orig = idx.search_filtered(q, mask, 5u64, 32u64)?
     let r_load = reloaded.search_filtered(q, mask, 5u64, 32u64)?
-    assert r_orig.regime == agenticdb.hnsw.SearchRegime.InlineFilteredHnsw
-    assert r_load.regime == agenticdb.hnsw.SearchRegime.InlineFilteredHnsw
+    assert r_orig.regime == bloodydb.hnsw.SearchRegime.InlineFilteredHnsw
+    assert r_load.regime == bloodydb.hnsw.SearchRegime.InlineFilteredHnsw
     assert r_orig.hits.len() == r_load.hits.len()
     let hi: u64 = 0u64
     while hi < r_orig.hits.len() {
@@ -90,17 +90,17 @@ test "phase6: frozen CSR HNSW vec.idx roundtrip gives identical filtered search 
 test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final file, and halts on non-final corruption" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1000u64.to_i64() })
-        let policy = agenticdb.record.BranchPolicy {
-            branch_id: agenticdb.record.MAIN_BRANCH_ID,
-            parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        let policy = bloodydb.record.BranchPolicy {
+            branch_id: bloodydb.record.MAIN_BRANCH_ID,
+            parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
             fork_lsn: 0u64,
             created_at_ns: 1000u64,
             expires_at_ns: 0u64,
             tombstone_retention_ns: 0u64,
-            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+            flags: bloodydb.record.FLAG_PROTECTED_PROD,
         }
-        let eng = agenticdb.shard.ShardEngine.open("/wal_rot_test", 0u16, policy)?
-        let r1 = agenticdb.record.Record {
+        let eng = bloodydb.shard.ShardEngine.open("/wal_rot_test", 0u16, policy)?
+        let r1 = bloodydb.record.Record {
             id: 1u64, lsn: 0u64, tenant_id: 1u32, agent_id: 1u32, session_id: 1u64,
             created_at_ns: 1000u64, expires_at_ns: 0u64, importance: 1.0f32,
             attrs: Vec.new(), text: .Some("wal_file_1_rec"), vector: .None, edges: Vec.new(), blob_ref: .None,
@@ -112,7 +112,7 @@ test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final f
         // Rotate to WAL file #2 and write LSN 2
         let seq2 = eng.rotate_wal(0u64)?
         assert seq2 == 2u64
-        let r2 = agenticdb.record.Record {
+        let r2 = bloodydb.record.Record {
             id: 2u64, lsn: 0u64, tenant_id: 1u32, agent_id: 1u32, session_id: 1u64,
             created_at_ns: 1001u64, expires_at_ns: 0u64, importance: 1.0f32,
             attrs: Vec.new(), text: .Some("wal_file_2_rec"), vector: .None, edges: Vec.new(), blob_ref: .None,
@@ -129,7 +129,7 @@ test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final f
         while g < 13u64 { torn.push_byte(0xAAu8); g = g + 1u64 }
         std.sys.Fs.write(wal2_path, std.bytes.Bytes.into_vec(move torn))?
 
-        let reopened = agenticdb.shard.ShardEngine.open("/wal_rot_test", 0u16, policy)?
+        let reopened = bloodydb.shard.ShardEngine.open("/wal_rot_test", 0u16, policy)?
         assert reopened.durable_lsn(0u64)? == 2u64
         assert reopened.get(0u64, 1u64, .None)? is .Some(a) && a.text is .Some("wal_file_1_rec")
         assert reopened.get(0u64, 2u64, .None)? is .Some(b) && b.text is .Some("wal_file_2_rec")
@@ -149,10 +149,10 @@ test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final f
         std.sys.Fs.write(wal1_path, bad1)?
 
         let halted = try {
-            let _ = agenticdb.shard.ShardEngine.open("/wal_rot_test", 0u16, policy)?
+            let _ = bloodydb.shard.ShardEngine.open("/wal_rot_test", 0u16, policy)?
             false
         } catch {
-            agenticdb.error.DbError.CorruptWalFrame { .. } => true,
+            bloodydb.error.DbError.CorruptWalFrame { .. } => true,
             _ => false,
         }
         assert halted
@@ -162,24 +162,24 @@ test "phase6: multi-file WAL rotation chains LSNs, recovers torn tail in final f
 test "phase6: cold reboot hybrid query scores flushed segments (zero hydration) + WAL memtable" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5000u64.to_i64() })
-        let policy = agenticdb.record.BranchPolicy {
-            branch_id: agenticdb.record.MAIN_BRANCH_ID,
-            parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+        let policy = bloodydb.record.BranchPolicy {
+            branch_id: bloodydb.record.MAIN_BRANCH_ID,
+            parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
             fork_lsn: 0u64,
             created_at_ns: 5000u64,
             expires_at_ns: 0u64,
             tombstone_retention_ns: 0u64,
-            flags: agenticdb.record.FLAG_PROTECTED_PROD,
+            flags: bloodydb.record.FLAG_PROTECTED_PROD,
         }
         let dim: u64 = 4u64
-        let col = agenticdb.query.HybridCollection.open("/cold_reboot_hybrid", 0u16, policy, dim)?
+        let col = bloodydb.query.HybridCollection.open("/cold_reboot_hybrid", 0u16, policy, dim)?
 
         // 1. Write 2 records with vector + text + graph edge, then flush them to an immutable L0 segment
-        let e1: Vec<agenticdb.record.Edge> = Vec.new()
-        e1.push(agenticdb.record.Edge { target_id: 2u64, kind: 1u16, weight: 2.0f32 })
+        let e1: Vec<bloodydb.record.Edge> = Vec.new()
+        e1.push(bloodydb.record.Edge { target_id: 2u64, kind: 1u16, weight: 2.0f32 })
         let v1: Vec<f32> = Vec.new()
         v1.push(1.0f32); v1.push(0.0f32); v1.push(0.0f32); v1.push(0.0f32)
-        let r1 = agenticdb.record.Record {
+        let r1 = bloodydb.record.Record {
             id: 1u64, lsn: 0u64, tenant_id: 7u32, agent_id: 1u32, session_id: 1u64,
             created_at_ns: 5000u64, expires_at_ns: 0u64, importance: 1.0f32,
             attrs: Vec.new(),
@@ -190,7 +190,7 @@ test "phase6: cold reboot hybrid query scores flushed segments (zero hydration) 
         }
         let v2: Vec<f32> = Vec.new()
         v2.push(0.9f32); v2.push(0.43589f32); v2.push(0.0f32); v2.push(0.0f32)
-        let r2 = agenticdb.record.Record {
+        let r2 = bloodydb.record.Record {
             id: 2u64, lsn: 0u64, tenant_id: 7u32, agent_id: 1u32, session_id: 1u64,
             created_at_ns: 5001u64, expires_at_ns: 0u64, importance: 1.0f32,
             attrs: Vec.new(),
@@ -207,7 +207,7 @@ test "phase6: cold reboot hybrid query scores flushed segments (zero hydration) 
         // 2. Write a 3rd record AFTER flush (lives only in WAL/memtable, not flushed)
         let v3: Vec<f32> = Vec.new()
         v3.push(0.0f32); v3.push(1.0f32); v3.push(0.0f32); v3.push(0.0f32)
-        let r3 = agenticdb.record.Record {
+        let r3 = bloodydb.record.Record {
             id: 3u64, lsn: 0u64, tenant_id: 7u32, agent_id: 1u32, session_id: 1u64,
             created_at_ns: 5002u64, expires_at_ns: 0u64, importance: 1.0f32,
             attrs: Vec.new(),
@@ -219,12 +219,12 @@ test "phase6: cold reboot hybrid query scores flushed segments (zero hydration) 
         let _ = col.put(0u64, move r3)?
 
         // 3. Cold reboot: reopen from disk
-        let reopened = agenticdb.query.HybridCollection.open("/cold_reboot_hybrid", 0u16, policy, dim)?
+        let reopened = bloodydb.query.HybridCollection.open("/cold_reboot_hybrid", 0u16, policy, dim)?
         // Zero-hydration check: only the 1 WAL-replayed post-flush record is in heap vector_index!
         assert reopened.vector_index.len() == 1u64
 
         // 4. Hybrid query combining Vector + BM25 + 1-hop Graph seed (id=1 in flushed segment)
-        let q = agenticdb.query.HybridQuery.new(0u64, 5u64)
+        let q = bloodydb.query.HybridQuery.new(0u64, 5u64)
         q.filter.tenant_id = .Some(7u32)
         q.text_query = .Some("consensus memory")
         let vq: Vec<f32> = Vec.new()
@@ -256,28 +256,28 @@ test "phase6: cold reboot hybrid query scores flushed segments (zero hydration) 
 test "phase6: VecSegmentReader 3-tier POPCNT->int8->f16 search achieves >= 90% Recall@10" {
     let dim: u64 = 64u64
     let n: u64 = 1500u64
-    let rows: Vec<agenticdb.companions.VecRowInput> = Vec.with_capacity(n)
+    let rows: Vec<bloodydb.companions.VecRowInput> = Vec.with_capacity(n)
     let all_rows: Vec<u32> = Vec.with_capacity(n)
     let i: u64 = 0u64
     while i < n {
         let v = unit_vec(i + 100u64, dim)
-        rows.push(agenticdb.companions.VecRowInput.from_f32_slice(.Some(move v), dim))
+        rows.push(bloodydb.companions.VecRowInput.from_f32_slice(.Some(move v), dim))
         all_rows.push(i.to_u32())
         i = i + 1u64
     }
-    let vec_bytes = agenticdb.companions.encode_vec_file(dim.to_u16(), rows)?
-    let vr = agenticdb.companions.VecSegmentReader.from_bytes(move vec_bytes)?
+    let vec_bytes = bloodydb.companions.encode_vec_file(dim.to_u16(), rows)?
+    let vr = bloodydb.companions.VecSegmentReader.from_bytes(move vec_bytes)?
 
     let q = unit_vec(99999u64, dim)
-    let exact: Vec<agenticdb.companions.VecSegHit> = Vec.with_capacity(n)
+    let exact: Vec<bloodydb.companions.VecSegHit> = Vec.with_capacity(n)
     let r: u64 = 0u64
     while r < n {
         if vr.dot_f16_f32(r.to_u32(), q) is .Some(sc) {
-            exact.push(agenticdb.companions.VecSegHit { row_idx: r.to_u32(), score: sc })
+            exact.push(bloodydb.companions.VecSegHit { row_idx: r.to_u32(), score: sc })
         }
         r = r + 1u64
     }
-    exact.sort_by { (a: agenticdb.companions.VecSegHit, b: agenticdb.companions.VecSegHit) -> Ordering =>
+    exact.sort_by { (a: bloodydb.companions.VecSegHit, b: bloodydb.companions.VecSegHit) -> Ordering =>
         if a.score > b.score { Ordering.Less }
         else if a.score < b.score { Ordering.Greater }
         else { Ordering.Equal }
@@ -307,7 +307,7 @@ test "phase6: VecSegmentReader 3-tier POPCNT->int8->f16 search achieves >= 90% R
 test "phase6: zero-copy VecSegmentReader frozen CSR HNSW achieves >= 90% Recall@10 & catches CRC tampering" {
     let dim: u64 = 32u64
     let n: u64 = 600u64
-    let idx = agenticdb.hnsw.VectorIndex.new(dim)
+    let idx = bloodydb.hnsw.VectorIndex.new(dim)
     let all_rows: Vec<u32> = Vec.with_capacity(n)
     let even_rows: Vec<u32> = Vec.with_capacity(n / 2u64)
     let i: u64 = 0u64
@@ -333,30 +333,30 @@ test "phase6: zero-copy VecSegmentReader frozen CSR HNSW achieves >= 90% Recall@
         ti = ti + 1u64
     }
     let crc_bad = try {
-        let _ = agenticdb.companions.VecSegmentReader.from_bytes(move tampered)?
+        let _ = bloodydb.companions.VecSegmentReader.from_bytes(move tampered)?
         false
     } catch {
-        agenticdb.error.DbError.Codec { .. } => true,
+        bloodydb.error.DbError.Codec { .. } => true,
         _ => false,
     }
     assert crc_bad
 
     // Zero-copy open directly into VecSegmentReader (no heap VectorIndex reconstruction)
-    let vr = agenticdb.companions.VecSegmentReader.from_bytes(move frozen)?
+    let vr = bloodydb.companions.VecSegmentReader.from_bytes(move frozen)?
     assert vr.has_frozen_hnsw()
 
     let q = unit_vec(77777u64, dim)
     // Compute exact f16 top-10 over even_rows (50% selectivity filtered search)
-    let exact: Vec<agenticdb.companions.VecSegHit> = Vec.with_capacity(even_rows.len())
+    let exact: Vec<bloodydb.companions.VecSegHit> = Vec.with_capacity(even_rows.len())
     let ei: u64 = 0u64
     while ei < even_rows.len() {
         let row_idx = even_rows[ei]
         if vr.dot_f16_f32(row_idx, q) is .Some(sc) {
-            exact.push(agenticdb.companions.VecSegHit { row_idx, score: sc })
+            exact.push(bloodydb.companions.VecSegHit { row_idx, score: sc })
         }
         ei = ei + 1u64
     }
-    exact.sort_by { (a: agenticdb.companions.VecSegHit, b: agenticdb.companions.VecSegHit) -> Ordering =>
+    exact.sort_by { (a: bloodydb.companions.VecSegHit, b: bloodydb.companions.VecSegHit) -> Ordering =>
         if a.score > b.score { Ordering.Less }
         else if a.score < b.score { Ordering.Greater }
         else { Ordering.Equal }

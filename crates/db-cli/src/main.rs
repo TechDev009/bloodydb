@@ -1,4 +1,4 @@
-//! AgenticDB CLI (`agenticdb`): contract inspection, end-to-end demo, and micro-benchmarks.
+//! BloodyDB CLI (`bloodydb`): contract inspection, end-to-end demo, and micro-benchmarks.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,13 +9,13 @@ use db_index::{SimdKernels, VectorIndex};
 use db_primitives::roaring::RoaringBitmap;
 use db_query::HybridQuery;
 use db_realtime::SubscriptionFilter;
-use db_server::{AgentContract, AgenticDbService, RequestContext};
+use db_server::{AgentContract, BloodyDbService, RequestContext};
 
 fn run_demo() {
     let io = Arc::new(MemoryStorageIo::new());
     let clock = Arc::new(MockClock::new(10_000));
     let contract = AgentContract::new(4);
-    let mut svc = AgenticDbService::open(io, clock, PathBuf::from("/demo"), 0, contract, 64)
+    let mut svc = BloodyDbService::open(io, clock, PathBuf::from("/demo"), 0, contract, 64)
         .expect("open demo service");
 
     let ctx = RequestContext {
@@ -37,7 +37,7 @@ fn run_demo() {
         expires_at_ns: 0,
         importance: 1.0,
         attrs: Default::default(),
-        text: Some("AgenticDB zero-copy MVCC branching and SIMD hybrid search".into()),
+        text: Some("BloodyDB zero-copy MVCC branching and SIMD hybrid search".into()),
         vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
         edges: Default::default(),
         blob_ref: None,
@@ -58,7 +58,7 @@ fn run_demo() {
     let cdc = svc.poll_subscription(sub, 10).expect("poll");
     let seg = svc.flush(MAIN_BRANCH_ID).expect("flush");
 
-    println!("agenticdb {} demo ok", env!("CARGO_PKG_VERSION"));
+    println!("bloodydb {} demo ok", env!("CARGO_PKG_VERSION"));
     println!("  committed_lsn : {lsn}");
     println!("  forked_branch : {scratch}");
     println!("  hybrid_hits   : {}", resp.hits.len());
@@ -91,7 +91,7 @@ fn normalized_vec(seed: u64, dim: usize) -> Vec<f32> {
 fn run_bench() {
     let kernels = SimdKernels::detect();
     println!(
-        "AgenticDB {} micro-benchmarks (SIMD: {})",
+        "BloodyDB {} micro-benchmarks (SIMD: {})",
         env!("CARGO_PKG_VERSION"),
         kernels.backend_name
     );
@@ -137,10 +137,10 @@ fn run_bench() {
         "  [2] Filtered VectorIndex (N={n_vecs}, dim={dim}, 3% mask, {regime:?}): build={build_ms:.1} ms, query={q_us:.1} us/op"
     );
 
-    // 3. End-to-end AgenticDbService writes + 5-stage hybrid queries (500 records)
+    // 3. End-to-end BloodyDbService writes + 5-stage hybrid queries (500 records)
     let io = Arc::new(MemoryStorageIo::new());
     let clock = Arc::new(MockClock::new(100_000));
-    let mut svc = AgenticDbService::open(
+    let mut svc = BloodyDbService::open(
         io,
         clock,
         PathBuf::from("/bench"),
@@ -168,7 +168,7 @@ fn run_bench() {
             importance: 1.0,
             attrs: Default::default(),
             text: Some(format!(
-                "agenticdb wal segment hybrid vector memory item {id}"
+                "bloodydb wal segment hybrid vector memory item {id}"
             )),
             vector: Some(normalized_vec(id, 64)),
             edges: Default::default(),
@@ -192,14 +192,13 @@ fn run_bench() {
     }
     let h_us = (t_h.elapsed().as_secs_f64() * 1_000_000.0) / (h_iters as f64);
     println!(
-        "  [3] AgenticDbService memtable (N={n_rec}, dim=64): put={w_us:.1} us/op, 5-stage hybrid+budget={h_us:.1} us/op"
+        "  [3] BloodyDbService memtable (N={n_rec}, dim=64): put={w_us:.1} us/op, 5-stage hybrid+budget={h_us:.1} us/op"
     );
 
     // 4. Flushed mmap + Compacted L1 zero-copy hybrid query (OsStorageIo, 500 records, 0 heap hydration)
-    let mmap_dir =
-        std::env::temp_dir().join(format!("agenticdb_bench_mmap_{}", std::process::id()));
+    let mmap_dir = std::env::temp_dir().join(format!("bloodydb_bench_mmap_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&mmap_dir);
-    let mut os_svc = AgenticDbService::open(
+    let mut os_svc = BloodyDbService::open(
         db_core::OsStorageIo,
         db_core::SystemClock,
         mmap_dir.clone(),
@@ -219,7 +218,7 @@ fn run_bench() {
             expires_at_ns: 0,
             importance: 1.0,
             attrs: Default::default(),
-            text: Some(format!("agenticdb mmap l1 segment hybrid vector item {id}")),
+            text: Some(format!("bloodydb mmap l1 segment hybrid vector item {id}")),
             vector: Some(normalized_vec(id, 64)),
             edges: Default::default(),
             blob_ref: None,
@@ -238,7 +237,7 @@ fn run_bench() {
     let cmp_ms = t_cmp.elapsed().as_secs_f64() * 1_000.0;
     drop(os_svc);
 
-    let reopened = AgenticDbService::open(
+    let reopened = BloodyDbService::open(
         db_core::OsStorageIo,
         db_core::SystemClock,
         mmap_dir.clone(),
@@ -268,7 +267,7 @@ fn run_bench() {
 
 fn run_serve(mut args: impl Iterator<Item = String>) {
     let mut addr = String::from("127.0.0.1:7420");
-    let mut data_dir = PathBuf::from("./agenticdb_data");
+    let mut data_dir = PathBuf::from("./bloodydb_data");
     let mut dim = 1536usize;
 
     while let Some(flag) = args.next() {
@@ -296,9 +295,9 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
     }
 
     // Env, not a flag, so the secret never shows up in process listings.
-    let token = std::env::var("AGENTICDB_TOKEN").ok();
+    let token = std::env::var("BLOODYDB_TOKEN").ok();
     let contract = AgentContract::new(dim);
-    let svc = AgenticDbService::open(
+    let svc = BloodyDbService::open(
         db_core::OsStorageIo,
         db_core::SystemClock,
         data_dir.clone(),
@@ -306,15 +305,15 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         contract,
         4_096,
     )
-    .expect("open AgenticDB service");
+    .expect("open BloodyDB service");
 
     let server = db_server::HttpServer::bind_with_token(&addr, svc, token).unwrap_or_else(|e| {
-        eprintln!("cannot listen on {addr}: {e} (set AGENTICDB_TOKEN)");
+        eprintln!("cannot listen on {addr}: {e} (set BLOODYDB_TOKEN)");
         std::process::exit(1);
     });
     let bound = server.local_addr().expect("local_addr");
     println!(
-        "agenticdb {} listening on http://{bound} (data_dir={}, vector_dim={dim})",
+        "bloodydb {} listening on http://{bound} (data_dir={}, vector_dim={dim})",
         env!("CARGO_PKG_VERSION"),
         data_dir.display()
     );
@@ -332,15 +331,15 @@ fn main() {
         Some("bench") => run_bench(),
         Some("serve") => run_serve(args),
         _ => {
-            println!("agenticdb {}", env!("CARGO_PKG_VERSION"));
+            println!("bloodydb {}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
             println!(
-                "  agenticdb contract                               Print default contract.json"
+                "  bloodydb contract                               Print default contract.json"
             );
-            println!("  agenticdb demo                                   Run end-to-end storage + hybrid + CDC + flush demo");
-            println!("  agenticdb bench                                  Run SIMD, ACORN, and 5-stage hybrid micro-benchmarks");
-            println!("  agenticdb serve [--addr ADDR] [--data-dir DIR] [--dim N]");
-            println!("                  Local HTTP + SSE CDC server (AGENTICDB_TOKEN required beyond loopback)");
+            println!("  bloodydb demo                                   Run end-to-end storage + hybrid + CDC + flush demo");
+            println!("  bloodydb bench                                  Run SIMD, ACORN, and 5-stage hybrid micro-benchmarks");
+            println!("  bloodydb serve [--addr ADDR] [--data-dir DIR] [--dim N]");
+            println!("                  Local HTTP + SSE CDC server (BLOODYDB_TOKEN required beyond loopback)");
         }
     }
 }

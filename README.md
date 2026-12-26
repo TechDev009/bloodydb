@@ -1,4 +1,4 @@
-# AgenticDB
+# BloodyDB
 
 An embeddable database for AI agent memory, written twice - in Rust and in
 [Blood](https://github.com/anomalyco/blood) - with byte-compatible on-disk formats.
@@ -37,11 +37,11 @@ cargo build --release
 ```
 
 ```bash
-./target/release/agenticdb demo
+./target/release/bloodydb demo
 ```
 
 ```bash
-./target/release/agenticdb serve --data-dir ./agenticdb_data --dim 4
+./target/release/bloodydb serve --data-dir ./bloodydb_data --dim 4
 ```
 
 ```bash
@@ -65,7 +65,7 @@ curl -X POST http://127.0.0.1:7420/v1/query -H 'X-Tenant-Id: 1' -d '{"text_query
 | `POST /v1/branches`, `DELETE /v1/branches/{id}` | Create, drop a branch |
 | `POST /v1/flush`, `POST /v1/compact` | Maintenance |
 | `GET /v1/cdc/stream`, `GET /v1/ws` | Change stream (SSE, WebSocket) |
-| `POST /agenticdb.v1.AgenticDb/{Put,Query}` | Length-framed JSON |
+| `POST /bloodydb.v1.BloodyDb/{Put,Query}` | Length-framed JSON |
 
 ## Blood quick start
 
@@ -81,14 +81,14 @@ blood test
 ```
 
 ```bash
-blood build --release -o agenticdb
+blood build --release -o bloodydb
 ```
 
 ```bash
-./agenticdb demo
+./bloodydb demo
 ```
 
-`agenticdb --help` lists the commands. `agenticdb serve <dir>` is a batch protocol: it reads
+`bloodydb --help` lists the commands. `bloodydb serve <dir>` is a batch protocol: it reads
 commands from stdin until EOF, then runs them. It is not a network server, and the CLI is a
 local administration tool with no tenant enforcement.
 
@@ -99,7 +99,7 @@ local administration tool with no tenant enforcement.
   agents from each other's mistakes; it is not a boundary against a hostile client. Put your
   own authentication in front and set these headers there.
 - **Branch drop, flush and compact are not tenant-scoped.** Any caller can run them.
-- **Loopback only unless a token is set.** To listen elsewhere, set `AGENTICDB_TOKEN`;
+- **Loopback only unless a token is set.** To listen elsewhere, set `BLOODYDB_TOKEN`;
   every route except `/health` then needs `Authorization: Bearer <token>`.
 - **No TLS.** Terminate TLS in a reverse proxy.
 - **No browser access.** Requests carrying an `Origin` header are refused.
@@ -117,7 +117,7 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 | `crates/db-index` | Vector index, quantization, SIMD kernels |
 | `crates/db-query` | Hybrid planner, BM25, shard router |
 | `crates/db-realtime` | Change-data-capture broker |
-| `crates/db-server`, `crates/db-cli` | HTTP server and `agenticdb` binary |
+| `crates/db-server`, `crates/db-cli` | HTTP server and `bloodydb` binary |
 | `blood/` | The Blood implementation |
 | `golden_vectors/` | Fixtures proving both engines write identical bytes |
 

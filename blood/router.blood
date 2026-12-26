@@ -1,4 +1,4 @@
-namespace agenticdb.router;
+namespace bloodydb.router;
 
 /// Deterministic FNV-1a 64-bit partition function mapping `record_id` to `[0, num_shards)`.
 @overflow(wrap)
@@ -29,24 +29,24 @@ pub struct Database {
     pub root: str,
     pub num_shards: u16,
     pub vec_dim: u64,
-    pub shards: Vec<agenticdb.query.HybridCollection>,
-    pub cas: agenticdb.cas.CasStore,
+    pub shards: Vec<bloodydb.query.HybridCollection>,
+    pub cas: bloodydb.cas.CasStore,
 }
 
 /// Opens or initializes an `N`-shard database under `root` (`<root>/shard_0 .. shard_{N-1}` + `<root>/cas/`).
 pub fn Database.open(
     root: str,
     num_shards: u16,
-    main_policy: agenticdb.record.BranchPolicy,
+    main_policy: bloodydb.record.BranchPolicy,
     vec_dim: u64,
-) -> Database needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Database needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let n = if num_shards == 0u16 { 1u16 } else { num_shards }
-    let cas = agenticdb.cas.CasStore.open(root)?
-    let shards: Vec<agenticdb.query.HybridCollection> = Vec.with_capacity(n.to_u64())
+    let cas = bloodydb.cas.CasStore.open(root)?
+    let shards: Vec<bloodydb.query.HybridCollection> = Vec.with_capacity(n.to_u64())
     let s: u16 = 0u16
     while s < n {
         let sroot = std.path.join(root, "shard_${s}")
-        let col = agenticdb.query.HybridCollection.open(sroot, s, main_policy, vec_dim)?
+        let col = bloodydb.query.HybridCollection.open(sroot, s, main_policy, vec_dim)?
         shards.push(move col)
         s = s + 1u16
     }
@@ -63,8 +63,8 @@ pub fn Database.open(
 pub fn Database.put(
     mut db: Database,
     branch_id: u64,
-    move rec: agenticdb.record.Record,
-) -> (u16, u64) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    move rec: bloodydb.record.Record,
+) -> (u16, u64) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let sid = shard_for_record(rec.id, db.num_shards)
     let lsn = db.shards[sid.to_u64()].put(branch_id, move rec)?
     (sid, lsn)
@@ -75,9 +75,9 @@ pub fn Database.put(
 pub fn Database.put_with_blob(
     mut db: Database,
     branch_id: u64,
-    move rec: agenticdb.record.Record,
+    move rec: bloodydb.record.Record,
     blob_data: [u8],
-) -> (u16, u64, [u8; 32]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> (u16, u64, [u8; 32]) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let hash = db.cas.put_blob(blob_data)?
     let r = rec
     r.blob_ref = .Some(hash)
@@ -90,8 +90,8 @@ pub fn Database.put_with_blob(
 pub fn Database.put_batch(
     mut db: Database,
     branch_id: u64,
-    move records: Vec<agenticdb.record.Record>,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    move records: Vec<bloodydb.record.Record>,
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let count: u64 = 0u64
     for rec in move records {
         let _ = db.put(branch_id, move rec)?
@@ -106,7 +106,7 @@ pub fn Database.get(
     branch_id: u64,
     record_id: u64,
     snapshot_lsn: Option<u64>,
-) -> Option<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Option<bloodydb.record.Record> needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let sid = shard_for_record(record_id, db.num_shards)
     db.shards[sid.to_u64()].shard.get(branch_id, record_id, snapshot_lsn)?
 }
@@ -115,7 +115,7 @@ pub fn Database.get(
 pub fn Database.get_blob(
     db: Database,
     hash: [u8; 32],
-) -> Option<Vec<u8>> needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     db.cas.get_blob(hash)?
 }
 
@@ -124,7 +124,7 @@ pub fn Database.delete(
     mut db: Database,
     branch_id: u64,
     record_id: u64,
-) -> (u16, u64) needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> (u16, u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let sid = shard_for_record(record_id, db.num_shards)
     let lsn = db.shards[sid.to_u64()].delete(branch_id, record_id)?
     (sid, lsn)
@@ -137,7 +137,7 @@ pub fn Database.create_branch(
     expires_at_ns: u64,
     tombstone_retention_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let created_id: u64 = 0u64
     let s: u64 = 0u64
     while s < db.shards.len() {
@@ -161,7 +161,7 @@ pub fn Database.flush_branch(
     mut db: Database,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let flushed: u64 = 0u64
     let s: u64 = 0u64
     while s < db.shards.len() {
@@ -182,7 +182,7 @@ pub fn Database.flush_branch(
 pub fn Database.compact_branch(
     mut db: Database,
     branch_id: u64,
-) -> ClusterCompactionReport needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> ClusterCompactionReport needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let shards_compacted: u64 = 0u64
     let total_input_rows: u64 = 0u64
     let total_output_rows: u64 = 0u64
@@ -213,7 +213,7 @@ pub fn Database.compact_branch(
 pub fn Database.gc_unreferenced_blobs(
     db: Database,
     candidates: Vec<[u8; 32]>,
-) -> Vec<[u8; 32]> needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Vec<[u8; 32]> needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let live: Set<str> = Set.new()
     let s: u64 = 0u64
     while s < db.shards.len() {
@@ -223,8 +223,8 @@ pub fn Database.gc_unreferenced_blobs(
     db.cas.gc_unreferenced_blobs(candidates, live)?
 }
 
-fn clone_query_without_budget(q: agenticdb.query.HybridQuery) -> agenticdb.query.HybridQuery {
-    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.with_capacity(q.filter.attrs.len())
+fn clone_query_without_budget(q: bloodydb.query.HybridQuery) -> bloodydb.query.HybridQuery {
+    let attrs: Vec<bloodydb.record.AttrEntry> = Vec.with_capacity(q.filter.attrs.len())
     let a: u64 = 0u64
     while a < q.filter.attrs.len() {
         attrs.push(q.filter.attrs[a].clone())
@@ -249,10 +249,10 @@ fn clone_query_without_budget(q: agenticdb.query.HybridQuery) -> agenticdb.query
         .Some(t) => .Some(t.clone()),
         .None => .None,
     }
-    agenticdb.query.HybridQuery {
+    bloodydb.query.HybridQuery {
         branch_id: q.branch_id,
         snapshot_lsn: q.snapshot_lsn,
-        filter: agenticdb.memtable.MemFilter {
+        filter: bloodydb.memtable.MemFilter {
             tenant_id: q.filter.tenant_id,
             agent_id: q.filter.agent_id,
             session_id: q.filter.session_id,
@@ -294,18 +294,18 @@ fn format_global_score_4dp(score: f32) -> str {
 /// optionally projecting a single global `MAX_TOKENS` compact context.
 pub fn Database.query(
     db: Database,
-    q: agenticdb.query.HybridQuery,
-) -> agenticdb.query.HybridQueryResponse needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+    q: bloodydb.query.HybridQuery,
+) -> bloodydb.query.HybridQueryResponse needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     if q.top_k == 0u64 {
-        return agenticdb.query.HybridQueryResponse {
+        return bloodydb.query.HybridQueryResponse {
             hits: Vec.new(),
             vector_regime: .None,
             compact_context: .None,
         }
     }
 
-    let merged: Vec<agenticdb.query.HybridHit> = Vec.new()
-    let regime: Option<agenticdb.hnsw.SearchRegime> = .None
+    let merged: Vec<bloodydb.query.HybridHit> = Vec.new()
+    let regime: Option<bloodydb.hnsw.SearchRegime> = .None
 
     let s: u64 = 0u64
     while s < db.shards.len() {
@@ -320,7 +320,7 @@ pub fn Database.query(
         s = s + 1u64
     }
 
-    merged.sort_by { (a: agenticdb.query.HybridHit, b: agenticdb.query.HybridHit) -> Ordering =>
+    merged.sort_by { (a: bloodydb.query.HybridHit, b: bloodydb.query.HybridHit) -> Ordering =>
         if a.score > b.score {
             Ordering.Less
         } else if a.score < b.score {
@@ -339,7 +339,7 @@ pub fn Database.query(
 
     let compact_context: Option<str> = match q.max_tokens {
         .Some(budget) => {
-            let writer = agenticdb.query.BudgetedWriter.new("# agenticdb cluster hits", budget)
+            let writer = bloodydb.query.BudgetedWriter.new("# bloodydb cluster hits", budget)
             let omitted: u64 = 0u64
             let hi: u64 = 0u64
             while hi < merged.len() {
@@ -365,7 +365,7 @@ pub fn Database.query(
         .None => .None,
     }
 
-    agenticdb.query.HybridQueryResponse {
+    bloodydb.query.HybridQueryResponse {
         hits: move merged,
         vector_regime: regime,
         compact_context: move compact_context,

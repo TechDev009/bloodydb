@@ -1,4 +1,4 @@
-namespace agenticdb.phase2_tests;
+namespace bloodydb.phase2_tests;
 
 @overflow(wrap)
 fn normalized_vec(seed: u64, dim: u64) -> Vec<f32> {
@@ -52,8 +52,8 @@ test "phase2: IEEE-754 f16 roundtrip accuracy" {
     let i: u64 = 0u64
     while i < samples.len() {
         let orig = samples[i]
-        let bits = agenticdb.quant.f32_to_f16_bits(orig)
-        let back = agenticdb.quant.f16_bits_to_f32(bits)
+        let bits = bloodydb.quant.f32_to_f16_bits(orig)
+        let back = bloodydb.quant.f16_bits_to_f32(bits)
         assert abs_f32(orig - back) < 0.01f32
         i = i + 1u64
     }
@@ -62,15 +62,15 @@ test "phase2: IEEE-754 f16 roundtrip accuracy" {
 test "phase2: QuantizedInt8 64B alignment and asymmetric dot reconstruction" {
     let a = normalized_vec(11u64, 100u64)
     let b = normalized_vec(29u64, 100u64)
-    let qa = agenticdb.quant.QuantizedInt8.from_f32(a)
-    let qb = agenticdb.quant.QuantizedInt8.from_f32(b)
+    let qa = bloodydb.quant.QuantizedInt8.from_f32(a)
+    let qb = bloodydb.quant.QuantizedInt8.from_f32(b)
 
     // 100 padded to multiple of 64 => 128 bytes
     assert qa.data.len() == 128u64
     assert qb.data.len() == 128u64
 
     let exact = dot_f32(a, b)
-    let raw = agenticdb.quant.dot_i8(qa.data, qb.data)
+    let raw = bloodydb.quant.dot_i8(qa.data, qb.data)
     let approx = qa.reconstruct_dot(qb, raw)
     assert abs_f32(exact - approx) < 0.05f32
 }
@@ -88,11 +88,11 @@ test "phase2: BinaryVec 64B alignment and Hamming distance" {
         }
         i = i + 1u64
     }
-    let ba = agenticdb.quant.BinaryVec.from_f32(a)
-    let bb = agenticdb.quant.BinaryVec.from_f32(b)
+    let ba = bloodydb.quant.BinaryVec.from_f32(a)
+    let bb = bloodydb.quant.BinaryVec.from_f32(b)
     // 64B alignment = 8 u64 words
     assert ba.words.len() == 8u64
-    assert agenticdb.quant.hamming_u64(ba.words, bb.words) == 10u32
+    assert bloodydb.quant.hamming_u64(ba.words, bb.words) == 10u32
 }
 
 test "phase2: text.bm25 (ADB_BM25) codec and Roaring-filtered Okapi BM25 ranking" {
@@ -102,9 +102,9 @@ test "phase2: text.bm25 (ADB_BM25) codec and Roaring-filtered Okapi BM25 ranking
     docs.push("vector hnsw acorn two hop filtered search")
     docs.push("blood storage engine wal deterministic recovery")
 
-    let bytes = agenticdb.companions.build_bm25_from_docs(docs)?
+    let bytes = bloodydb.companions.build_bm25_from_docs(docs)?
     assert bytes.len() > 20u64
-    let reader = agenticdb.companions.Bm25SegmentReader.from_bytes(move bytes)?
+    let reader = bloodydb.companions.Bm25SegmentReader.from_bytes(move bytes)?
     assert reader.record_count == 4u64
     assert (reader.doc_len(1u32) ?? 0u16) == 5u16
 
@@ -114,7 +114,7 @@ test "phase2: text.bm25 (ADB_BM25) codec and Roaring-filtered Okapi BM25 ranking
     assert hits[0].row_idx == 3u32
 
     // Filtered search restricted to {0, 1} must exclude doc 3
-    let mask = agenticdb.primitives.RoaringBitmap.new()
+    let mask = bloodydb.primitives.RoaringBitmap.new()
     let _ = mask.insert(0u32)
     let _ = mask.insert(1u32)
     let filtered = reader.search("blood wal recovery", .Some(mask), 3u64)
@@ -123,22 +123,22 @@ test "phase2: text.bm25 (ADB_BM25) codec and Roaring-filtered Okapi BM25 ranking
 }
 
 test "phase2: graph.csr (ADB_CSR1) forward and reverse traversal roundtrip" {
-    let fwd: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.new()
-    let rev: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.new()
+    let fwd: Vec<Vec<bloodydb.companions.CsrEdge>> = Vec.new()
+    let rev: Vec<Vec<bloodydb.companions.CsrEdge>> = Vec.new()
 
-    let f0: Vec<agenticdb.companions.CsrEdge> = Vec.new()
-    f0.push(agenticdb.companions.CsrEdge { target_record_id: 102u64, edge_kind: 1u16, flags: 0u16, weight: 0.9f32 })
-    f0.push(agenticdb.companions.CsrEdge { target_record_id: 103u64, edge_kind: 2u16, flags: 1u16, weight: 0.4f32 })
+    let f0: Vec<bloodydb.companions.CsrEdge> = Vec.new()
+    f0.push(bloodydb.companions.CsrEdge { target_record_id: 102u64, edge_kind: 1u16, flags: 0u16, weight: 0.9f32 })
+    f0.push(bloodydb.companions.CsrEdge { target_record_id: 103u64, edge_kind: 2u16, flags: 1u16, weight: 0.4f32 })
     fwd.push(move f0)
     fwd.push(Vec.new())
 
     rev.push(Vec.new())
-    let r1: Vec<agenticdb.companions.CsrEdge> = Vec.new()
-    r1.push(agenticdb.companions.CsrEdge { target_record_id: 101u64, edge_kind: 1u16, flags: 0u16, weight: 0.9f32 })
+    let r1: Vec<bloodydb.companions.CsrEdge> = Vec.new()
+    r1.push(bloodydb.companions.CsrEdge { target_record_id: 101u64, edge_kind: 1u16, flags: 0u16, weight: 0.9f32 })
     rev.push(move r1)
 
-    let bytes = agenticdb.companions.encode_csr_file(fwd, rev)?
-    let reader = agenticdb.companions.CsrSegmentReader.from_bytes(move bytes)?
+    let bytes = bloodydb.companions.encode_csr_file(fwd, rev)?
+    let reader = bloodydb.companions.CsrSegmentReader.from_bytes(move bytes)?
     assert reader.node_count == 2u64
     let out0 = reader.fwd_edges(0u32)
     assert out0.len() == 2u64
@@ -151,10 +151,10 @@ test "phase2: graph.csr (ADB_CSR1) forward and reverse traversal roundtrip" {
 }
 
 test "phase2: dynamic ef_search monotonic and clamped to [ef_base, 512]" {
-    let ef_high_sel = agenticdb.hnsw.compute_dynamic_ef(10u64, 0.50f64, 32u64)
-    let ef_mid_sel = agenticdb.hnsw.compute_dynamic_ef(10u64, 0.05f64, 32u64)
-    let ef_low_sel = agenticdb.hnsw.compute_dynamic_ef(10u64, 0.001f64, 32u64)
-    let ef_tiny_sel = agenticdb.hnsw.compute_dynamic_ef(10u64, 0.00001f64, 32u64)
+    let ef_high_sel = bloodydb.hnsw.compute_dynamic_ef(10u64, 0.50f64, 32u64)
+    let ef_mid_sel = bloodydb.hnsw.compute_dynamic_ef(10u64, 0.05f64, 32u64)
+    let ef_low_sel = bloodydb.hnsw.compute_dynamic_ef(10u64, 0.001f64, 32u64)
+    let ef_tiny_sel = bloodydb.hnsw.compute_dynamic_ef(10u64, 0.00001f64, 32u64)
 
     assert ef_high_sel >= 32u64
     assert ef_mid_sel >= ef_high_sel
@@ -164,7 +164,7 @@ test "phase2: dynamic ef_search monotonic and clamped to [ef_base, 512]" {
 
 test "phase2: three-regime HNSW dispatch, ACORN recall@10 >= 0.90, and vec.idx export" {
     let dim: u64 = 64u64
-    let index = agenticdb.hnsw.VectorIndex.new(dim)
+    let index = bloodydb.hnsw.VectorIndex.new(dim)
     index.set_exact_scan_threshold(20u64)
 
     let raw_vecs: Vec<Vec<f32>> = Vec.with_capacity(600u64)
@@ -180,29 +180,29 @@ test "phase2: three-regime HNSW dispatch, ACORN recall@10 >= 0.90, and vec.idx e
     let query = normalized_vec(9999u64, dim)
 
     // Regime 1: ExactSimdScan (K = 15 <= 20)
-    let mask_small = agenticdb.primitives.RoaringBitmap.new()
+    let mask_small = bloodydb.primitives.RoaringBitmap.new()
     let s1: u32 = 0u32
     while s1 < 15u32 {
         let _ = mask_small.insert(s1)
         s1 = s1 + 1u32
     }
     let res1 = index.search_filtered(query, mask_small, 5u64, 64u64)?
-    assert res1.regime == agenticdb.hnsw.SearchRegime.ExactSimdScan
+    assert res1.regime == bloodydb.hnsw.SearchRegime.ExactSimdScan
     assert res1.hits.len() == 5u64
 
     // Regime 2: InlineFilteredHnsw (K = 200, S = 33.3% >= 5%)
-    let mask_med = agenticdb.primitives.RoaringBitmap.new()
+    let mask_med = bloodydb.primitives.RoaringBitmap.new()
     let s2: u32 = 0u32
     while s2 < 600u32 {
         let _ = mask_med.insert(s2)
         s2 = s2 + 3u32
     }
     let res2 = index.search_filtered(query, mask_med, 10u64, 64u64)?
-    assert res2.regime == agenticdb.hnsw.SearchRegime.InlineFilteredHnsw
+    assert res2.regime == bloodydb.hnsw.SearchRegime.InlineFilteredHnsw
     assert res2.hits.len() == 10u64
 
     // Regime 3: AcornTwoHopHnsw (K = 24, S = 4% < 5%)
-    let mask_sparse = agenticdb.primitives.RoaringBitmap.new()
+    let mask_sparse = bloodydb.primitives.RoaringBitmap.new()
     let s3: u32 = 0u32
     while s3 < 600u32 {
         let _ = mask_sparse.insert(s3)
@@ -210,20 +210,20 @@ test "phase2: three-regime HNSW dispatch, ACORN recall@10 >= 0.90, and vec.idx e
     }
     assert mask_sparse.len() == 24u64
     let res3 = index.search_filtered(query, mask_sparse, 10u64, 64u64)?
-    assert res3.regime == agenticdb.hnsw.SearchRegime.AcornTwoHopHnsw
+    assert res3.regime == bloodydb.hnsw.SearchRegime.AcornTwoHopHnsw
     assert res3.hits.len() == 10u64
 
     // Verify recall@10 >= 0.90 against brute-force f32 ground truth
-    let truth: Vec<agenticdb.hnsw.VectorHit> = Vec.with_capacity(24u64)
+    let truth: Vec<bloodydb.hnsw.VectorHit> = Vec.with_capacity(24u64)
     let sparse_vals = mask_sparse.to_vec()
     let ti: u64 = 0u64
     while ti < sparse_vals.len() {
         let rid = sparse_vals[ti]
         let sc = dot_f32(raw_vecs[rid.to_u64()], query)
-        truth.push(agenticdb.hnsw.VectorHit { row_idx: rid, score: sc })
+        truth.push(bloodydb.hnsw.VectorHit { row_idx: rid, score: sc })
         ti = ti + 1u64
     }
-    truth.sort_by { (a: agenticdb.hnsw.VectorHit, b: agenticdb.hnsw.VectorHit) -> Ordering =>
+    truth.sort_by { (a: bloodydb.hnsw.VectorHit, b: bloodydb.hnsw.VectorHit) -> Ordering =>
         if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { Ordering.Equal }
     }
     let overlap: u64 = 0u64
@@ -244,7 +244,7 @@ test "phase2: three-regime HNSW dispatch, ACORN recall@10 >= 0.90, and vec.idx e
 
     // Export to ADB_VEC1 and verify roundtrip reader
     let vec_bytes = index.export_vec_idx()?
-    let vreader = agenticdb.companions.VecSegmentReader.from_bytes(move vec_bytes)?
+    let vreader = bloodydb.companions.VecSegmentReader.from_bytes(move vec_bytes)?
     assert vreader.dim == 64u64
     assert vreader.row_count == 600u64
     assert vreader.int8_row(0u32) is .Some(_)
@@ -259,13 +259,13 @@ test "property: 3-tier quantization alignment and int8 dot reconstruction bound"
         let dim = 16u64 + (seed % 96u64)
         let a = normalized_vec(seed, dim)
         let b = normalized_vec(seed + 77u64, dim)
-        let qa = agenticdb.quant.QuantizedInt8.from_f32(a)
-        let qb = agenticdb.quant.QuantizedInt8.from_f32(b)
+        let qa = bloodydb.quant.QuantizedInt8.from_f32(a)
+        let qb = bloodydb.quant.QuantizedInt8.from_f32(b)
         if (qa.data.len() % 64u64) != 0u64 || (qb.data.len() % 64u64) != 0u64 {
             return false
         }
         let exact = dot_f32(a, b)
-        let raw = agenticdb.quant.dot_i8(qa.data, qb.data)
+        let raw = bloodydb.quant.dot_i8(qa.data, qb.data)
         let approx = qa.reconstruct_dot(qb, raw)
         abs_f32(exact - approx) <= 0.08f32
     }

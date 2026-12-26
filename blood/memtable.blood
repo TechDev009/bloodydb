@@ -1,7 +1,7 @@
-namespace agenticdb.memtable;
+namespace bloodydb.memtable;
 
 pub enum MemEntry {
-    Put(agenticdb.record.Record),
+    Put(bloodydb.record.Record),
     Tombstone { record_id: u64, lsn: u64, created_at_ns: u64 },
 }
 
@@ -23,7 +23,7 @@ pub struct MemFilter {
     pub tenant_id: Option<u32> = .None,
     pub agent_id: Option<u32> = .None,
     pub session_id: Option<u64> = .None,
-    pub attrs: Vec<agenticdb.record.AttrEntry> = [],
+    pub attrs: Vec<bloodydb.record.AttrEntry> = [],
     pub min_created_at_ns: Option<u64> = .None,
 }
 
@@ -37,7 +37,7 @@ pub fn MemFilter.empty() -> MemFilter {
     }
 }
 
-pub fn is_expired(rec: agenticdb.record.Record, now_ns: u64) -> bool {
+pub fn is_expired(rec: bloodydb.record.Record, now_ns: u64) -> bool {
     rec.expires_at_ns != 0u64 && now_ns >= rec.expires_at_ns
 }
 
@@ -48,18 +48,18 @@ pub fn is_expired(rec: agenticdb.record.Record, now_ns: u64) -> bool {
 pub enum MemLookup {
     NotFound,
     Deleted,
-    Found(agenticdb.record.Record),
+    Found(bloodydb.record.Record),
 }
 
 /// Shard-local MVCC memtable with live `RoaringBitmap` deltas and native TTL filtering.
 pub struct Memtable {
     pub entries: Vec<MemEntry>,
     pub versions: Map<u64, Vec<u32>>,
-    pub put_rows: agenticdb.primitives.RoaringBitmap,
-    pub by_tenant: Map<u32, agenticdb.primitives.RoaringBitmap>,
-    pub by_agent: Map<u32, agenticdb.primitives.RoaringBitmap>,
-    pub by_session: Map<u64, agenticdb.primitives.RoaringBitmap>,
-    pub by_attr: Map<u64, agenticdb.primitives.RoaringBitmap>,
+    pub put_rows: bloodydb.primitives.RoaringBitmap,
+    pub by_tenant: Map<u32, bloodydb.primitives.RoaringBitmap>,
+    pub by_agent: Map<u32, bloodydb.primitives.RoaringBitmap>,
+    pub by_session: Map<u64, bloodydb.primitives.RoaringBitmap>,
+    pub by_attr: Map<u64, bloodydb.primitives.RoaringBitmap>,
     pub min_lsn: u64,
     pub max_lsn: u64,
 }
@@ -68,7 +68,7 @@ pub fn Memtable.new() -> Memtable {
     Memtable {
         entries: Vec.new(),
         versions: Map.new(),
-        put_rows: agenticdb.primitives.RoaringBitmap.new(),
+        put_rows: bloodydb.primitives.RoaringBitmap.new(),
         by_tenant: Map.new(),
         by_agent: Map.new(),
         by_session: Map.new(),
@@ -78,25 +78,25 @@ pub fn Memtable.new() -> Memtable {
     }
 }
 
-fn insert_bitmap_u32(mut m: Map<u32, agenticdb.primitives.RoaringBitmap>, key: u32, row_idx: u32) {
+fn insert_bitmap_u32(mut m: Map<u32, bloodydb.primitives.RoaringBitmap>, key: u32, row_idx: u32) {
     let bm = match m.remove(key) {
         .Some(existing) => existing,
-        .None => agenticdb.primitives.RoaringBitmap.new(),
+        .None => bloodydb.primitives.RoaringBitmap.new(),
     }
     let _ = bm.insert(row_idx)
     m.insert(key, move bm)
 }
 
-fn insert_bitmap_u64(mut m: Map<u64, agenticdb.primitives.RoaringBitmap>, key: u64, row_idx: u32) {
+fn insert_bitmap_u64(mut m: Map<u64, bloodydb.primitives.RoaringBitmap>, key: u64, row_idx: u32) {
     let bm = match m.remove(key) {
         .Some(existing) => existing,
-        .None => agenticdb.primitives.RoaringBitmap.new(),
+        .None => bloodydb.primitives.RoaringBitmap.new(),
     }
     let _ = bm.insert(row_idx)
     m.insert(key, move bm)
 }
 
-pub fn Memtable.put(mut t: Memtable, move rec: agenticdb.record.Record) -> u32 {
+pub fn Memtable.put(mut t: Memtable, move rec: bloodydb.record.Record) -> u32 {
     let row_idx = t.entries.len().to_u32()
     let lsn = rec.lsn
     let rec_id = rec.id
@@ -115,7 +115,7 @@ pub fn Memtable.put(mut t: Memtable, move rec: agenticdb.record.Record) -> u32 {
 
     let i: u64 = 0u64
     while i < rec.attrs.len() {
-        let h = agenticdb.record.hash_attr(rec.attrs[i].key_id, rec.attrs[i].val)
+        let h = bloodydb.record.hash_attr(rec.attrs[i].key_id, rec.attrs[i].val)
         insert_bitmap_u64(mut t.by_attr, h, row_idx)
         i = i + 1u64
     }
@@ -201,7 +201,7 @@ pub fn Memtable.filter_visible_rows(
     }
     let a: u64 = 0u64
     while a < filter.attrs.len() {
-        let h = agenticdb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
+        let h = bloodydb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
         match t.by_attr.get_view(h) {
             .Some(bm) => { cand = cand.and_with(bm.clone()) },
             .None => return Vec.new(),

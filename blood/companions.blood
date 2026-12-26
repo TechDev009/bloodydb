@@ -1,4 +1,4 @@
-namespace agenticdb.companions;
+namespace bloodydb.companions;
 
 pub const BM25_HEADER_LEN: u64 = 20u64
 pub const BM25_DIR_ENTRY_LEN: u64 = 16u64
@@ -68,7 +68,7 @@ pub fn tokenize_text(text: str) -> Vec<str> {
 }
 
 /// Builds `text.bm25` (`ADB_BM25`) bytes directly from a list of document texts.
-pub fn build_bm25_from_docs(docs: Vec<str>) -> Vec<u8> fails { agenticdb.error.DbError } {
+pub fn build_bm25_from_docs(docs: Vec<str>) -> Vec<u8> fails { bloodydb.error.DbError } {
     let doc_lens: Vec<u16> = Vec.with_capacity(docs.len())
     let postings_map: Map<u64, Vec<Bm25Posting>> = Map.new()
 
@@ -81,7 +81,7 @@ pub fn build_bm25_from_docs(docs: Vec<str>) -> Vec<u8> fails { agenticdb.error.D
         let tf_map: Map<u64, u16> = Map.new()
         let ti: u64 = 0u64
         while ti < toks.len() {
-            let h = agenticdb.primitives.fnv1a_64_lower(toks[ti])
+            let h = bloodydb.primitives.fnv1a_64_lower(toks[ti])
             let prev = tf_map.lookup(h) ?? 0u16
             let next_tf = if prev < 65535u16 { prev + 1u16 } else { 65535u16 }
             tf_map.insert(h, next_tf)
@@ -111,7 +111,7 @@ pub fn build_bm25_from_docs(docs: Vec<str>) -> Vec<u8> fails { agenticdb.error.D
 pub fn encode_bm25_file(
     doc_lens: Vec<u16>,
     postings_map: Map<u64, Vec<Bm25Posting>>,
-) -> Vec<u8> fails { agenticdb.error.DbError } {
+) -> Vec<u8> fails { bloodydb.error.DbError } {
     let record_count = doc_lens.len().to_u32()
     let term_count = postings_map.len().to_u32()
 
@@ -187,19 +187,19 @@ pub struct Bm25SegmentReader {
     pub dir_off: u64,
 }
 
-pub fn Bm25SegmentReader.from_bytes(move bytes: Vec<u8>) -> Bm25SegmentReader fails { agenticdb.error.DbError } {
+pub fn Bm25SegmentReader.from_bytes(move bytes: Vec<u8>) -> Bm25SegmentReader fails { bloodydb.error.DbError } {
     if bytes.len() < BM25_HEADER_LEN
         || !has_magic8(bytes, 65u8, 68u8, 66u8, 95u8, 66u8, 77u8, 50u8, 53u8)
     {
-        fail agenticdb.error.DbError.Codec { msg: "invalid text.bm25 header" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid text.bm25 header" }
     }
-    let record_count = (agenticdb.primitives.read_u32_le(bytes, 8u64) ?? 0u32).to_u64()
-    let avg_doc_len_x100 = agenticdb.primitives.read_u32_le(bytes, 12u64) ?? 0u32
-    let term_count = (agenticdb.primitives.read_u32_le(bytes, 16u64) ?? 0u32).to_u64()
+    let record_count = (bloodydb.primitives.read_u32_le(bytes, 8u64) ?? 0u32).to_u64()
+    let avg_doc_len_x100 = bloodydb.primitives.read_u32_le(bytes, 12u64) ?? 0u32
+    let term_count = (bloodydb.primitives.read_u32_le(bytes, 16u64) ?? 0u32).to_u64()
     let dir_off = BM25_HEADER_LEN + record_count * 2u64
     let dir_end = dir_off + term_count * BM25_DIR_ENTRY_LEN
     if dir_end > bytes.len() {
-        fail agenticdb.error.DbError.Codec { msg: "truncated text.bm25 directory" }
+        fail bloodydb.error.DbError.Codec { msg: "truncated text.bm25 directory" }
     }
     Bm25SegmentReader {
         bytes: move bytes,
@@ -215,7 +215,7 @@ pub fn Bm25SegmentReader.doc_len(r: Bm25SegmentReader, row_idx: u32) -> Option<u
     if idx >= r.record_count {
         return .None
     }
-    agenticdb.primitives.read_u16_le(r.bytes, BM25_HEADER_LEN + idx * 2u64)
+    bloodydb.primitives.read_u16_le(r.bytes, BM25_HEADER_LEN + idx * 2u64)
 }
 
 pub fn Bm25SegmentReader.postings(r: Bm25SegmentReader, term_hash64: u64) -> Vec<Bm25Posting> {
@@ -224,16 +224,16 @@ pub fn Bm25SegmentReader.postings(r: Bm25SegmentReader, term_hash64: u64) -> Vec
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         let base = r.dir_off + mid * BM25_DIR_ENTRY_LEN
-        let h = agenticdb.primitives.read_u64_le(r.bytes, base) ?? 0u64
+        let h = bloodydb.primitives.read_u64_le(r.bytes, base) ?? 0u64
         if h == term_hash64 {
-            let off = (agenticdb.primitives.read_u32_le(r.bytes, base + 8u64) ?? 0u32).to_u64()
-            let count = (agenticdb.primitives.read_u32_le(r.bytes, base + 12u64) ?? 0u32).to_u64()
+            let off = (bloodydb.primitives.read_u32_le(r.bytes, base + 8u64) ?? 0u32).to_u64()
+            let count = (bloodydb.primitives.read_u32_le(r.bytes, base + 12u64) ?? 0u32).to_u64()
             let out: Vec<Bm25Posting> = Vec.with_capacity(count)
             let i: u64 = 0u64
             while i < count {
                 let p = off + i * BM25_POSTING_LEN
-                if agenticdb.primitives.read_u32_le(r.bytes, p) is .Some(row_idx) {
-                    if agenticdb.primitives.read_u16_le(r.bytes, p + 4u64) is .Some(tf) {
+                if bloodydb.primitives.read_u32_le(r.bytes, p) is .Some(row_idx) {
+                    if bloodydb.primitives.read_u16_le(r.bytes, p + 4u64) is .Some(tf) {
                         out.push(Bm25Posting { row_idx, tf })
                     }
                 }
@@ -253,7 +253,7 @@ pub fn Bm25SegmentReader.postings(r: Bm25SegmentReader, term_hash64: u64) -> Vec
 pub fn Bm25SegmentReader.search(
     r: Bm25SegmentReader,
     query_text: str,
-    allowed: Option<agenticdb.primitives.RoaringBitmap>,
+    allowed: Option<bloodydb.primitives.RoaringBitmap>,
     top_k: u64,
 ) -> Vec<Bm25Hit> {
     if r.record_count == 0u64 || top_k == 0u64 {
@@ -268,7 +268,7 @@ pub fn Bm25SegmentReader.search(
     let scores: Map<u32, f32> = Map.new()
     let ti: u64 = 0u64
     while ti < toks.len() {
-        let th = agenticdb.primitives.fnv1a_64_lower(toks[ti])
+        let th = bloodydb.primitives.fnv1a_64_lower(toks[ti])
         let plist = r.postings(th)
         let df = plist.len().to_f32()
         if df > 0.0f32 {
@@ -398,7 +398,7 @@ pub fn VecRowInput.from_f32_slice(vec: Option<Vec<f32>>, dim: u64) -> VecRowInpu
                 let bit = j & 63u64
                 bin_words[wi] = bin_words[wi] | (1u64 << bit)
             }
-            f16_vec.push(agenticdb.quant.f32_to_f16_bits(x))
+            f16_vec.push(bloodydb.quant.f32_to_f16_bits(x))
             j = j + 1u64
         }
         return VecRowInput {
@@ -420,18 +420,18 @@ pub fn VecRowInput.from_f32_slice(vec: Option<Vec<f32>>, dim: u64) -> VecRowInpu
 }
 
 /// Encodes 64-byte aligned `int8`, `1-bit`, and `f16` vector matrices into `vec.idx` (`ADB_VEC1`).
-pub fn encode_vec_file(dim: u16, rows: Vec<VecRowInput>) -> Vec<u8> fails { agenticdb.error.DbError } {
+pub fn encode_vec_file(dim: u16, rows: Vec<VecRowInput>) -> Vec<u8> fails { bloodydb.error.DbError } {
     let dim_u64 = dim.to_u64()
     let row_count = rows.len().to_u32()
-    let int8_stride = agenticdb.primitives.align_up(8u64 + dim_u64, 64u64)
+    let int8_stride = bloodydb.primitives.align_up(8u64 + dim_u64, 64u64)
     let bin_words_len = if dim_u64 == 0u64 { 0u64 } else { (dim_u64 + 63u64) / 64u64 }
-    let bin_stride = agenticdb.primitives.align_up(bin_words_len * 8u64, 64u64)
+    let bin_stride = bloodydb.primitives.align_up(bin_words_len * 8u64, 64u64)
     let f16_stride = dim_u64 * 2u64
 
-    let int8_off = agenticdb.primitives.align_up(VEC_HEADER_LEN, 64u64)
-    let bin_off = agenticdb.primitives.align_up(int8_off + rows.len() * int8_stride, 64u64)
-    let f16_off = agenticdb.primitives.align_up(bin_off + rows.len() * bin_stride, 64u64)
-    let hnsw_off = agenticdb.primitives.align_up(f16_off + rows.len() * f16_stride, 64u64)
+    let int8_off = bloodydb.primitives.align_up(VEC_HEADER_LEN, 64u64)
+    let bin_off = bloodydb.primitives.align_up(int8_off + rows.len() * int8_stride, 64u64)
+    let f16_off = bloodydb.primitives.align_up(bin_off + rows.len() * bin_stride, 64u64)
+    let hnsw_off = bloodydb.primitives.align_up(f16_off + rows.len() * f16_stride, 64u64)
 
     let out = std.bytes.Bytes.zeroed(hnsw_off)
     // Header: ADB_VEC1 (0..8)
@@ -451,8 +451,8 @@ pub fn encode_vec_file(dim: u16, rows: Vec<VecRowInput>) -> Vec<u8> fails { agen
     let idx: u64 = 0u64
     while idx < rows.len() {
         let i8_base = int8_off + idx * int8_stride
-        out.put_u32_le(i8_base, agenticdb.quant.f32_to_bits(rows[idx].scale))
-        out.put_u32_le(i8_base + 4u64, agenticdb.quant.f32_to_bits(rows[idx].min_val))
+        out.put_u32_le(i8_base, bloodydb.quant.f32_to_bits(rows[idx].scale))
+        out.put_u32_le(i8_base + 4u64, bloodydb.quant.f32_to_bits(rows[idx].min_val))
         let qlen = if rows[idx].int8_vec.len() < dim_u64 { rows[idx].int8_vec.len() } else { dim_u64 }
         let qslice = out.slice_mut(i8_base + 8u64, i8_base + 8u64 + qlen)
         let j: u64 = 0u64
@@ -504,87 +504,87 @@ pub struct VecSegmentReader {
     pub hnsw: Option<FrozenHnswView>,
 }
 
-pub fn VecSegmentReader.from_bytes(move bytes: Vec<u8>) -> VecSegmentReader fails { agenticdb.error.DbError } {
+pub fn VecSegmentReader.from_bytes(move bytes: Vec<u8>) -> VecSegmentReader fails { bloodydb.error.DbError } {
     if bytes.len() < VEC_HEADER_LEN
         || !has_magic8(bytes, 65u8, 68u8, 66u8, 95u8, 86u8, 69u8, 67u8, 49u8)
     {
-        fail agenticdb.error.DbError.Codec { msg: "invalid vec.idx header" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid vec.idx header" }
     }
-    let dim = (agenticdb.primitives.read_u16_le(bytes, 8u64) ?? 0u16).to_u64()
-    let row_count = (agenticdb.primitives.read_u32_le(bytes, 12u64) ?? 0u32).to_u64()
-    let int8_off = agenticdb.primitives.read_u64_le(bytes, 16u64) ?? 0u64
-    let bin_off = agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64
-    let f16_off = agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64
-    let hnsw_off = agenticdb.primitives.read_u64_le(bytes, 40u64) ?? bytes.len()
-    let int8_stride = agenticdb.primitives.align_up(8u64 + dim, 64u64)
+    let dim = (bloodydb.primitives.read_u16_le(bytes, 8u64) ?? 0u16).to_u64()
+    let row_count = (bloodydb.primitives.read_u32_le(bytes, 12u64) ?? 0u32).to_u64()
+    let int8_off = bloodydb.primitives.read_u64_le(bytes, 16u64) ?? 0u64
+    let bin_off = bloodydb.primitives.read_u64_le(bytes, 24u64) ?? 0u64
+    let f16_off = bloodydb.primitives.read_u64_le(bytes, 32u64) ?? 0u64
+    let hnsw_off = bloodydb.primitives.read_u64_le(bytes, 40u64) ?? bytes.len()
+    let int8_stride = bloodydb.primitives.align_up(8u64 + dim, 64u64)
     let bin_words_len = if dim == 0u64 { 0u64 } else { (dim + 63u64) / 64u64 }
-    let bin_stride = agenticdb.primitives.align_up(bin_words_len * 8u64, 64u64)
+    let bin_stride = bloodydb.primitives.align_up(bin_words_len * 8u64, 64u64)
     if int8_off + row_count * int8_stride > bytes.len()
         || f16_off + row_count * dim * 2u64 > bytes.len()
     {
-        fail agenticdb.error.DbError.Codec { msg: "truncated vec.idx section" }
+        fail bloodydb.error.DbError.Codec { msg: "truncated vec.idx section" }
     }
 
     // Optional frozen CSR HNSW tail at hnsw_off (magic "HNSW" + CSR Layer 0 + upper layers + CRC32)
     let hnsw_opt: Option<FrozenHnswView> = if hnsw_off < bytes.len() {
         if hnsw_off + 20u64 > bytes.len() {
-            fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW header in vec.idx" }
+            fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW header in vec.idx" }
         }
         if bytes[hnsw_off] != 72u8
             || bytes[hnsw_off + 1u64] != 78u8
             || bytes[hnsw_off + 2u64] != 83u8
             || bytes[hnsw_off + 3u64] != 87u8
         {
-            fail agenticdb.error.DbError.Codec { msg: "invalid frozen HNSW magic in vec.idx" }
+            fail bloodydb.error.DbError.Codec { msg: "invalid frozen HNSW magic in vec.idx" }
         }
         let crc_off = bytes.len() - 4u64
-        let stored_crc = agenticdb.primitives.read_u32_le(bytes, crc_off) ?? 0u32
-        let computed_crc = agenticdb.primitives.checksum_crc32(bytes[hnsw_off..crc_off])
+        let stored_crc = bloodydb.primitives.read_u32_le(bytes, crc_off) ?? 0u32
+        let computed_crc = bloodydb.primitives.checksum_crc32(bytes[hnsw_off..crc_off])
         if stored_crc != computed_crc {
-            fail agenticdb.error.DbError.Codec { msg: "frozen HNSW CRC32 mismatch in vec.idx" }
+            fail bloodydb.error.DbError.Codec { msg: "frozen HNSW CRC32 mismatch in vec.idx" }
         }
-        let ep_raw = agenticdb.primitives.read_u32_le(bytes, hnsw_off + 4u64) ?? 0xFFFFFFFFu32
+        let ep_raw = bloodydb.primitives.read_u32_le(bytes, hnsw_off + 4u64) ?? 0xFFFFFFFFu32
         let entry_point: Option<u32> = if ep_raw == 0xFFFFFFFFu32 { .None } else { .Some(ep_raw) }
-        let node_count = (agenticdb.primitives.read_u32_le(bytes, hnsw_off + 8u64) ?? 0u32).to_u64()
-        let upper_count = (agenticdb.primitives.read_u32_le(bytes, hnsw_off + 12u64) ?? 0u32).to_u64()
+        let node_count = (bloodydb.primitives.read_u32_le(bytes, hnsw_off + 8u64) ?? 0u32).to_u64()
+        let upper_count = (bloodydb.primitives.read_u32_le(bytes, hnsw_off + 12u64) ?? 0u32).to_u64()
         if node_count != row_count {
-            fail agenticdb.error.DbError.Codec { msg: "frozen HNSW node_count mismatch" }
+            fail bloodydb.error.DbError.Codec { msg: "frozen HNSW node_count mismatch" }
         }
         let l0_offsets_off = hnsw_off + 16u64
         let offsets_bytes = (node_count + 1u64) * 4u64
         if l0_offsets_off + offsets_bytes > crc_off {
-            fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 offsets" }
+            fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 offsets" }
         }
-        let total_l0_edges = (agenticdb.primitives.read_u32_le(bytes, l0_offsets_off + node_count * 4u64) ?? 0u32).to_u64()
+        let total_l0_edges = (bloodydb.primitives.read_u32_le(bytes, l0_offsets_off + node_count * 4u64) ?? 0u32).to_u64()
         let l0_edges_off = l0_offsets_off + offsets_bytes
         let pos = l0_edges_off + total_l0_edges * 4u64
         if pos > crc_off {
-            fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 edges" }
+            fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW layer0 edges" }
         }
         let upper_layers: Vec<Map<u32, Vec<u32>>> = Vec.with_capacity(upper_count)
         let ul: u64 = 0u64
         while ul < upper_count {
             if pos + 4u64 > crc_off {
-                fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW upper layer" }
+                fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW upper layer" }
             }
-            let entries = (agenticdb.primitives.read_u32_le(bytes, pos) ?? 0u32).to_u64()
+            let entries = (bloodydb.primitives.read_u32_le(bytes, pos) ?? 0u32).to_u64()
             pos = pos + 4u64
             let lmap: Map<u32, Vec<u32>> = Map.new()
             let ei: u64 = 0u64
             while ei < entries {
                 if pos + 8u64 > crc_off {
-                    fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW upper node" }
+                    fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW upper node" }
                 }
-                let nid = agenticdb.primitives.read_u32_le(bytes, pos) ?? 0u32
-                let deg = (agenticdb.primitives.read_u32_le(bytes, pos + 4u64) ?? 0u32).to_u64()
+                let nid = bloodydb.primitives.read_u32_le(bytes, pos) ?? 0u32
+                let deg = (bloodydb.primitives.read_u32_le(bytes, pos + 4u64) ?? 0u32).to_u64()
                 pos = pos + 8u64
                 if pos + deg * 4u64 > crc_off {
-                    fail agenticdb.error.DbError.Codec { msg: "truncated frozen HNSW upper neighbors" }
+                    fail bloodydb.error.DbError.Codec { msg: "truncated frozen HNSW upper neighbors" }
                 }
                 let nbs: Vec<u32> = Vec.with_capacity(deg)
                 let bi: u64 = 0u64
                 while bi < deg {
-                    nbs.push(agenticdb.primitives.read_u32_le(bytes, pos + bi * 4u64) ?? 0u32)
+                    nbs.push(bloodydb.primitives.read_u32_le(bytes, pos + bi * 4u64) ?? 0u32)
                     bi = bi + 1u64
                 }
                 pos = pos + deg * 4u64
@@ -624,8 +624,8 @@ pub fn VecSegmentReader.int8_row(r: VecSegmentReader, row_idx: u32) -> Option<(f
         return .None
     }
     let base = r.int8_off + idx * r.int8_stride
-    let scale = agenticdb.quant.f32_from_bits(agenticdb.primitives.read_u32_le(r.bytes, base)?)
-    let min_val = agenticdb.quant.f32_from_bits(agenticdb.primitives.read_u32_le(r.bytes, base + 4u64)?)
+    let scale = bloodydb.quant.f32_from_bits(bloodydb.primitives.read_u32_le(r.bytes, base)?)
+    let min_val = bloodydb.quant.f32_from_bits(bloodydb.primitives.read_u32_le(r.bytes, base + 4u64)?)
     let data: Vec<i8> = Vec.with_capacity(r.dim)
     let j: u64 = 0u64
     while j < r.dim {
@@ -644,7 +644,7 @@ pub fn VecSegmentReader.f16_row(r: VecSegmentReader, row_idx: u32) -> Option<Vec
     let out: Vec<u16> = Vec.with_capacity(r.dim)
     let j: u64 = 0u64
     while j < r.dim {
-        out.push(agenticdb.primitives.read_u16_le(r.bytes, base + j * 2u64)?)
+        out.push(bloodydb.primitives.read_u16_le(r.bytes, base + j * 2u64)?)
         j = j + 1u64
     }
     .Some(move out)
@@ -660,8 +660,8 @@ pub fn VecSegmentReader.dot_f16_f32(r: VecSegmentReader, row_idx: u32, query: Ve
     let acc: f32 = 0.0f32
     let j: u64 = 0u64
     while j < r.dim {
-        let bits = agenticdb.primitives.read_u16_le(r.bytes, base + j * 2u64)?
-        acc = acc + agenticdb.quant.f16_bits_to_f32(bits) * query[j]
+        let bits = bloodydb.primitives.read_u16_le(r.bytes, base + j * 2u64)?
+        acc = acc + bloodydb.quant.f16_bits_to_f32(bits) * query[j]
         j = j + 1u64
     }
     .Some(acc)
@@ -682,8 +682,8 @@ pub fn VecSegmentReader.hamming_distance_bin(
     let dist: u32 = 0u32
     let w: u64 = 0u64
     while w < q_bin.len() {
-        let dw = agenticdb.primitives.read_u64_le(r.bytes, base + w * 8u64)?
-        dist = dist + agenticdb.quant.popcount_u64(dw ^ q_bin[w])
+        let dw = bloodydb.primitives.read_u64_le(r.bytes, base + w * 8u64)?
+        dist = dist + bloodydb.quant.popcount_u64(dw ^ q_bin[w])
         w = w + 1u64
     }
     .Some(dist)
@@ -704,8 +704,8 @@ pub fn VecSegmentReader.approx_dot_int8(
         return .None
     }
     let base = r.int8_off + idx * r.int8_stride
-    let d_scale = agenticdb.quant.f32_from_bits(agenticdb.primitives.read_u32_le(r.bytes, base)?)
-    let d_min = agenticdb.quant.f32_from_bits(agenticdb.primitives.read_u32_le(r.bytes, base + 4u64)?)
+    let d_scale = bloodydb.quant.f32_from_bits(bloodydb.primitives.read_u32_le(r.bytes, base)?)
+    let d_min = bloodydb.quant.f32_from_bits(bloodydb.primitives.read_u32_le(r.bytes, base + 4u64)?)
     let d_center = d_min + 127.0f32 * d_scale
 
     let data_off = base + 8u64
@@ -1198,12 +1198,12 @@ pub fn VecSegmentReader.search_frozen_hnsw(
             break
         }
         let uid = u.row_idx.to_u64()
-        let s0 = (agenticdb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + uid * 4u64) ?? 0u32).to_u64()
-        let e0 = (agenticdb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + (uid + 1u64) * 4u64) ?? 0u32).to_u64()
+        let s0 = (bloodydb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + uid * 4u64) ?? 0u32).to_u64()
+        let e0 = (bloodydb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + (uid + 1u64) * 4u64) ?? 0u32).to_u64()
         let two_hop_used: u64 = 0u64
         let ei = s0
         while ei < e0 {
-            let v = agenticdb.primitives.read_u32_le(r.bytes, hnsw.l0_edges_off + ei * 4u64) ?? 0u32
+            let v = bloodydb.primitives.read_u32_le(r.bytes, hnsw.l0_edges_off + ei * 4u64) ?? 0u32
             if seg_bitset_test_and_set(mut visited, v) {
                 if seg_bitset_contains(allowed_bits, v) {
                     let s = r.approx_dot_int8(v, q_i8, q_scale, q_center, q_sum) ?? -1.0e30f32
@@ -1217,11 +1217,11 @@ pub fn VecSegmentReader.search_frozen_hnsw(
                     }
                 } else if acorn_two_hop && two_hop_used < 32u64 {
                     let vid = v.to_u64()
-                    let s2 = (agenticdb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + vid * 4u64) ?? 0u32).to_u64()
-                    let e2 = (agenticdb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + (vid + 1u64) * 4u64) ?? 0u32).to_u64()
+                    let s2 = (bloodydb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + vid * 4u64) ?? 0u32).to_u64()
+                    let e2 = (bloodydb.primitives.read_u32_le(r.bytes, hnsw.l0_offsets_off + (vid + 1u64) * 4u64) ?? 0u32).to_u64()
                     let wi = s2
                     while wi < e2 && two_hop_used < 32u64 {
-                        let w = agenticdb.primitives.read_u32_le(r.bytes, hnsw.l0_edges_off + wi * 4u64) ?? 0u32
+                        let w = bloodydb.primitives.read_u32_le(r.bytes, hnsw.l0_edges_off + wi * 4u64) ?? 0u32
                         if seg_bitset_contains(allowed_bits, w) && seg_bitset_test_and_set(mut visited, w) {
                             two_hop_used = two_hop_used + 1u64
                             let s = r.approx_dot_int8(w, q_i8, q_scale, q_center, q_sum) ?? -1.0e30f32
@@ -1290,7 +1290,7 @@ fn write_csr_array(mut out: std.bytes.Bytes, adj: Vec<Vec<CsrEdge>>, off_base: u
             out.put_u64_le(p, e.target_record_id)
             out.put_u16_le(p + 8u64, e.edge_kind)
             out.put_u16_le(p + 10u64, e.flags)
-            out.put_u32_le(p + 12u64, agenticdb.quant.f32_to_bits(e.weight))
+            out.put_u32_le(p + 12u64, bloodydb.quant.f32_to_bits(e.weight))
             cursor = cursor + 1u32
             j = j + 1u64
         }
@@ -1300,9 +1300,9 @@ fn write_csr_array(mut out: std.bytes.Bytes, adj: Vec<Vec<CsrEdge>>, off_base: u
 }
 
 /// Encodes forward and reverse CSR adjacency arrays into `graph.csr` (`ADB_CSR1`).
-pub fn encode_csr_file(fwd: Vec<Vec<CsrEdge>>, rev: Vec<Vec<CsrEdge>>) -> Vec<u8> fails { agenticdb.error.DbError } {
+pub fn encode_csr_file(fwd: Vec<Vec<CsrEdge>>, rev: Vec<Vec<CsrEdge>>) -> Vec<u8> fails { bloodydb.error.DbError } {
     if fwd.len() != rev.len() {
-        fail agenticdb.error.DbError.Codec { msg: "graph.csr fwd/rev node_count mismatch" }
+        fail bloodydb.error.DbError.Codec { msg: "graph.csr fwd/rev node_count mismatch" }
     }
     let node_count = fwd.len().to_u32()
     let fwd_edge_count: u64 = 0u64
@@ -1320,9 +1320,9 @@ pub fn encode_csr_file(fwd: Vec<Vec<CsrEdge>>, rev: Vec<Vec<CsrEdge>>) -> Vec<u8
 
     let offsets_len = (fwd.len() + 1u64) * 4u64
     let fwd_offsets_off = CSR_HEADER_LEN
-    let fwd_edges_off = agenticdb.primitives.align_up(fwd_offsets_off + offsets_len, 8u64)
-    let rev_offsets_off = agenticdb.primitives.align_up(fwd_edges_off + fwd_edge_count * CSR_EDGE_LEN, 8u64)
-    let rev_edges_off = agenticdb.primitives.align_up(rev_offsets_off + offsets_len, 8u64)
+    let fwd_edges_off = bloodydb.primitives.align_up(fwd_offsets_off + offsets_len, 8u64)
+    let rev_offsets_off = bloodydb.primitives.align_up(fwd_edges_off + fwd_edge_count * CSR_EDGE_LEN, 8u64)
+    let rev_edges_off = bloodydb.primitives.align_up(rev_offsets_off + offsets_len, 8u64)
     let total_len = rev_edges_off + rev_edge_count * CSR_EDGE_LEN
 
     let out = std.bytes.Bytes.zeroed(total_len)
@@ -1351,17 +1351,17 @@ pub struct CsrSegmentReader {
     pub rev_edges_off: u64,
 }
 
-pub fn CsrSegmentReader.from_bytes(move bytes: Vec<u8>) -> CsrSegmentReader fails { agenticdb.error.DbError } {
+pub fn CsrSegmentReader.from_bytes(move bytes: Vec<u8>) -> CsrSegmentReader fails { bloodydb.error.DbError } {
     if bytes.len() < CSR_HEADER_LEN
         || !has_magic8(bytes, 65u8, 68u8, 66u8, 95u8, 67u8, 83u8, 82u8, 49u8)
     {
-        fail agenticdb.error.DbError.Codec { msg: "invalid graph.csr header" }
+        fail bloodydb.error.DbError.Codec { msg: "invalid graph.csr header" }
     }
-    let node_count = (agenticdb.primitives.read_u32_le(bytes, 8u64) ?? 0u32).to_u64()
-    let fwd_offsets_off = agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64
-    let fwd_edges_off = agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64
-    let rev_offsets_off = agenticdb.primitives.read_u64_le(bytes, 40u64) ?? 0u64
-    let rev_edges_off = agenticdb.primitives.read_u64_le(bytes, 48u64) ?? 0u64
+    let node_count = (bloodydb.primitives.read_u32_le(bytes, 8u64) ?? 0u32).to_u64()
+    let fwd_offsets_off = bloodydb.primitives.read_u64_le(bytes, 24u64) ?? 0u64
+    let fwd_edges_off = bloodydb.primitives.read_u64_le(bytes, 32u64) ?? 0u64
+    let rev_offsets_off = bloodydb.primitives.read_u64_le(bytes, 40u64) ?? 0u64
+    let rev_edges_off = bloodydb.primitives.read_u64_le(bytes, 48u64) ?? 0u64
     CsrSegmentReader {
         bytes: move bytes,
         node_count,
@@ -1377,21 +1377,21 @@ fn read_csr_edges(r: CsrSegmentReader, node_idx: u32, off_base: u64, edge_base: 
     if idx >= r.node_count {
         return Vec.new()
     }
-    let start = (agenticdb.primitives.read_u32_le(r.bytes, off_base + idx * 4u64) ?? 0u32).to_u64()
-    let end = (agenticdb.primitives.read_u32_le(r.bytes, off_base + (idx + 1u64) * 4u64) ?? 0u32).to_u64()
+    let start = (bloodydb.primitives.read_u32_le(r.bytes, off_base + idx * 4u64) ?? 0u32).to_u64()
+    let end = (bloodydb.primitives.read_u32_le(r.bytes, off_base + (idx + 1u64) * 4u64) ?? 0u32).to_u64()
     let out: Vec<CsrEdge> = Vec.new()
     let e = start
     while e < end {
         let p = edge_base + e * CSR_EDGE_LEN
-        if agenticdb.primitives.read_u64_le(r.bytes, p) is .Some(target) {
-            let kind = agenticdb.primitives.read_u16_le(r.bytes, p + 8u64) ?? 0u16
-            let flags = agenticdb.primitives.read_u16_le(r.bytes, p + 10u64) ?? 0u16
-            let w_bits = agenticdb.primitives.read_u32_le(r.bytes, p + 12u64) ?? 0u32
+        if bloodydb.primitives.read_u64_le(r.bytes, p) is .Some(target) {
+            let kind = bloodydb.primitives.read_u16_le(r.bytes, p + 8u64) ?? 0u16
+            let flags = bloodydb.primitives.read_u16_le(r.bytes, p + 10u64) ?? 0u16
+            let w_bits = bloodydb.primitives.read_u32_le(r.bytes, p + 12u64) ?? 0u32
             out.push(CsrEdge {
                 target_record_id: target,
                 edge_kind: kind,
                 flags,
-                weight: agenticdb.quant.f32_from_bits(w_bits),
+                weight: bloodydb.quant.f32_from_bits(w_bits),
             })
         }
         e = e + 1u64

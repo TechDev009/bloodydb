@@ -1,4 +1,4 @@
-namespace agenticdb.primitives;
+namespace bloodydb.primitives;
 
 /// Aligns `offset` up to the nearest multiple of `align` (`align > 0`).
 pub fn align_up(offset: u64, align: u64) -> u64 {

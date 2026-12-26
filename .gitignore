@@ -1,7 +1,7 @@
 # Build output
 target/
-blood/agenticdb
-blood/agenticdb.exe
+blood/bloodydb
+blood/bloodydb.exe
 *.o
 *.obj
 *.exe
@@ -14,7 +14,10 @@ blood/agenticdb.exe
 blood/.blood/
 
 # Local database files
+bloodydb_data/
+# Names used before the rename, still present in some checkouts.
 agenticdb_data/
+blood/agenticdb
 
 # Secrets
 .env

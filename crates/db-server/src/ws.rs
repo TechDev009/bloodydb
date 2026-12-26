@@ -8,7 +8,7 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Maximum WebSocket frame payload accepted from a client (16 MiB).
 const MAX_WS_PAYLOAD: usize = 16 * 1024 * 1024;
 
-/// WebSocket frame opcodes supported by AgenticDB.
+/// WebSocket frame opcodes supported by BloodyDB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum WsOpcode {

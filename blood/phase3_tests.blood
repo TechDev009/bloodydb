@@ -1,14 +1,14 @@
-namespace agenticdb.phase3_tests;
+namespace bloodydb.phase3_tests;
 
-fn prod_policy() -> agenticdb.record.BranchPolicy {
-    agenticdb.record.BranchPolicy {
-        branch_id: agenticdb.record.MAIN_BRANCH_ID,
-        parent_branch_id: agenticdb.record.MAIN_BRANCH_ID,
+fn prod_policy() -> bloodydb.record.BranchPolicy {
+    bloodydb.record.BranchPolicy {
+        branch_id: bloodydb.record.MAIN_BRANCH_ID,
+        parent_branch_id: bloodydb.record.MAIN_BRANCH_ID,
         fork_lsn: 0u64,
         created_at_ns: 1000u64,
         expires_at_ns: 0u64,
         tombstone_retention_ns: 0u64,
-        flags: agenticdb.record.FLAG_PROTECTED_PROD,
+        flags: bloodydb.record.FLAG_PROTECTED_PROD,
     }
 }
 
@@ -22,22 +22,22 @@ fn make_hybrid_record(
     v2: f32,
     v3: f32,
     edge_target: Option<u64>,
-) -> agenticdb.record.Record {
-    let attrs: Vec<agenticdb.record.AttrEntry> = Vec.new()
-    attrs.push(agenticdb.record.AttrEntry {
+) -> bloodydb.record.Record {
+    let attrs: Vec<bloodydb.record.AttrEntry> = Vec.new()
+    attrs.push(bloodydb.record.AttrEntry {
         key_id: 1u32,
-        val: agenticdb.record.AttrVal.Str("memory"),
+        val: bloodydb.record.AttrVal.Str("memory"),
     })
     let vec: Vec<f32> = Vec.new()
     vec.push(v0)
     vec.push(v1)
     vec.push(v2)
     vec.push(v3)
-    let edges: Vec<agenticdb.record.Edge> = Vec.new()
+    let edges: Vec<bloodydb.record.Edge> = Vec.new()
     if edge_target is .Some(target) {
-        edges.push(agenticdb.record.Edge { target_id: target, kind: 1u16, weight: 1.0f32 })
+        edges.push(bloodydb.record.Edge { target_id: target, kind: 1u16, weight: 1.0f32 })
     }
-    agenticdb.record.Record {
+    bloodydb.record.Record {
         id,
         lsn: 0u64,
         tenant_id,
@@ -59,12 +59,12 @@ fn abs_f32(x: f32) -> f32 {
 }
 
 test "phase3: Bm25Index ranks exact matches and respects RoaringBitmap filter" {
-    let bm25 = agenticdb.query.Bm25Index.new()
+    let bm25 = bloodydb.query.Bm25Index.new()
     bm25.insert(0u32, "rust database wal crash recovery")
-    bm25.insert(1u32, "agenticdb wal segment recovery and roaring bitmaps")
+    bm25.insert(1u32, "bloodydb wal segment recovery and roaring bitmaps")
     bm25.insert(2u32, "python script for image resizing")
 
-    let mask = agenticdb.primitives.RoaringBitmap.new()
+    let mask = bloodydb.primitives.RoaringBitmap.new()
     let _ = mask.insert(0u32)
     let _ = mask.insert(1u32)
     let _ = mask.insert(2u32)
@@ -73,7 +73,7 @@ test "phase3: Bm25Index ranks exact matches and respects RoaringBitmap filter" {
     assert hits[0].row_idx == 1u32
     assert hits[1].row_idx == 0u32
 
-    let filtered_mask = agenticdb.primitives.RoaringBitmap.new()
+    let filtered_mask = bloodydb.primitives.RoaringBitmap.new()
     let _ = filtered_mask.insert(0u32)
     let _ = filtered_mask.insert(2u32)
     let filtered = bm25.search_filtered("roaring wal recovery", filtered_mask, 2u64)
@@ -82,28 +82,28 @@ test "phase3: Bm25Index ranks exact matches and respects RoaringBitmap filter" {
 }
 
 test "phase3: RRF score and exponential recency decay invariants" {
-    let r1 = agenticdb.query.rrf_score(1u64, 1.0f32)
-    let r2 = agenticdb.query.rrf_score(2u64, 1.0f32)
+    let r1 = bloodydb.query.rrf_score(1u64, 1.0f32)
+    let r2 = bloodydb.query.rrf_score(2u64, 1.0f32)
     assert r1 > r2
     assert abs_f32(r1 - (1.0f32 / 61.0f32)) < 0.0001f32
 
     // At 1 half-life, decay == 0.5; at 2 half-lives, decay == 0.25
-    let d0 = agenticdb.query.recency_decay(10000u64, 10000u64, 2000u64)
-    let d1 = agenticdb.query.recency_decay(12000u64, 10000u64, 2000u64)
-    let d2 = agenticdb.query.recency_decay(14000u64, 10000u64, 2000u64)
+    let d0 = bloodydb.query.recency_decay(10000u64, 10000u64, 2000u64)
+    let d1 = bloodydb.query.recency_decay(12000u64, 10000u64, 2000u64)
+    let d2 = bloodydb.query.recency_decay(14000u64, 10000u64, 2000u64)
     assert abs_f32(d0 - 1.0f32) < 0.0001f32
     assert abs_f32(d1 - 0.5f32) < 0.001f32
     assert abs_f32(d2 - 0.25f32) < 0.001f32
 }
 
 test "phase3: BudgetedWriter enforces MAX_TOKENS ceiling and appends omitted footer" {
-    let w = agenticdb.query.BudgetedWriter.new("# agenticdb hits", 16u64)
+    let w = bloodydb.query.BudgetedWriter.new("# bloodydb hits", 16u64)
     let ok1 = w.push_line("0.5000 | 1 | short hit")
     assert ok1
     let ok2 = w.push_line("0.4000 | 2 | this very long second line definitely exceeds sixteen tokens total")
     assert !ok2
     let out = w.finish(.Some("... (1 more hits omitted)"))
-    assert out.contains("# agenticdb hits")
+    assert out.contains("# bloodydb hits")
     assert out.contains("short hit")
     assert out.contains("1 more hits omitted")
 }
@@ -111,22 +111,22 @@ test "phase3: BudgetedWriter enforces MAX_TOKENS ceiling and appends omitted foo
 test "phase3: 5-stage HybridCollection fuses vector, BM25, graph boost, decay, and MAX_TOKENS" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 10000i64 })
-        let col = agenticdb.query.HybridCollection.open("/hybrid", 0u16, prod_policy(), 4u64)?
+        let col = bloodydb.query.HybridCollection.open("/hybrid", 0u16, prod_policy(), 4u64)?
 
         let _ = col.put(
-            agenticdb.record.MAIN_BRANCH_ID,
-            make_hybrid_record(1u64, 1u32, 9500u64, "agenticdb wal crash recovery", 1.0f32, 0.0f32, 0.0f32, 0.0f32, .Some(99u64)),
+            bloodydb.record.MAIN_BRANCH_ID,
+            make_hybrid_record(1u64, 1u32, 9500u64, "bloodydb wal crash recovery", 1.0f32, 0.0f32, 0.0f32, 0.0f32, .Some(99u64)),
         )?
         let _ = col.put(
-            agenticdb.record.MAIN_BRANCH_ID,
-            make_hybrid_record(2u64, 1u32, 1000u64, "agenticdb wal crash recovery", 1.0f32, 0.0f32, 0.0f32, 0.0f32, .None),
+            bloodydb.record.MAIN_BRANCH_ID,
+            make_hybrid_record(2u64, 1u32, 1000u64, "bloodydb wal crash recovery", 1.0f32, 0.0f32, 0.0f32, 0.0f32, .None),
         )?
         let _ = col.put(
-            agenticdb.record.MAIN_BRANCH_ID,
+            bloodydb.record.MAIN_BRANCH_ID,
             make_hybrid_record(3u64, 1u32, 9900u64, "unrelated cooking recipe", 0.0f32, 0.0f32, 0.0f32, 1.0f32, .None),
         )?
 
-        let q = agenticdb.query.HybridQuery.new(agenticdb.record.MAIN_BRANCH_ID, 3u64)
+        let q = bloodydb.query.HybridQuery.new(bloodydb.record.MAIN_BRANCH_ID, 3u64)
         q.filter.tenant_id = .Some(1u32)
         q.text_query = .Some("wal recovery")
         let vq: Vec<f32> = Vec.new()
@@ -140,7 +140,7 @@ test "phase3: 5-stage HybridCollection fuses vector, BM25, graph boost, decay, a
         q.max_tokens = .Some(128u64)
 
         let resp = col.query(q)?
-        assert resp.vector_regime is .Some(agenticdb.hnsw.SearchRegime.ExactSimdScan)
+        assert resp.vector_regime is .Some(bloodydb.hnsw.SearchRegime.ExactSimdScan)
         assert resp.hits.len() >= 2u64
         // Rec 1 beats Rec 2 due to both recency decay (9500 vs 1000) and graph boost (seed 99)
         assert resp.hits[0].record.id == 1u64
@@ -148,8 +148,8 @@ test "phase3: 5-stage HybridCollection fuses vector, BM25, graph boost, decay, a
         assert resp.hits[0].graph_boost > 0.0f32
 
         if resp.compact_context is .Some(ctx) {
-            assert ctx.contains("# agenticdb hits")
-            assert ctx.contains("agenticdb wal crash recovery")
+            assert ctx.contains("# bloodydb hits")
+            assert ctx.contains("bloodydb wal crash recovery")
         } else {
             assert false
         }
@@ -159,28 +159,28 @@ test "phase3: 5-stage HybridCollection fuses vector, BM25, graph boost, decay, a
 test "phase3: MVCC branch isolation and tombstone shadowing in HybridCollection" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5000i64 })
-        let col = agenticdb.query.HybridCollection.open("/hybrid_mvcc", 0u16, prod_policy(), 4u64)?
+        let col = bloodydb.query.HybridCollection.open("/hybrid_mvcc", 0u16, prod_policy(), 4u64)?
 
         let _ = col.put(
-            agenticdb.record.MAIN_BRANCH_ID,
+            bloodydb.record.MAIN_BRANCH_ID,
             make_hybrid_record(10u64, 1u32, 5000u64, "shared parent wal memory", 1.0f32, 0.0f32, 0.0f32, 0.0f32, .None),
         )?
-        let child = col.create_branch(agenticdb.record.MAIN_BRANCH_ID, 0u64, 0u64, false)?
+        let child = col.create_branch(bloodydb.record.MAIN_BRANCH_ID, 0u64, 0u64, false)?
 
         // Post-fork write on main must not leak into child query
         let _ = col.put(
-            agenticdb.record.MAIN_BRANCH_ID,
+            bloodydb.record.MAIN_BRANCH_ID,
             make_hybrid_record(11u64, 1u32, 5000u64, "post fork main wal memory", 1.0f32, 0.0f32, 0.0f32, 0.0f32, .None),
         )?
         // Child deletes rec 10 -> shadowed on child, intact on main
         let _ = col.delete(child, 10u64)?
 
-        let q_child = agenticdb.query.HybridQuery.new(child, 5u64)
+        let q_child = bloodydb.query.HybridQuery.new(child, 5u64)
         q_child.text_query = .Some("wal memory")
         let r_child = col.query(q_child)?
         assert r_child.hits.len() == 0u64
 
-        let q_main = agenticdb.query.HybridQuery.new(agenticdb.record.MAIN_BRANCH_ID, 5u64)
+        let q_main = bloodydb.query.HybridQuery.new(bloodydb.record.MAIN_BRANCH_ID, 5u64)
         q_main.text_query = .Some("wal memory")
         let r_main = col.query(q_main)?
         assert r_main.hits.len() == 2u64
@@ -195,14 +195,14 @@ test "property: recency decay monotonicity and MAX_TOKENS budget never exceeded"
         let age1 = t.uint_span(0u64, 50000u64)
         let age2 = age1 + t.uint_span(1u64, 50000u64)
         let now = age2 + 1000u64
-        let d_newer = agenticdb.query.recency_decay(now, now - age1, half_life)
-        let d_older = agenticdb.query.recency_decay(now, now - age2, half_life)
+        let d_newer = bloodydb.query.recency_decay(now, now - age1, half_life)
+        let d_older = bloodydb.query.recency_decay(now, now - age2, half_life)
         if !(d_newer >= d_older && d_older > 0.0f32 && d_newer <= 1.0f32) {
             return false
         }
 
         let budget = t.uint_span(10u64, 80u64)
-        let w = agenticdb.query.BudgetedWriter.new("# hits", budget)
+        let w = bloodydb.query.BudgetedWriter.new("# hits", budget)
         let i: u64 = 0u64
         while i < 12u64 {
             let _ = w.push_line("0.1234 | ${i} | compact memory entry")

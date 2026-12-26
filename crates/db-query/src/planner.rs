@@ -238,7 +238,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
                 vector_regime: None,
                 compact_context: q
                     .max_tokens
-                    .map(|b| BudgetedWriter::new("# agenticdb hits (0)", b).finish(None)),
+                    .map(|b| BudgetedWriter::new("# bloodydb hits (0)", b).finish(None)),
             });
         }
 
@@ -725,7 +725,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> HybridCollection<S, C> {
 
         // Stage 5: Optional MAX_TOKENS compact agent context projection.
         let compact_context = q.max_tokens.map(|budget| {
-            let mut writer = BudgetedWriter::new("# agenticdb hits", budget);
+            let mut writer = BudgetedWriter::new("# bloodydb hits", budget);
             let mut omitted = 0usize;
             for hit in &hits {
                 let snippet = hit.record.text.as_deref().unwrap_or("");
@@ -813,7 +813,7 @@ mod tests {
             make_rec(
                 1,
                 9_500,
-                "agenticdb wal crash recovery",
+                "bloodydb wal crash recovery",
                 vec![1.0, 0.0, 0.0, 0.0],
                 Some(99),
             ),
@@ -824,7 +824,7 @@ mod tests {
             make_rec(
                 2,
                 1_000,
-                "agenticdb wal crash recovery",
+                "bloodydb wal crash recovery",
                 vec![1.0, 0.0, 0.0, 0.0],
                 None,
             ),
@@ -856,8 +856,8 @@ mod tests {
         assert!(resp.hits[0].score > resp.hits[1].score);
         assert!(resp.hits[0].graph_boost > 0.0);
         let ctx = resp.compact_context.expect("compact context");
-        assert!(ctx.contains("# agenticdb hits"));
-        assert!(ctx.contains("agenticdb wal crash recovery"));
+        assert!(ctx.contains("# bloodydb hits"));
+        assert!(ctx.contains("bloodydb wal crash recovery"));
     }
 
     #[test]
@@ -865,7 +865,7 @@ mod tests {
         use db_core::OsStorageIo;
 
         let dir = std::env::temp_dir().join(format!(
-            "agenticdb_hybrid_mmap_reboot_{}",
+            "bloodydb_hybrid_mmap_reboot_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

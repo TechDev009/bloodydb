@@ -1,4 +1,4 @@
-//! Unified AgenticDB service facade combining storage, hybrid query, CDC pub/sub, and RLS.
+//! Unified BloodyDB service facade combining storage, hybrid query, CDC pub/sub, and RLS.
 
 use std::path::PathBuf;
 
@@ -11,7 +11,7 @@ use db_realtime::{PollBatch, SubscriptionBroker, SubscriptionFilter, Subscriptio
 
 use crate::contract::{AgentContract, RequestContext};
 
-/// Automatic memtable flush and L0 -> L1 compaction thresholds for `AgenticDbService`.
+/// Automatic memtable flush and L0 -> L1 compaction thresholds for `BloodyDbService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoMaintenanceConfig {
     /// Flush active memtable when `approx_bytes >= memtable_flush_bytes` (`0` disables auto-flush).
@@ -29,9 +29,9 @@ impl Default for AutoMaintenanceConfig {
     }
 }
 
-/// Single-shard AgenticDB service combining durable MVCC storage, 5-stage hybrid search,
+/// Single-shard BloodyDB service combining durable MVCC storage, 5-stage hybrid search,
 /// WAL-coupled CDC subscriptions, and `contract.json` RLS enforcement.
-pub struct AgenticDbService<S: StorageIo + Clone, C: Clock> {
+pub struct BloodyDbService<S: StorageIo + Clone, C: Clock> {
     collection: HybridCollection<S, C>,
     broker: SubscriptionBroker,
     contract: AgentContract,
@@ -39,7 +39,7 @@ pub struct AgenticDbService<S: StorageIo + Clone, C: Clock> {
     auto_maintenance: AutoMaintenanceConfig,
 }
 
-impl<S: StorageIo + Clone, C: Clock + Clone> AgenticDbService<S, C> {
+impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
     pub fn open(
         io: S,
         clock: C,
@@ -335,7 +335,7 @@ mod tests {
         contract.allowed_tenants = vec![1, 2];
 
         let mut svc =
-            AgenticDbService::open(io, clock, PathBuf::from("/svc"), 0, contract, 64).unwrap();
+            BloodyDbService::open(io, clock, PathBuf::from("/svc"), 0, contract, 64).unwrap();
         assert!(svc.contract_json().contains("\"vector_dim\": 4"));
 
         let t1 = RequestContext {
@@ -396,7 +396,7 @@ mod tests {
     fn record_ids_cannot_be_overwritten_or_deleted_across_tenants() {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(1_000));
-        let mut svc = AgenticDbService::open(
+        let mut svc = BloodyDbService::open(
             io,
             clock,
             PathBuf::from("/owner"),
@@ -435,7 +435,7 @@ mod tests {
     fn auto_maintenance_flushes_memtable_and_compacts_l0_to_l1() {
         let io = Arc::new(MemoryStorageIo::new());
         let clock = Arc::new(MockClock::new(1_000));
-        let mut svc = AgenticDbService::open(
+        let mut svc = BloodyDbService::open(
             io,
             clock,
             PathBuf::from("/auto_maint"),

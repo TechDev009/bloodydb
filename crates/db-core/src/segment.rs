@@ -877,7 +877,7 @@ mod tests {
     fn segment_reader_mmap_via_os_storage_io() {
         use crate::io::OsStorageIo;
 
-        let dir = std::env::temp_dir().join(format!("agenticdb_mmap_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodydb_mmap_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bundle = encode_segment_bundle(
             7,
@@ -910,7 +910,7 @@ mod tests {
         use crate::io::OsStorageIo;
 
         let dir =
-            std::env::temp_dir().join(format!("agenticdb_companions_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("bloodydb_companions_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut r1 = sample_record(10, 1, "note", "rust mmap segment");

@@ -1,4 +1,4 @@
-namespace agenticdb.segment;
+namespace bloodydb.segment;
 
 pub const SEG_META_HEADER_LEN: u64 = 72u64
 pub const SEG_FILE_ENTRY_LEN: u64 = 48u64
@@ -38,7 +38,7 @@ pub struct SegmentInput {
     pub record_id: u64,
     pub lsn: u64,
     pub tombstone: bool,
-    pub record: Option<agenticdb.record.Record>,
+    pub record: Option<bloodydb.record.Record>,
 }
 
 @derive(Copy, Eq, Show)
@@ -89,9 +89,9 @@ fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
 }
 
 /// Encodes `segment.meta` (`ADB_SEG1`) byte-for-byte compatible with Rust `encode_segment_meta`.
-pub fn encode_segment_meta(meta: SegmentMeta) -> Vec<u8> fails { agenticdb.error.DbError } {
+pub fn encode_segment_meta(meta: SegmentMeta) -> Vec<u8> fails { bloodydb.error.DbError } {
     if meta.files.len() > 255u64 {
-        fail agenticdb.error.DbError.Codec { msg: "segment file_count overflows u8" }
+        fail bloodydb.error.DbError.Codec { msg: "segment file_count overflows u8" }
     }
     let file_count = meta.files.len().to_u8()
     let out = std.bytes.Bytes.with_capacity(
@@ -122,30 +122,30 @@ pub fn encode_segment_meta(meta: SegmentMeta) -> Vec<u8> fails { agenticdb.error
         out.push_bytes(meta.files[i].blake3)
         i = i + 1u64
     }
-    let crc = agenticdb.primitives.checksum_crc32(out.view_of())
+    let crc = bloodydb.primitives.checksum_crc32(out.view_of())
     out.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Decodes and CRC-verifies `segment.meta` (`ADB_SEG1`).
-pub fn decode_segment_meta(bytes: [u8]) -> SegmentMeta fails { agenticdb.error.DbError } {
+pub fn decode_segment_meta(bytes: [u8]) -> SegmentMeta fails { bloodydb.error.DbError } {
     if bytes.len() < SEG_META_HEADER_LEN + 4u64 {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "segment.meta too short" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "segment.meta too short" }
     }
     if !has_magic8(bytes, 65u8, 68u8, 66u8, 95u8, 83u8, 69u8, 71u8, 49u8) {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "invalid segment.meta magic" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "invalid segment.meta magic" }
     }
     let file_count = bytes[53].to_u64()
     let expected_len = SEG_META_HEADER_LEN + file_count * SEG_FILE_ENTRY_LEN + 4u64
     if bytes.len() != expected_len {
-        fail agenticdb.error.DbError.InvalidSegment {
+        fail bloodydb.error.DbError.InvalidSegment {
             msg: "segment.meta size mismatch: got ${bytes.len()}, expected $expected_len",
         }
     }
-    let stored_crc = agenticdb.primitives.read_u32_le(bytes, bytes.len() - 4u64) ?? 0u32
-    let computed_crc = agenticdb.primitives.checksum_crc32(bytes[0u64..bytes.len() - 4u64])
+    let stored_crc = bloodydb.primitives.read_u32_le(bytes, bytes.len() - 4u64) ?? 0u32
+    let computed_crc = bloodydb.primitives.checksum_crc32(bytes[0u64..bytes.len() - 4u64])
     if stored_crc != computed_crc {
-        fail agenticdb.error.DbError.InvalidSegment {
+        fail bloodydb.error.DbError.InvalidSegment {
             msg: "segment.meta crc mismatch: stored $stored_crc != computed $computed_crc",
         }
     }
@@ -155,7 +155,7 @@ pub fn decode_segment_meta(bytes: [u8]) -> SegmentMeta fails { agenticdb.error.D
     while i < file_count {
         let off = SEG_META_HEADER_LEN + i * SEG_FILE_ENTRY_LEN
         let file_kind = bytes[off]
-        let byte_len = agenticdb.primitives.read_u64_le(bytes, off + 8u64) ?? 0u64
+        let byte_len = bloodydb.primitives.read_u64_le(bytes, off + 8u64) ?? 0u64
         let hash: [u8; 32] = [0u8; 32]
         let k: u64 = 0u64
         while k < 32u64 {
@@ -167,14 +167,14 @@ pub fn decode_segment_meta(bytes: [u8]) -> SegmentMeta fails { agenticdb.error.D
     }
 
     SegmentMeta {
-        segment_id: agenticdb.primitives.read_u64_le(bytes, 8u64) ?? 0u64,
-        min_lsn: agenticdb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
-        max_lsn: agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
-        min_ts_ns: agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
-        max_ts_ns: agenticdb.primitives.read_u64_le(bytes, 40u64) ?? 0u64,
-        record_count: agenticdb.primitives.read_u32_le(bytes, 48u64) ?? 0u32,
+        segment_id: bloodydb.primitives.read_u64_le(bytes, 8u64) ?? 0u64,
+        min_lsn: bloodydb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
+        max_lsn: bloodydb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
+        min_ts_ns: bloodydb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
+        max_ts_ns: bloodydb.primitives.read_u64_le(bytes, 40u64) ?? 0u64,
+        record_count: bloodydb.primitives.read_u32_le(bytes, 48u64) ?? 0u32,
         level: bytes[52],
-        live_bytes: agenticdb.primitives.read_u64_le(bytes, 56u64) ?? 0u64,
+        live_bytes: bloodydb.primitives.read_u64_le(bytes, 56u64) ?? 0u64,
         files: move files,
     }
 }
@@ -184,7 +184,7 @@ pub fn encode_segment_bundle(
     segment_id: u64,
     level: u8,
     move entries: Vec<SegmentInput>,
-) -> EncodedSegmentBundle fails { agenticdb.error.DbError } {
+) -> EncodedSegmentBundle fails { bloodydb.error.DbError } {
     encode_segment_bundle_with_hnsw(segment_id, level, move entries, false)?
 }
 
@@ -194,7 +194,7 @@ pub fn encode_segment_bundle_with_hnsw(
     level: u8,
     move entries: Vec<SegmentInput>,
     build_hnsw: bool,
-) -> EncodedSegmentBundle fails { agenticdb.error.DbError } {
+) -> EncodedSegmentBundle fails { bloodydb.error.DbError } {
     // Sort by (record_id ASC, lsn DESC) matching Rust reference
     entries.sort_by { (a: SegmentInput, b: SegmentInput) -> Ordering =>
         if a.record_id < b.record_id {
@@ -221,7 +221,7 @@ pub fn encode_segment_bundle_with_hnsw(
     let id_index = std.bytes.Bytes.with_capacity(record_count * ID_INDEX_ENTRY_LEN)
     let row_metas = std.bytes.Bytes.with_capacity(record_count * ROW_META_LEN)
     let arena = std.bytes.Bytes.new()
-    let roar_map: Map<u64, agenticdb.primitives.RoaringBitmap> = Map.new()
+    let roar_map: Map<u64, bloodydb.primitives.RoaringBitmap> = Map.new()
 
     let idx: u64 = 0u64
     while idx < record_count {
@@ -255,20 +255,20 @@ pub fn encode_segment_bundle_with_hnsw(
 
             let a: u64 = 0u64
             while a < rec.attrs.len() {
-                let h = agenticdb.record.hash_attr(rec.attrs[a].key_id, rec.attrs[a].val)
+                let h = bloodydb.record.hash_attr(rec.attrs[a].key_id, rec.attrs[a].val)
                 let bm = match roar_map.remove(h) {
                     .Some(existing) => existing,
-                    .None => agenticdb.primitives.RoaringBitmap.new(),
+                    .None => bloodydb.primitives.RoaringBitmap.new(),
                 }
                 let _ = bm.insert(row_idx)
                 roar_map.insert(h, move bm)
                 a = a + 1u64
             }
 
-            let aligned = agenticdb.primitives.align_up(arena.len(), 8u64)
+            let aligned = bloodydb.primitives.align_up(arena.len(), 8u64)
             arena.resize(aligned, 0u8)
             payload_off = aligned.to_u32()
-            let encoded = agenticdb.record.encode_record(rec)
+            let encoded = bloodydb.record.encode_record(rec)
             payload_len = encoded.len().to_u32()
             arena.push_bytes(encoded)
         }
@@ -292,7 +292,7 @@ pub fn encode_segment_bundle_with_hnsw(
         min_ts_ns = 0u64
     }
 
-    let arena_aligned = agenticdb.primitives.align_up(arena.len(), 8u64)
+    let arena_aligned = bloodydb.primitives.align_up(arena.len(), 8u64)
     arena.resize(arena_aligned, 0u8)
 
     // Assemble records.dat (`ADB_REC1`)
@@ -317,7 +317,7 @@ pub fn encode_segment_bundle_with_hnsw(
     rec_buf.push_bytes(id_index.view_of())
     rec_buf.push_bytes(row_metas.view_of())
     rec_buf.push_bytes(arena.view_of())
-    let rec_crc = agenticdb.primitives.checksum_crc32(rec_buf.view_of())
+    let rec_crc = bloodydb.primitives.checksum_crc32(rec_buf.view_of())
     rec_buf.push_u32_le(rec_crc)
     let records_bytes = std.bytes.Bytes.into_vec(move rec_buf)
 
@@ -379,18 +379,18 @@ pub fn encode_segment_bundle_with_hnsw(
 
     let bm25_bytes: Option<Vec<u8>> = if has_text {
         let doc_lens: Vec<u16> = Vec.with_capacity(record_count)
-        let postings_map: Map<u64, Vec<agenticdb.companions.Bm25Posting>> = Map.new()
+        let postings_map: Map<u64, Vec<bloodydb.companions.Bm25Posting>> = Map.new()
         let r: u64 = 0u64
         while r < record_count {
             let dl: u16 = 0u16
             if entries[r].record is .Some(rec) {
                 if rec.text is .Some(txt) {
-                    let toks = agenticdb.companions.tokenize_text(txt)
+                    let toks = bloodydb.companions.tokenize_text(txt)
                     dl = if toks.len() > 65535u64 { 65535u16 } else { toks.len().to_u16() }
                     let tf_map: Map<u64, u16> = Map.new()
                     let ti: u64 = 0u64
                     while ti < toks.len() {
-                        let h = agenticdb.primitives.fnv1a_64_lower(toks[ti])
+                        let h = bloodydb.primitives.fnv1a_64_lower(toks[ti])
                         let prev = tf_map.lookup(h) ?? 0u16
                         let next_tf = if prev < 65535u16 { prev + 1u16 } else { 65535u16 }
                         tf_map.insert(h, next_tf)
@@ -405,7 +405,7 @@ pub fn encode_segment_bundle_with_hnsw(
                             .Some(existing) => existing,
                             .None => Vec.new(),
                         }
-                        plist.push(agenticdb.companions.Bm25Posting { row_idx: r.to_u32(), tf })
+                        plist.push(bloodydb.companions.Bm25Posting { row_idx: r.to_u32(), tf })
                         postings_map.insert(th, move plist)
                         ki = ki + 1u64
                     }
@@ -414,14 +414,14 @@ pub fn encode_segment_bundle_with_hnsw(
             doc_lens.push(dl)
             r = r + 1u64
         }
-        .Some(agenticdb.companions.encode_bm25_file(doc_lens, postings_map)?)
+        .Some(bloodydb.companions.encode_bm25_file(doc_lens, postings_map)?)
     } else {
         .None
     }
 
     let vec_bytes: Option<Vec<u8>> = if vec_dim > 0u64 {
         if build_hnsw {
-            let vidx = agenticdb.hnsw.VectorIndex.new(vec_dim)
+            let vidx = bloodydb.hnsw.VectorIndex.new(vec_dim)
             let r: u64 = 0u64
             while r < record_count {
                 let vec_in: Vec<f32> = Vec.with_capacity(vec_dim)
@@ -450,17 +450,17 @@ pub fn encode_segment_bundle_with_hnsw(
             }
             .Some(vidx.export_frozen_vec_idx()?)
         } else {
-            let vrows: Vec<agenticdb.companions.VecRowInput> = Vec.with_capacity(record_count)
+            let vrows: Vec<bloodydb.companions.VecRowInput> = Vec.with_capacity(record_count)
             let r: u64 = 0u64
             while r < record_count {
                 let opt_v: Option<Vec<f32>> = match entries[r].record {
                     .Some(rec) => rec.vector,
                     .None => .None,
                 }
-                vrows.push(agenticdb.companions.VecRowInput.from_f32_slice(opt_v, vec_dim))
+                vrows.push(bloodydb.companions.VecRowInput.from_f32_slice(opt_v, vec_dim))
                 r = r + 1u64
             }
-            .Some(agenticdb.companions.encode_vec_file(vec_dim.to_u16(), vrows)?)
+            .Some(bloodydb.companions.encode_vec_file(vec_dim.to_u16(), vrows)?)
         }
     } else {
         .None
@@ -475,8 +475,8 @@ pub fn encode_segment_bundle_with_hnsw(
             }
             r = r + 1u64
         }
-        let fwd: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.with_capacity(record_count)
-        let rev: Vec<Vec<agenticdb.companions.CsrEdge>> = Vec.with_capacity(record_count)
+        let fwd: Vec<Vec<bloodydb.companions.CsrEdge>> = Vec.with_capacity(record_count)
+        let rev: Vec<Vec<bloodydb.companions.CsrEdge>> = Vec.with_capacity(record_count)
         let z: u64 = 0u64
         while z < record_count {
             fwd.push(Vec.new())
@@ -489,14 +489,14 @@ pub fn encode_segment_bundle_with_hnsw(
                 let ej: u64 = 0u64
                 while ej < rec.edges.len() {
                     let edge = rec.edges[ej]
-                    fwd[ei].push(agenticdb.companions.CsrEdge {
+                    fwd[ei].push(bloodydb.companions.CsrEdge {
                         target_record_id: edge.target_id,
                         edge_kind: edge.kind,
                         flags: 0u16,
                         weight: edge.weight,
                     })
                     if id_to_row.lookup(edge.target_id) is .Some(target_row) {
-                        rev[target_row].push(agenticdb.companions.CsrEdge {
+                        rev[target_row].push(bloodydb.companions.CsrEdge {
                             target_record_id: rec.id,
                             edge_kind: edge.kind,
                             flags: 1u16,
@@ -508,14 +508,14 @@ pub fn encode_segment_bundle_with_hnsw(
             }
             ei = ei + 1u64
         }
-        .Some(agenticdb.companions.encode_csr_file(fwd, rev)?)
+        .Some(bloodydb.companions.encode_csr_file(fwd, rev)?)
     } else {
         .None
     }
 
     // Build segment.meta (`ADB_SEG1`) with BLAKE3 hashes
-    let rec_hash = agenticdb.primitives.blake3_hash(records_bytes)
-    let roar_hash = agenticdb.primitives.blake3_hash(roaring_bytes)
+    let rec_hash = bloodydb.primitives.blake3_hash(records_bytes)
+    let roar_hash = bloodydb.primitives.blake3_hash(roaring_bytes)
     let files: Vec<SegmentFileEntry> = Vec.new()
     files.push(SegmentFileEntry {
         file_kind: FILE_KIND_RECORDS,
@@ -531,21 +531,21 @@ pub fn encode_segment_bundle_with_hnsw(
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_BM25,
             byte_len: b.len(),
-            blake3: agenticdb.primitives.blake3_hash(b),
+            blake3: bloodydb.primitives.blake3_hash(b),
         })
     }
     if vec_bytes is .Some(b) {
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_VEC,
             byte_len: b.len(),
-            blake3: agenticdb.primitives.blake3_hash(b),
+            blake3: bloodydb.primitives.blake3_hash(b),
         })
     }
     if csr_bytes is .Some(b) {
         files.push(SegmentFileEntry {
             file_kind: FILE_KIND_CSR,
             byte_len: b.len(),
-            blake3: agenticdb.primitives.blake3_hash(b),
+            blake3: bloodydb.primitives.blake3_hash(b),
         })
     }
 
@@ -573,11 +573,11 @@ pub fn encode_segment_bundle_with_hnsw(
     }
 }
 
-fn write_file_and_sync(path: str, data: [u8]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+fn write_file_and_sync(path: str, data: [u8]) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     defer {
         let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
@@ -586,7 +586,7 @@ fn write_file_and_sync(path: str, data: [u8]) needs { std.sys.Fs } fails { agent
         std.sys.Fs.write_all(fd, data)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
 }
 
@@ -595,12 +595,12 @@ fn write_file_and_sync(path: str, data: [u8]) needs { std.sys.Fs } fails { agent
 pub fn write_segment_bundle(
     seg_dir: str,
     bundle: EncodedSegmentBundle,
-) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let tmp_dir = "${seg_dir}.tmp"
     try {
         std.sys.Fs.make_dir_all(tmp_dir)?
     } catch {
-        e => fail agenticdb.error.from_io(tmp_dir, e),
+        e => fail bloodydb.error.from_io(tmp_dir, e),
     }
     write_file_and_sync(std.path.join(tmp_dir, "records.dat"), bundle.records_bytes)?
     write_file_and_sync(std.path.join(tmp_dir, "meta.roar"), bundle.roaring_bytes)?
@@ -619,7 +619,7 @@ pub fn write_segment_bundle(
     try {
         std.sys.Fs.rename(tmp_dir, seg_dir)?
     } catch {
-        e => fail agenticdb.error.from_io(seg_dir, e),
+        e => fail bloodydb.error.from_io(seg_dir, e),
     }
 }
 
@@ -632,16 +632,16 @@ pub struct SegmentReader {
     pub row_meta_off: u64,
     pub arena_off: u64,
     pub arena_len: u64,
-    pub bm25: Option<agenticdb.companions.Bm25SegmentReader>,
-    pub vec_index: Option<agenticdb.companions.VecSegmentReader>,
-    pub csr: Option<agenticdb.companions.CsrSegmentReader>,
+    pub bm25: Option<bloodydb.companions.Bm25SegmentReader>,
+    pub vec_index: Option<bloodydb.companions.VecSegmentReader>,
+    pub csr: Option<bloodydb.companions.CsrSegmentReader>,
 }
 
 pub fn SegmentReader.from_bytes(
     move meta_bytes: Vec<u8>,
     move records_bytes: Vec<u8>,
     move roaring_bytes: Vec<u8>,
-) -> SegmentReader fails { agenticdb.error.DbError } {
+) -> SegmentReader fails { bloodydb.error.DbError } {
     let meta = decode_segment_meta(meta_bytes)?
 
     // Verify BLAKE3 hashes for companion files
@@ -650,19 +650,19 @@ pub fn SegmentReader.from_bytes(
         let f = meta.files[fi]
         if f.file_kind == FILE_KIND_RECORDS {
             if records_bytes.len() != f.byte_len {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat size mismatch" }
+                fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat size mismatch" }
             }
-            let h = agenticdb.primitives.blake3_hash(records_bytes)
+            let h = bloodydb.primitives.blake3_hash(records_bytes)
             if !bytes32_eq(h, f.blake3) {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat blake3 mismatch" }
+                fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat blake3 mismatch" }
             }
         } else if f.file_kind == FILE_KIND_ROARING {
             if roaring_bytes.len() != f.byte_len {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "meta.roar size mismatch" }
+                fail bloodydb.error.DbError.InvalidSegment { msg: "meta.roar size mismatch" }
             }
-            let h = agenticdb.primitives.blake3_hash(roaring_bytes)
+            let h = bloodydb.primitives.blake3_hash(roaring_bytes)
             if !bytes32_eq(h, f.blake3) {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "meta.roar blake3 mismatch" }
+                fail bloodydb.error.DbError.InvalidSegment { msg: "meta.roar blake3 mismatch" }
             }
         }
         fi = fi + 1u64
@@ -670,29 +670,29 @@ pub fn SegmentReader.from_bytes(
 
     // Verify records.dat header & trailing CRC32
     if records_bytes.len() < RECORDS_HEADER_LEN + 4u64 {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat too short" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat too short" }
     }
     if !has_magic8(records_bytes, 65u8, 68u8, 66u8, 95u8, 82u8, 69u8, 67u8, 49u8) {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "invalid records.dat magic" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "invalid records.dat magic" }
     }
-    let stored_rec_crc = agenticdb.primitives.read_u32_le(records_bytes, records_bytes.len() - 4u64) ?? 0u32
-    let comp_rec_crc = agenticdb.primitives.checksum_crc32(records_bytes[0u64..records_bytes.len() - 4u64])
+    let stored_rec_crc = bloodydb.primitives.read_u32_le(records_bytes, records_bytes.len() - 4u64) ?? 0u32
+    let comp_rec_crc = bloodydb.primitives.checksum_crc32(records_bytes[0u64..records_bytes.len() - 4u64])
     if stored_rec_crc != comp_rec_crc {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "records.dat crc mismatch" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "records.dat crc mismatch" }
     }
 
     // Verify meta.roar header
     if roaring_bytes.len() < ROARING_HEADER_LEN {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "meta.roar too short" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "meta.roar too short" }
     }
     if !has_magic8(roaring_bytes, 65u8, 68u8, 66u8, 95u8, 82u8, 79u8, 82u8, 49u8) {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "invalid meta.roar magic" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "invalid meta.roar magic" }
     }
 
-    let id_index_off = agenticdb.primitives.read_u64_le(records_bytes, 16u64) ?? 0u64
-    let row_meta_off = agenticdb.primitives.read_u64_le(records_bytes, 24u64) ?? 0u64
-    let arena_off = agenticdb.primitives.read_u64_le(records_bytes, 32u64) ?? 0u64
-    let arena_len = agenticdb.primitives.read_u64_le(records_bytes, 40u64) ?? 0u64
+    let id_index_off = bloodydb.primitives.read_u64_le(records_bytes, 16u64) ?? 0u64
+    let row_meta_off = bloodydb.primitives.read_u64_le(records_bytes, 24u64) ?? 0u64
+    let arena_off = bloodydb.primitives.read_u64_le(records_bytes, 32u64) ?? 0u64
+    let arena_len = bloodydb.primitives.read_u64_le(records_bytes, 40u64) ?? 0u64
 
     SegmentReader {
         meta: move meta,
@@ -708,13 +708,13 @@ pub fn SegmentReader.from_bytes(
     }
 }
 
-pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let mpath = std.path.join(seg_dir, "segment.meta")
     let rpath = std.path.join(seg_dir, "records.dat")
     let bpath = std.path.join(seg_dir, "meta.roar")
-    let meta_bytes = try { std.sys.Fs.read(mpath)? } catch { e => fail agenticdb.error.from_io(mpath, e) }
-    let records_bytes = try { std.sys.Fs.read(rpath)? } catch { e => fail agenticdb.error.from_io(rpath, e) }
-    let roaring_bytes = try { std.sys.Fs.read(bpath)? } catch { e => fail agenticdb.error.from_io(bpath, e) }
+    let meta_bytes = try { std.sys.Fs.read(mpath)? } catch { e => fail bloodydb.error.from_io(mpath, e) }
+    let records_bytes = try { std.sys.Fs.read(rpath)? } catch { e => fail bloodydb.error.from_io(rpath, e) }
+    let roaring_bytes = try { std.sys.Fs.read(bpath)? } catch { e => fail bloodydb.error.from_io(bpath, e) }
     let reader = SegmentReader.from_bytes(move meta_bytes, move records_bytes, move roaring_bytes)?
 
     // Load and BLAKE3-verify optional companion indexes (`text.bm25`, `vec.idx`, `graph.csr`)
@@ -723,25 +723,25 @@ pub fn SegmentReader.open(seg_dir: str) -> SegmentReader needs { std.sys.Fs } fa
         let f = reader.meta.files[fi]
         if f.file_kind == FILE_KIND_BM25 {
             let p = std.path.join(seg_dir, "text.bm25")
-            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail agenticdb.error.from_io(p, e) }
-            if bytes.len() != f.byte_len || !bytes32_eq(agenticdb.primitives.blake3_hash(bytes), f.blake3) {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "text.bm25 blake3/size mismatch" }
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail bloodydb.error.from_io(p, e) }
+            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash(bytes), f.blake3) {
+                fail bloodydb.error.DbError.InvalidSegment { msg: "text.bm25 blake3/size mismatch" }
             }
-            reader.bm25 = .Some(agenticdb.companions.Bm25SegmentReader.from_bytes(move bytes)?)
+            reader.bm25 = .Some(bloodydb.companions.Bm25SegmentReader.from_bytes(move bytes)?)
         } else if f.file_kind == FILE_KIND_VEC {
             let p = std.path.join(seg_dir, "vec.idx")
-            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail agenticdb.error.from_io(p, e) }
-            if bytes.len() != f.byte_len || !bytes32_eq(agenticdb.primitives.blake3_hash(bytes), f.blake3) {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "vec.idx blake3/size mismatch" }
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail bloodydb.error.from_io(p, e) }
+            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash(bytes), f.blake3) {
+                fail bloodydb.error.DbError.InvalidSegment { msg: "vec.idx blake3/size mismatch" }
             }
-            reader.vec_index = .Some(agenticdb.companions.VecSegmentReader.from_bytes(move bytes)?)
+            reader.vec_index = .Some(bloodydb.companions.VecSegmentReader.from_bytes(move bytes)?)
         } else if f.file_kind == FILE_KIND_CSR {
             let p = std.path.join(seg_dir, "graph.csr")
-            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail agenticdb.error.from_io(p, e) }
-            if bytes.len() != f.byte_len || !bytes32_eq(agenticdb.primitives.blake3_hash(bytes), f.blake3) {
-                fail agenticdb.error.DbError.InvalidSegment { msg: "graph.csr blake3/size mismatch" }
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail bloodydb.error.from_io(p, e) }
+            if bytes.len() != f.byte_len || !bytes32_eq(bloodydb.primitives.blake3_hash(bytes), f.blake3) {
+                fail bloodydb.error.DbError.InvalidSegment { msg: "graph.csr blake3/size mismatch" }
             }
-            reader.csr = .Some(agenticdb.companions.CsrSegmentReader.from_bytes(move bytes)?)
+            reader.csr = .Some(bloodydb.companions.CsrSegmentReader.from_bytes(move bytes)?)
         }
         fi = fi + 1u64
     }
@@ -754,21 +754,21 @@ pub fn SegmentReader.row_meta(r: SegmentReader, row_idx: u32) -> Option<RowMeta>
     }
     let off = r.row_meta_off + row_idx.to_u64() * ROW_META_LEN
     .Some(RowMeta {
-        record_id: agenticdb.primitives.read_u64_le(r.records_bytes, off)?,
-        lsn: agenticdb.primitives.read_u64_le(r.records_bytes, off + 8u64)?,
-        created_at_ns: agenticdb.primitives.read_u64_le(r.records_bytes, off + 16u64)?,
-        expires_at_ns: agenticdb.primitives.read_u64_le(r.records_bytes, off + 24u64)?,
-        tenant_id: agenticdb.primitives.read_u32_le(r.records_bytes, off + 32u64)?,
-        agent_id: agenticdb.primitives.read_u32_le(r.records_bytes, off + 36u64)?,
-        payload_off: agenticdb.primitives.read_u32_le(r.records_bytes, off + 40u64)?,
-        payload_len: agenticdb.primitives.read_u32_le(r.records_bytes, off + 44u64)?,
+        record_id: bloodydb.primitives.read_u64_le(r.records_bytes, off)?,
+        lsn: bloodydb.primitives.read_u64_le(r.records_bytes, off + 8u64)?,
+        created_at_ns: bloodydb.primitives.read_u64_le(r.records_bytes, off + 16u64)?,
+        expires_at_ns: bloodydb.primitives.read_u64_le(r.records_bytes, off + 24u64)?,
+        tenant_id: bloodydb.primitives.read_u32_le(r.records_bytes, off + 32u64)?,
+        agent_id: bloodydb.primitives.read_u32_le(r.records_bytes, off + 36u64)?,
+        payload_off: bloodydb.primitives.read_u32_le(r.records_bytes, off + 40u64)?,
+        payload_len: bloodydb.primitives.read_u32_le(r.records_bytes, off + 44u64)?,
     })
 }
 
 pub fn SegmentReader.read_record_row(
     r: SegmentReader,
     row_idx: u32,
-) -> Option<agenticdb.record.Record> fails { agenticdb.error.DbError } {
+) -> Option<bloodydb.record.Record> fails { bloodydb.error.DbError } {
     let rm_opt = r.row_meta(row_idx)
     let .Some(rm) = rm_opt else { return .None }
     if rm.payload_len == 0u32 {
@@ -777,9 +777,9 @@ pub fn SegmentReader.read_record_row(
     let start = r.arena_off + rm.payload_off.to_u64()
     let end = start + rm.payload_len.to_u64()
     if end > r.records_bytes.len() {
-        fail agenticdb.error.DbError.InvalidSegment { msg: "payload slice out of bounds" }
+        fail bloodydb.error.DbError.InvalidSegment { msg: "payload slice out of bounds" }
     }
-    .Some(agenticdb.record.decode_record(r.records_bytes[start..end])?)
+    .Some(bloodydb.record.decode_record(r.records_bytes[start..end])?)
 }
 
 /// Binary searches `IdIndex` for `record_id` and returns the highest-LSN entry `<= snapshot_lsn`.
@@ -788,7 +788,7 @@ pub fn SegmentReader.lookup_record(
     record_id: u64,
     snapshot_lsn: u64,
     now_ns: u64,
-) -> agenticdb.memtable.MemLookup fails { agenticdb.error.DbError } {
+) -> bloodydb.memtable.MemLookup fails { bloodydb.error.DbError } {
     let n = r.meta.record_count.to_u64()
     if n == 0u64 {
         return .NotFound
@@ -798,7 +798,7 @@ pub fn SegmentReader.lookup_record(
     let hi: u64 = n
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        let rid = agenticdb.primitives.read_u64_le(
+        let rid = bloodydb.primitives.read_u64_le(
             r.records_bytes,
             r.id_index_off + mid * ID_INDEX_ENTRY_LEN,
         ) ?? 0u64
@@ -813,12 +813,12 @@ pub fn SegmentReader.lookup_record(
     let idx = lo
     while idx < n {
         let entry_off = r.id_index_off + idx * ID_INDEX_ENTRY_LEN
-        let rid = agenticdb.primitives.read_u64_le(r.records_bytes, entry_off) ?? 0u64
+        let rid = bloodydb.primitives.read_u64_le(r.records_bytes, entry_off) ?? 0u64
         if rid != record_id {
             break
         }
-        let row_idx = agenticdb.primitives.read_u32_le(r.records_bytes, entry_off + 8u64) ?? 0u32
-        let flags = agenticdb.primitives.read_u32_le(r.records_bytes, entry_off + 12u64) ?? 0u32
+        let row_idx = bloodydb.primitives.read_u32_le(r.records_bytes, entry_off + 8u64) ?? 0u32
+        let flags = bloodydb.primitives.read_u32_le(r.records_bytes, entry_off + 12u64) ?? 0u32
         if r.row_meta(row_idx) is .Some(rm) {
             if rm.lsn <= snapshot_lsn {
                 if (flags & 1u32) != 0u32 {
@@ -848,7 +848,7 @@ pub fn SegmentReader.lookup_row_idx(r: SegmentReader, record_id: u64) -> Option<
     let hi: u64 = n
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        let rid = agenticdb.primitives.read_u64_le(
+        let rid = bloodydb.primitives.read_u64_le(
             r.records_bytes,
             r.id_index_off + mid * ID_INDEX_ENTRY_LEN,
         ) ?? 0u64
@@ -860,30 +860,30 @@ pub fn SegmentReader.lookup_row_idx(r: SegmentReader, record_id: u64) -> Option<
     }
     if lo < n {
         let entry_off = r.id_index_off + lo * ID_INDEX_ENTRY_LEN
-        let rid = agenticdb.primitives.read_u64_le(r.records_bytes, entry_off) ?? 0u64
+        let rid = bloodydb.primitives.read_u64_le(r.records_bytes, entry_off) ?? 0u64
         if rid == record_id {
-            return agenticdb.primitives.read_u32_le(r.records_bytes, entry_off + 8u64)
+            return bloodydb.primitives.read_u32_le(r.records_bytes, entry_off + 8u64)
         }
     }
     .None
 }
 
 /// Binary searches `meta.roar` directory for `attr_hash64` and deserializes its RoaringBitmap.
-pub fn SegmentReader.lookup_roaring(r: SegmentReader, attr_hash64: u64) -> Option<agenticdb.primitives.RoaringBitmap> {
-    let key_count = (agenticdb.primitives.read_u32_le(r.roaring_bytes, 12u64) ?? 0u32).to_u64()
+pub fn SegmentReader.lookup_roaring(r: SegmentReader, attr_hash64: u64) -> Option<bloodydb.primitives.RoaringBitmap> {
+    let key_count = (bloodydb.primitives.read_u32_le(r.roaring_bytes, 12u64) ?? 0u32).to_u64()
     let lo: u64 = 0u64
     let hi: u64 = key_count
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         let doff = ROARING_HEADER_LEN + mid * ROARING_DIR_ENTRY_LEN
-        let h = agenticdb.primitives.read_u64_le(r.roaring_bytes, doff) ?? 0u64
+        let h = bloodydb.primitives.read_u64_le(r.roaring_bytes, doff) ?? 0u64
         if h == attr_hash64 {
-            let boff = (agenticdb.primitives.read_u32_le(r.roaring_bytes, doff + 8u64)?).to_u64()
-            let blen = (agenticdb.primitives.read_u32_le(r.roaring_bytes, doff + 12u64)?).to_u64()
+            let boff = (bloodydb.primitives.read_u32_le(r.roaring_bytes, doff + 8u64)?).to_u64()
+            let blen = (bloodydb.primitives.read_u32_le(r.roaring_bytes, doff + 12u64)?).to_u64()
             if boff + blen > r.roaring_bytes.len() {
                 return .None
             }
-            return agenticdb.primitives.RoaringBitmap.deserialize(r.roaring_bytes[boff..boff + blen])
+            return bloodydb.primitives.RoaringBitmap.deserialize(r.roaring_bytes[boff..boff + blen])
         } else if h < attr_hash64 {
             lo = mid + 1u64
         } else {

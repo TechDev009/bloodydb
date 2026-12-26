@@ -1,6 +1,6 @@
 Package {
-    name: "agenticdb"
+    name: "bloodydb"
     version: "0.1.0"
-    entry: "agenticdb.main.main"
+    entry: "bloodydb.main.main"
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -38,7 +38,7 @@ jobs:
           dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n1)" >> "$GITHUB_PATH"
       - run: blood test
         working-directory: blood
-      - run: blood build --release -o agenticdb
+      - run: blood build --release -o bloodydb
         working-directory: blood
       - name: Golden vectors must be unchanged
         run: git diff --exit-code -- golden_vectors

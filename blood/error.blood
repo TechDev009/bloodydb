@@ -1,6 +1,6 @@
-namespace agenticdb.error;
+namespace bloodydb.error;
 
-/// Unified error type for AgenticDB storage engine operations.
+/// Unified error type for BloodyDB storage engine operations.
 @derive(Eq, Show)
 pub enum DbError {
     Io { path: str, msg: str },

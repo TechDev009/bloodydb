@@ -1,4 +1,4 @@
-namespace agenticdb.shard;
+namespace bloodydb.shard;
 
 /// Destructive operations guarded at WAL ingress on protected branches.
 @derive(Copy, Eq, Show)
@@ -19,11 +19,11 @@ pub fn DestructiveOp.name(op: DestructiveOp) -> str {
 }
 
 pub struct BranchRuntime {
-    pub manifest: agenticdb.manifest.ManifestLog,
-    pub wal: agenticdb.wal.WalWriter,
+    pub manifest: bloodydb.manifest.ManifestLog,
+    pub wal: bloodydb.wal.WalWriter,
     pub wal_file_seq: u64,
-    pub memtable: agenticdb.memtable.Memtable,
-    pub segments: Vec<agenticdb.segment.SegmentReader>,
+    pub memtable: bloodydb.memtable.Memtable,
+    pub segments: Vec<bloodydb.segment.SegmentReader>,
 }
 
 /// Thread-per-core shard-local storage engine using Blood's `std.sys.Fs` and `std.sys.Clock` effects.
@@ -50,21 +50,21 @@ pub fn segment_dir_path(root: str, gen: u64, min_lsn: u64, max_lsn: u64) -> str 
 fn open_branch_runtime(
     root: str,
     shard_id: u16,
-    default_policy: agenticdb.record.BranchPolicy,
-) -> BranchRuntime needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    default_policy: bloodydb.record.BranchPolicy,
+) -> BranchRuntime needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     try {
         std.sys.Fs.make_dir_all(root)?
     } catch {
-        e => fail agenticdb.error.from_io(root, e),
+        e => fail bloodydb.error.from_io(root, e),
     }
 
     let mpath = manifest_path(root, shard_id, default_policy.branch_id)
-    let manifest = agenticdb.manifest.ManifestLog.open_or_create(mpath, default_policy)?
+    let manifest = bloodydb.manifest.ManifestLog.open_or_create(mpath, default_policy)?
     let policy = manifest.state.policy
     let checkpoint_lsn = manifest.state.checkpoint_lsn
 
     // Load immutable segments referenced by this branch manifest (newest first)
-    let segments: Vec<agenticdb.segment.SegmentReader> = Vec.new()
+    let segments: Vec<bloodydb.segment.SegmentReader> = Vec.new()
     let seg_keys = manifest.state.active_segments.keys_view()
     let sorted_seg_ids: Vec<u64> = Vec.with_capacity(seg_keys.len())
     let si: u64 = 0u64
@@ -81,12 +81,12 @@ fn open_branch_runtime(
             let sdir = segment_dir_path(root, sref.segment_id, sref.min_lsn, sref.max_lsn)
             let sdir_exists = try { std.sys.Fs.exists(sdir)? } catch { _ => false }
             if sdir_exists {
-                segments.push(agenticdb.segment.SegmentReader.open(sdir)?)
+                segments.push(bloodydb.segment.SegmentReader.open(sdir)?)
             }
         }
     }
 
-    let memtable = agenticdb.memtable.Memtable.new()
+    let memtable = bloodydb.memtable.Memtable.new()
 
     // Discover sequential rotated WAL files (wal_<shard>_b<branch>_1.log, _2.log, ...)
     let wal_paths: Vec<str> = Vec.new()
@@ -96,7 +96,7 @@ fn open_branch_runtime(
         let exists = try {
             std.sys.Fs.exists(p)?
         } catch {
-            e => fail agenticdb.error.from_io(p, e),
+            e => fail bloodydb.error.from_io(p, e),
         }
         if !exists {
             break
@@ -107,31 +107,31 @@ fn open_branch_runtime(
 
     let active_wal_seq: u64 = if wal_paths.len() > 0u64 { wal_paths.len() } else { 1u64 }
     let wal = if wal_paths.len() > 0u64 {
-        let report = agenticdb.wal.recover_wal_sequence(wal_paths, policy.fork_lsn)?
+        let report = bloodydb.wal.recover_wal_sequence(wal_paths, policy.fork_lsn)?
         let fi: u64 = 0u64
         while fi < report.frames.len() {
             let f_lsn = report.frames[fi].lsn
             if f_lsn > checkpoint_lsn {
                 match report.frames[fi].op {
                     .Put => {
-                        match agenticdb.record.decode_wal_payload(report.frames[fi].payload)? {
+                        match bloodydb.record.decode_wal_payload(report.frames[fi].payload)? {
                             .Put(rec) => {
                                 let mut_rec = rec
                                 mut_rec.lsn = f_lsn
                                 let _ = memtable.put(move mut_rec)
                             },
                             .Delete { .. } => {
-                                fail agenticdb.error.DbError.Codec { msg: "wal op/payload mismatch (Put)" }
+                                fail bloodydb.error.DbError.Codec { msg: "wal op/payload mismatch (Put)" }
                             },
                         }
                     },
                     .Delete => {
-                        match agenticdb.record.decode_wal_payload(report.frames[fi].payload)? {
+                        match bloodydb.record.decode_wal_payload(report.frames[fi].payload)? {
                             .Delete { record_id, created_at_ns } => {
                                 let _ = memtable.delete(record_id, f_lsn, created_at_ns)
                             },
                             .Put(_) => {
-                                fail agenticdb.error.DbError.Codec { msg: "wal op/payload mismatch (Delete)" }
+                                fail bloodydb.error.DbError.Codec { msg: "wal op/payload mismatch (Delete)" }
                             },
                         }
                     },
@@ -140,18 +140,18 @@ fn open_branch_runtime(
             }
             fi = fi + 1u64
         }
-        agenticdb.wal.WalWriter.open_at(report.final_path, report.final_valid_end_offset, report.last_valid_lsn)
+        bloodydb.wal.WalWriter.open_at(report.final_path, report.final_valid_end_offset, report.last_valid_lsn)
     } else {
         let wpath = wal_path(root, shard_id, policy.branch_id, 1u64)
-        let hdr = agenticdb.wal.WalFileHeader {
-            version: agenticdb.wal.WAL_VERSION,
+        let hdr = bloodydb.wal.WalFileHeader {
+            version: bloodydb.wal.WAL_VERSION,
             shard_id,
             flags: 0u32,
             file_seq: 1u64,
             base_lsn: policy.fork_lsn + 1u64,
             created_at_ns: std.sys.Clock.now(),
         }
-        agenticdb.wal.WalWriter.create(wpath, hdr)?
+        bloodydb.wal.WalWriter.create(wpath, hdr)?
     }
 
     BranchRuntime {
@@ -166,11 +166,11 @@ fn open_branch_runtime(
 pub fn ShardEngine.open(
     root: str,
     shard_id: u16,
-    main_policy: agenticdb.record.BranchPolicy,
-) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+    main_policy: bloodydb.record.BranchPolicy,
+) -> ShardEngine needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let main_rt = open_branch_runtime(root, shard_id, main_policy)?
     let branches: Map<u64, BranchRuntime> = Map.new()
-    branches.insert(agenticdb.record.MAIN_BRANCH_ID, move main_rt)
+    branches.insert(bloodydb.record.MAIN_BRANCH_ID, move main_rt)
     ShardEngine {
         root: root.clone(),
         shard_id,
@@ -180,38 +180,38 @@ pub fn ShardEngine.open(
     }
 }
 
-fn ensure_writable(policy: agenticdb.record.BranchPolicy) fails { agenticdb.error.DbError } {
+fn ensure_writable(policy: bloodydb.record.BranchPolicy) fails { bloodydb.error.DbError } {
     if policy.is_read_only() {
-        fail agenticdb.error.DbError.ReadOnlyBranch { branch_id: policy.branch_id }
+        fail bloodydb.error.DbError.ReadOnlyBranch { branch_id: policy.branch_id }
     }
 }
 
 /// Checks non-destructive guardrails at WAL ingress.
 pub fn check_destructive_guard(
-    policy: agenticdb.record.BranchPolicy,
+    policy: bloodydb.record.BranchPolicy,
     op: DestructiveOp,
     admin_override: bool,
-) fails { agenticdb.error.DbError } {
+) fails { bloodydb.error.DbError } {
     ensure_writable(policy)?
     if policy.blocks_destructive() && !admin_override {
-        fail agenticdb.error.DbError.DestructiveBlocked {
+        fail bloodydb.error.DbError.DestructiveBlocked {
             branch_id: policy.branch_id,
             op: op.name(),
         }
     }
 }
 
-pub fn ShardEngine.durable_lsn(e: ShardEngine, branch_id: u64) -> u64 fails { agenticdb.error.DbError } {
+pub fn ShardEngine.durable_lsn(e: ShardEngine, branch_id: u64) -> u64 fails { bloodydb.error.DbError } {
     match e.branches.get_view(branch_id) {
         .Some(b) => b.wal.last_lsn,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
 }
 
-pub fn ShardEngine.wal_file_path(e: ShardEngine, branch_id: u64) -> str fails { agenticdb.error.DbError } {
+pub fn ShardEngine.wal_file_path(e: ShardEngine, branch_id: u64) -> str fails { bloodydb.error.DbError } {
     match e.branches.get_view(branch_id) {
         .Some(b) => b.wal.path.clone(),
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
 }
 
@@ -232,10 +232,10 @@ pub fn ShardEngine.branch_ids(e: ShardEngine) -> Vec<u64> {
 pub fn ShardEngine.branch_policy(
     e: ShardEngine,
     branch_id: u64,
-) -> agenticdb.record.BranchPolicy fails { agenticdb.error.DbError } {
+) -> bloodydb.record.BranchPolicy fails { bloodydb.error.DbError } {
     match e.branches.get_view(branch_id) {
         .Some(b) => b.manifest.state.policy,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
 }
 
@@ -244,15 +244,15 @@ pub fn ShardEngine.branch_policy(
 pub fn ShardEngine.branch_own_records(
     e: ShardEngine,
     branch_id: u64,
-) -> Vec<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Vec<bloodydb.record.Record> needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let branch_opt = e.branches.get_view(branch_id)
     let .Some(branch) = branch_opt else {
-        fail agenticdb.error.DbError.BranchNotFound { branch_id }
+        fail bloodydb.error.DbError.BranchNotFound { branch_id }
     }
     let now_ns = std.sys.Clock.now()
     let snap = branch.wal.last_lsn
     let seen_ids: Set<u64> = Set.new()
-    let out: Vec<agenticdb.record.Record> = Vec.new()
+    let out: Vec<bloodydb.record.Record> = Vec.new()
 
     // 1. Active memtable latest entries on this branch
     let vkeys = branch.memtable.versions.keys_view()
@@ -288,7 +288,7 @@ pub fn ShardEngine.branch_own_records(
         si = si + 1u64
     }
 
-    out.sort_by { (a: agenticdb.record.Record, b: agenticdb.record.Record) -> Ordering =>
+    out.sort_by { (a: bloodydb.record.Record, b: bloodydb.record.Record) -> Ordering =>
         if a.lsn < b.lsn {
             Ordering.Less
         } else if a.lsn > b.lsn {
@@ -305,15 +305,15 @@ pub fn ShardEngine.branch_own_records(
 pub fn ShardEngine.rotate_wal(
     mut e: ShardEngine,
     branch_id: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
     let next_seq = branch.wal_file_seq + 1u64
     let next_path = wal_path(e.root, e.shard_id, branch_id, next_seq)
-    let hdr = agenticdb.wal.WalFileHeader {
-        version: agenticdb.wal.WAL_VERSION,
+    let hdr = bloodydb.wal.WalFileHeader {
+        version: bloodydb.wal.WAL_VERSION,
         shard_id: e.shard_id,
         flags: 0u32,
         file_seq: next_seq,
@@ -321,7 +321,7 @@ pub fn ShardEngine.rotate_wal(
         created_at_ns: std.sys.Clock.now(),
     }
     let new_wal = try {
-        agenticdb.wal.WalWriter.create(next_path, hdr)?
+        bloodydb.wal.WalWriter.create(next_path, hdr)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -338,9 +338,9 @@ pub fn ShardEngine.rotate_wal(
 pub fn ShardEngine.put(
     mut e: ShardEngine,
     branch_id: u64,
-    move rec: agenticdb.record.Record,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
-    let batch: Vec<agenticdb.record.Record> = Vec.new()
+    move rec: bloodydb.record.Record,
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
+    let batch: Vec<bloodydb.record.Record> = Vec.new()
     batch.push(move rec)
     e.put_batch(branch_id, move batch)?
 }
@@ -349,16 +349,16 @@ pub fn ShardEngine.put(
 pub fn ShardEngine.put_batch(
     mut e: ShardEngine,
     branch_id: u64,
-    move records: Vec<agenticdb.record.Record>,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    move records: Vec<bloodydb.record.Record>,
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
     let policy = branch.manifest.state.policy
     if policy.is_read_only() {
         e.branches.insert(branch_id, move branch)
-        fail agenticdb.error.DbError.ReadOnlyBranch { branch_id }
+        fail bloodydb.error.DbError.ReadOnlyBranch { branch_id }
     }
     if records.len() == 0u64 {
         let lsn = branch.wal.last_lsn
@@ -366,14 +366,14 @@ pub fn ShardEngine.put_batch(
         return lsn
     }
 
-    let staged: Vec<agenticdb.record.Record> = Vec.with_capacity(records.len())
+    let staged: Vec<bloodydb.record.Record> = Vec.with_capacity(records.len())
     let last_idx = records.len() - 1u64
     let i: u64 = 0u64
     for rec in move records {
         let flags: u16 = if i == last_idx { 1u16 } else { 0u16 }
-        let encoded = agenticdb.record.encode_wal_payload(agenticdb.record.WalPayload.Put(rec.clone()))
+        let encoded = bloodydb.record.encode_wal_payload(bloodydb.record.WalPayload.Put(rec.clone()))
         let lsn = try {
-            branch.wal.stage_record(agenticdb.wal.WalOp.Put, flags, move encoded)?
+            branch.wal.stage_record(bloodydb.wal.WalOp.Put, flags, move encoded)?
         } catch {
             err => {
                 e.branches.insert(branch_id, move branch)
@@ -408,22 +408,22 @@ pub fn ShardEngine.delete(
     mut e: ShardEngine,
     branch_id: u64,
     record_id: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
     if branch.manifest.state.policy.is_read_only() {
         e.branches.insert(branch_id, move branch)
-        fail agenticdb.error.DbError.ReadOnlyBranch { branch_id }
+        fail bloodydb.error.DbError.ReadOnlyBranch { branch_id }
     }
 
-    let encoded = agenticdb.record.encode_wal_payload(
-        agenticdb.record.WalPayload.Delete { record_id, created_at_ns: now_ns }
+    let encoded = bloodydb.record.encode_wal_payload(
+        bloodydb.record.WalPayload.Delete { record_id, created_at_ns: now_ns }
     )
     let lsn = try {
-        let s_lsn = branch.wal.stage_record(agenticdb.wal.WalOp.Delete, 1u16, move encoded)?
+        let s_lsn = branch.wal.stage_record(bloodydb.wal.WalOp.Delete, 1u16, move encoded)?
         let _ = branch.wal.commit_batch()?
         s_lsn
     } catch {
@@ -444,10 +444,10 @@ pub fn ShardEngine.execute_destructive(
     branch_id: u64,
     op: DestructiveOp,
     admin_override: bool,
-) fails { agenticdb.error.DbError } {
+) fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
     let policy = branch.manifest.state.policy
     let guard_res = try {
@@ -461,7 +461,7 @@ pub fn ShardEngine.execute_destructive(
     let _ = guard_res
     match op {
         .Truncate | .DropNamespace => {
-            branch.memtable = agenticdb.memtable.Memtable.new()
+            branch.memtable = bloodydb.memtable.Memtable.new()
         },
         .ForceCompactPurge | .ShortenTtl => {},
     }
@@ -475,17 +475,17 @@ pub fn ShardEngine.create_branch(
     expires_at_ns: u64,
     tombstone_retention_ns: u64,
     protected_prod: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let fork_lsn = e.durable_lsn(parent_branch_id)?
     let branch_id = e.next_branch_id
     e.next_branch_id = e.next_branch_id + 1u64
 
     let flags = if protected_prod {
-        agenticdb.record.FLAG_PROTECTED_PROD
+        bloodydb.record.FLAG_PROTECTED_PROD
     } else {
-        agenticdb.record.FLAG_ALLOW_DESTRUCTIVE
+        bloodydb.record.FLAG_ALLOW_DESTRUCTIVE
     }
-    let policy = agenticdb.record.BranchPolicy {
+    let policy = bloodydb.record.BranchPolicy {
         branch_id,
         parent_branch_id,
         fork_lsn,
@@ -505,20 +505,20 @@ pub fn ShardEngine.flush_branch_to_segment(
     mut e: ShardEngine,
     branch_id: u64,
     level: u8,
-) -> u64 needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
     let seg_id = e.next_segment_id
     e.next_segment_id = e.next_segment_id + 1u64
 
-    let inputs: Vec<agenticdb.segment.SegmentInput> = Vec.with_capacity(branch.memtable.entries.len())
+    let inputs: Vec<bloodydb.segment.SegmentInput> = Vec.with_capacity(branch.memtable.entries.len())
     let i: u64 = 0u64
     while i < branch.memtable.entries.len() {
         match branch.memtable.entries[i] {
             .Put(rec) => {
-                inputs.push(agenticdb.segment.SegmentInput {
+                inputs.push(bloodydb.segment.SegmentInput {
                     record_id: rec.id,
                     lsn: rec.lsn,
                     tombstone: false,
@@ -526,7 +526,7 @@ pub fn ShardEngine.flush_branch_to_segment(
                 })
             },
             .Tombstone { record_id, lsn, .. } => {
-                inputs.push(agenticdb.segment.SegmentInput {
+                inputs.push(bloodydb.segment.SegmentInput {
                     record_id,
                     lsn,
                     tombstone: true,
@@ -538,7 +538,7 @@ pub fn ShardEngine.flush_branch_to_segment(
     }
 
     let bundle = try {
-        agenticdb.segment.encode_segment_bundle(seg_id, level, move inputs)?
+        bloodydb.segment.encode_segment_bundle(seg_id, level, move inputs)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -548,16 +548,16 @@ pub fn ShardEngine.flush_branch_to_segment(
 
     let sdir = segment_dir_path(e.root, seg_id, bundle.meta.min_lsn, bundle.meta.max_lsn)
     let write_res = try {
-        agenticdb.segment.write_segment_bundle(sdir, bundle)?
-        let sref = agenticdb.manifest.SegmentRef {
+        bloodydb.segment.write_segment_bundle(sdir, bundle)?
+        let sref = bloodydb.manifest.SegmentRef {
             segment_id: seg_id,
             level,
             min_lsn: bundle.meta.min_lsn,
             max_lsn: bundle.meta.max_lsn,
             record_count: bundle.meta.record_count,
         }
-        branch.manifest.append_op(agenticdb.manifest.ManifestOp.AddSegment(sref))?
-        agenticdb.segment.SegmentReader.open(sdir)?
+        branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(sref))?
+        bloodydb.segment.SegmentReader.open(sdir)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -566,13 +566,13 @@ pub fn ShardEngine.flush_branch_to_segment(
     }
 
     // Prepend newest segment to front (segments checked newest-first)
-    let new_segs: Vec<agenticdb.segment.SegmentReader> = Vec.new()
+    let new_segs: Vec<bloodydb.segment.SegmentReader> = Vec.new()
     new_segs.push(move write_res)
     for existing in move branch.segments {
         new_segs.push(move existing)
     }
     branch.segments = move new_segs
-    branch.memtable = agenticdb.memtable.Memtable.new()
+    branch.memtable = bloodydb.memtable.Memtable.new()
     e.branches.insert(branch_id, move branch)
     seg_id
 }
@@ -584,7 +584,7 @@ pub fn ShardEngine.get(
     branch_id: u64,
     record_id: u64,
     snapshot_lsn: Option<u64>,
-) -> Option<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Option<bloodydb.record.Record> needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let cur_id = branch_id
     let effective_lsn = snapshot_lsn
@@ -592,7 +592,7 @@ pub fn ShardEngine.get(
     while true {
         let branch_opt = e.branches.get_view(cur_id)
         let .Some(branch) = branch_opt else {
-            fail agenticdb.error.DbError.BranchNotFound { branch_id: cur_id }
+            fail bloodydb.error.DbError.BranchNotFound { branch_id: cur_id }
         }
         let snap = match effective_lsn {
             .Some(v) => v,
@@ -619,7 +619,7 @@ pub fn ShardEngine.get(
 
         // 3. Walk to parent branch clamped by fork_lsn
         let policy = branch.manifest.state.policy
-        if cur_id == agenticdb.record.MAIN_BRANCH_ID || policy.parent_branch_id == cur_id {
+        if cur_id == bloodydb.record.MAIN_BRANCH_ID || policy.parent_branch_id == cur_id {
             return .None
         }
         cur_id = policy.parent_branch_id
@@ -643,7 +643,7 @@ pub fn ShardEngine.gc_unreferenced_segments(
         let bid = bkeys[bi]
         if e.branches.get_view(bid) is .Some(branch) {
             let pol = branch.manifest.state.policy
-            let is_live = bid == agenticdb.record.MAIN_BRANCH_ID
+            let is_live = bid == bloodydb.record.MAIN_BRANCH_ID
                 || pol.expires_at_ns == 0u64
                 || now_ns < pol.expires_at_ns
             if is_live {
@@ -669,7 +669,7 @@ pub fn ShardEngine.gc_unreferenced_segments(
     safe_to_unlink
 }
 
-fn record_matches_filter(rec: agenticdb.record.Record, filter: agenticdb.memtable.MemFilter) -> bool {
+fn record_matches_filter(rec: bloodydb.record.Record, filter: bloodydb.memtable.MemFilter) -> bool {
     if filter.tenant_id is .Some(tid) {
         if rec.tenant_id != tid { return false }
     }
@@ -684,11 +684,11 @@ fn record_matches_filter(rec: agenticdb.record.Record, filter: agenticdb.memtabl
     }
     let a: u64 = 0u64
     while a < filter.attrs.len() {
-        let want_h = agenticdb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
+        let want_h = bloodydb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
         let found = false
         let ra: u64 = 0u64
         while ra < rec.attrs.len() {
-            if agenticdb.record.hash_attr(rec.attrs[ra].key_id, rec.attrs[ra].val) == want_h {
+            if bloodydb.record.hash_attr(rec.attrs[ra].key_id, rec.attrs[ra].val) == want_h {
                 found = true
                 break
             }
@@ -720,7 +720,7 @@ pub struct VisibleMeta {
 pub fn ShardEngine.materialize_visible(
     e: ShardEngine,
     meta: VisibleMeta,
-) -> Option<agenticdb.record.Record> fails { agenticdb.error.DbError } {
+) -> Option<bloodydb.record.Record> fails { bloodydb.error.DbError } {
     match meta.source {
         .Memtable { branch_id, row_idx } => {
             if e.branches.get_view(branch_id) is .Some(branch) {
@@ -750,9 +750,9 @@ pub fn ShardEngine.materialize_visible(
 pub fn ShardEngine.filter_visible_meta(
     e: ShardEngine,
     branch_id: u64,
-    filter: agenticdb.memtable.MemFilter,
+    filter: bloodydb.memtable.MemFilter,
     snapshot_lsn: Option<u64>,
-) -> Vec<VisibleMeta> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Vec<VisibleMeta> needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let cur_id = branch_id
     let effective_lsn = snapshot_lsn
@@ -762,10 +762,10 @@ pub fn ShardEngine.filter_visible_meta(
     while true {
         let branch_opt = e.branches.get_view(cur_id)
         let .Some(branch) = branch_opt else {
-            fail agenticdb.error.DbError.BranchNotFound { branch_id: cur_id }
+            fail bloodydb.error.DbError.BranchNotFound { branch_id: cur_id }
         }
         let policy = branch.manifest.state.policy
-        let has_parent = cur_id != agenticdb.record.MAIN_BRANCH_ID && policy.parent_branch_id != cur_id
+        let has_parent = cur_id != bloodydb.record.MAIN_BRANCH_ID && policy.parent_branch_id != cur_id
         let has_older_layers = has_parent || branch.segments.len() > 0u64
         let is_only_layer = cur_id == branch_id && !has_older_layers
         let snap = match effective_lsn {
@@ -828,12 +828,12 @@ pub fn ShardEngine.filter_visible_meta(
             let need_check_seen = !seen_ids.is_empty()
 
             // Intersect meta.roar RoaringBitmaps if attribute filters are present.
-            let attr_bm_opt: Option<agenticdb.primitives.RoaringBitmap> = .None
+            let attr_bm_opt: Option<bloodydb.primitives.RoaringBitmap> = .None
             let attr_empty = false
             if !filter.attrs.is_empty() {
                 let a: u64 = 0u64
                 while a < filter.attrs.len() {
-                    let h = agenticdb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
+                    let h = bloodydb.record.hash_attr(filter.attrs[a].key_id, filter.attrs[a].val)
                     match seg.lookup_roaring(h) {
                         .Some(bm) => {
                             attr_bm_opt = match attr_bm_opt {
@@ -1033,11 +1033,11 @@ pub fn ShardEngine.filter_visible_meta(
 pub fn ShardEngine.filter_records(
     e: ShardEngine,
     branch_id: u64,
-    filter: agenticdb.memtable.MemFilter,
+    filter: bloodydb.memtable.MemFilter,
     snapshot_lsn: Option<u64>,
-) -> Vec<agenticdb.record.Record> needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> Vec<bloodydb.record.Record> needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let metas = e.filter_visible_meta(branch_id, filter, snapshot_lsn)?
-    let out: Vec<agenticdb.record.Record> = Vec.with_capacity(metas.len())
+    let out: Vec<bloodydb.record.Record> = Vec.with_capacity(metas.len())
     let i: u64 = 0u64
     while i < metas.len() {
         if e.materialize_visible(metas[i])? is .Some(rec) {
@@ -1062,7 +1062,7 @@ struct CompactionRow {
     pub lsn: u64,
     pub tombstone: bool,
     pub ts_ns: u64,
-    pub record: Option<agenticdb.record.Record>,
+    pub record: Option<bloodydb.record.Record>,
 }
 
 /// Collects all effective `fork_lsn` barriers from live (non-expired) child branches that
@@ -1080,7 +1080,7 @@ fn collect_child_fork_barriers(
         if bid != target_branch_id {
             if e.branches.get_view(bid) is .Some(b) {
                 let pol = b.manifest.state.policy
-                let is_live = bid == agenticdb.record.MAIN_BRANCH_ID
+                let is_live = bid == bloodydb.record.MAIN_BRANCH_ID
                     || pol.expires_at_ns == 0u64
                     || now_ns < pol.expires_at_ns
                 if is_live {
@@ -1091,7 +1091,7 @@ fn collect_child_fork_barriers(
                     while hops < 64u64 {
                         if e.branches.get_view(cur) is .Some(node) {
                             let np = node.manifest.state.policy
-                            if cur == agenticdb.record.MAIN_BRANCH_ID || np.parent_branch_id == cur {
+                            if cur == bloodydb.record.MAIN_BRANCH_ID || np.parent_branch_id == cur {
                                 break
                             }
                             if np.fork_lsn < min_fork {
@@ -1126,13 +1126,13 @@ fn collect_child_fork_barriers(
 pub fn ShardEngine.compact_branch(
     mut e: ShardEngine,
     branch_id: u64,
-) -> CompactionReport needs { std.sys.Fs, std.sys.Clock } fails { agenticdb.error.DbError } {
+) -> CompactionReport needs { std.sys.Fs, std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let barriers = collect_child_fork_barriers(e, branch_id, now_ns)
 
     let branch = match e.branches.remove(branch_id) {
         .Some(b) => b,
-        .None => fail agenticdb.error.DbError.BranchNotFound { branch_id },
+        .None => fail bloodydb.error.DbError.BranchNotFound { branch_id },
     }
     let policy = branch.manifest.state.policy
 
@@ -1170,12 +1170,12 @@ pub fn ShardEngine.compact_branch(
             let r: u64 = 0u64
             while r < rc {
                 if seg.row_meta(r.to_u32()) is .Some(rm) {
-                    let flags = agenticdb.primitives.read_u32_le(
+                    let flags = bloodydb.primitives.read_u32_le(
                         seg.records_bytes,
-                        seg.id_index_off + r * agenticdb.segment.ID_INDEX_ENTRY_LEN + 12u64,
+                        seg.id_index_off + r * bloodydb.segment.ID_INDEX_ENTRY_LEN + 12u64,
                     ) ?? 0u32
                     let is_tomb = (flags & 1u32) != 0u32
-                    let rec_opt: Option<agenticdb.record.Record> = if is_tomb {
+                    let rec_opt: Option<bloodydb.record.Record> = if is_tomb {
                         .None
                     } else {
                         try {
@@ -1224,7 +1224,7 @@ pub fn ShardEngine.compact_branch(
     }
 
     // Apply MVCC + tombstone-retention + TTL pruning per record_id
-    let surviving: Vec<agenticdb.segment.SegmentInput> = Vec.new()
+    let surviving: Vec<bloodydb.segment.SegmentInput> = Vec.new()
     let purged_rows: u64 = 0u64
     let rkeys: Vec<u64> = Vec.with_capacity(rows_by_id.len())
     let raw_rkeys = rows_by_id.keys_view()
@@ -1278,11 +1278,11 @@ pub fn ShardEngine.compact_branch(
                         is_pinned
                             || has_older_pinned
                             || has_older_l1_plus
-                            || branch_id != agenticdb.record.MAIN_BRANCH_ID
+                            || branch_id != bloodydb.record.MAIN_BRANCH_ID
                             || within_retention
                     } else {
                         let expired = match row.record {
-                            .Some(rec) => agenticdb.memtable.is_expired(rec, now_ns),
+                            .Some(rec) => bloodydb.memtable.is_expired(rec, now_ns),
                             .None => false,
                         }
                         !expired || is_pinned
@@ -1292,7 +1292,7 @@ pub fn ShardEngine.compact_branch(
                 }
 
                 if keep {
-                    surviving.push(agenticdb.segment.SegmentInput {
+                    surviving.push(bloodydb.segment.SegmentInput {
                         record_id: row.record_id,
                         lsn: row.lsn,
                         tombstone: row.tombstone,
@@ -1312,7 +1312,7 @@ pub fn ShardEngine.compact_branch(
     e.next_segment_id = e.next_segment_id + 1u64
 
     let bundle = try {
-        agenticdb.segment.encode_segment_bundle(new_seg_id, 1u8, move surviving)?
+        bloodydb.segment.encode_segment_bundle(new_seg_id, 1u8, move surviving)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -1322,23 +1322,23 @@ pub fn ShardEngine.compact_branch(
 
     let sdir = segment_dir_path(e.root, new_seg_id, bundle.meta.min_lsn, bundle.meta.max_lsn)
     let l1_reader = try {
-        agenticdb.segment.write_segment_bundle(sdir, bundle)?
-        let l1_ref = agenticdb.manifest.SegmentRef {
+        bloodydb.segment.write_segment_bundle(sdir, bundle)?
+        let l1_ref = bloodydb.manifest.SegmentRef {
             segment_id: new_seg_id,
             level: 1u8,
             min_lsn: bundle.meta.min_lsn,
             max_lsn: bundle.meta.max_lsn,
             record_count: bundle.meta.record_count,
         }
-        branch.manifest.append_op(agenticdb.manifest.ManifestOp.AddSegment(l1_ref))?
+        branch.manifest.append_op(bloodydb.manifest.ManifestOp.AddSegment(l1_ref))?
         let di: u64 = 0u64
         while di < compacted_ids.len() {
-            branch.manifest.append_op(agenticdb.manifest.ManifestOp.DropSegment {
+            branch.manifest.append_op(bloodydb.manifest.ManifestOp.DropSegment {
                 segment_id: compacted_ids[di],
             })?
             di = di + 1u64
         }
-        agenticdb.segment.SegmentReader.open(sdir)?
+        bloodydb.segment.SegmentReader.open(sdir)?
     } catch {
         err => {
             e.branches.insert(branch_id, move branch)
@@ -1347,7 +1347,7 @@ pub fn ShardEngine.compact_branch(
     }
 
     // Replace compacted L0 readers with the new L1 reader while keeping existing L1+ segments
-    let kept_segs: Vec<agenticdb.segment.SegmentReader> = Vec.new()
+    let kept_segs: Vec<bloodydb.segment.SegmentReader> = Vec.new()
     kept_segs.push(move l1_reader)
     for existing in move branch.segments {
         if existing.meta.level != 0u8 {
@@ -1371,7 +1371,7 @@ pub fn ShardEngine.compact_branch(
 pub fn ShardEngine.collect_live_blob_refs(
     e: ShardEngine,
     mut live: Set<str>,
-) needs { std.sys.Clock } fails { agenticdb.error.DbError } {
+) needs { std.sys.Clock } fails { bloodydb.error.DbError } {
     let now_ns = std.sys.Clock.now()
     let bkeys = e.branches.keys_view()
     let bi: u64 = 0u64
@@ -1379,7 +1379,7 @@ pub fn ShardEngine.collect_live_blob_refs(
         let bid = bkeys[bi]
         if e.branches.get_view(bid) is .Some(branch) {
             let pol = branch.manifest.state.policy
-            let is_live = bid == agenticdb.record.MAIN_BRANCH_ID
+            let is_live = bid == bloodydb.record.MAIN_BRANCH_ID
                 || pol.expires_at_ns == 0u64
                 || now_ns < pol.expires_at_ns
             if is_live {
@@ -1388,7 +1388,7 @@ pub fn ShardEngine.collect_live_blob_refs(
                 while mi < branch.memtable.entries.len() {
                     if branch.memtable.entries[mi] is .Put(rec) {
                         if rec.blob_ref is .Some(h) {
-                            let _ = live.insert(agenticdb.cas.hex_encode_32(h))
+                            let _ = live.insert(bloodydb.cas.hex_encode_32(h))
                         }
                     }
                     mi = mi + 1u64
@@ -1402,7 +1402,7 @@ pub fn ShardEngine.collect_live_blob_refs(
                     while r < rc {
                         if seg.read_record_row(r.to_u32())? is .Some(rec) {
                             if rec.blob_ref is .Some(h) {
-                                let _ = live.insert(agenticdb.cas.hex_encode_32(h))
+                                let _ = live.insert(bloodydb.cas.hex_encode_32(h))
                             }
                         }
                         r = r + 1u64

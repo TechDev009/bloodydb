@@ -1,4 +1,4 @@
-namespace agenticdb.manifest;
+namespace bloodydb.manifest;
 
 pub const BRANCH_MANIFEST_HEADER_LEN: u64 = 80u64
 
@@ -19,12 +19,12 @@ pub enum ManifestOp {
 }
 
 pub struct ManifestState {
-    pub policy: agenticdb.record.BranchPolicy,
+    pub policy: bloodydb.record.BranchPolicy,
     pub active_segments: Map<u64, SegmentRef>,
     pub checkpoint_lsn: u64,
 }
 
-pub fn ManifestState.new(policy: agenticdb.record.BranchPolicy) -> ManifestState {
+pub fn ManifestState.new(policy: bloodydb.record.BranchPolicy) -> ManifestState {
     ManifestState {
         policy,
         active_segments: Map.new(),
@@ -82,7 +82,7 @@ fn has_branch_magic(bytes: [u8]) -> bool {
 }
 
 /// Encodes the 80-byte `ADB_BRN1` branch manifest header (little-endian + CRC32 over 0..76).
-pub fn encode_branch_header(policy: agenticdb.record.BranchPolicy) -> Vec<u8> {
+pub fn encode_branch_header(policy: bloodydb.record.BranchPolicy) -> Vec<u8> {
     let buf = std.bytes.Bytes.with_capacity(BRANCH_MANIFEST_HEADER_LEN)
     buf.push_str("ADB_BRN1")
     buf.push_u64_le(policy.branch_id)
@@ -98,38 +98,38 @@ pub fn encode_branch_header(policy: agenticdb.record.BranchPolicy) -> Vec<u8> {
         buf.push_byte(0u8)
         r = r + 1u64
     }
-    let crc = agenticdb.primitives.checksum_crc32(buf.view_of())
+    let crc = bloodydb.primitives.checksum_crc32(buf.view_of())
     buf.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move buf)
 }
 
-pub fn decode_branch_header(bytes: [u8]) -> agenticdb.record.BranchPolicy fails { agenticdb.error.DbError } {
+pub fn decode_branch_header(bytes: [u8]) -> bloodydb.record.BranchPolicy fails { bloodydb.error.DbError } {
     if bytes.len() < BRANCH_MANIFEST_HEADER_LEN {
-        fail agenticdb.error.DbError.CorruptManifest {
+        fail bloodydb.error.DbError.CorruptManifest {
             msg: "manifest shorter than 80-byte header (${bytes.len()} bytes)",
         }
     }
     if !has_branch_magic(bytes) {
-        fail agenticdb.error.DbError.CorruptManifest { msg: "invalid branch manifest magic" }
+        fail bloodydb.error.DbError.CorruptManifest { msg: "invalid branch manifest magic" }
     }
-    let stored_crc = match agenticdb.primitives.read_u32_le(bytes, 76u64) {
+    let stored_crc = match bloodydb.primitives.read_u32_le(bytes, 76u64) {
         .Some(v) => v,
-        .None => fail agenticdb.error.DbError.CorruptManifest { msg: "missing header crc" },
+        .None => fail bloodydb.error.DbError.CorruptManifest { msg: "missing header crc" },
     }
-    let computed_crc = agenticdb.primitives.checksum_crc32(bytes[0u64..76u64])
+    let computed_crc = bloodydb.primitives.checksum_crc32(bytes[0u64..76u64])
     if stored_crc != computed_crc {
-        fail agenticdb.error.DbError.CorruptManifest {
+        fail bloodydb.error.DbError.CorruptManifest {
             msg: "header crc mismatch: stored $stored_crc != computed $computed_crc",
         }
     }
-    agenticdb.record.BranchPolicy {
-        branch_id: agenticdb.primitives.read_u64_le(bytes, 8u64) ?? 0u64,
-        parent_branch_id: agenticdb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
-        fork_lsn: agenticdb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
-        created_at_ns: agenticdb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
-        expires_at_ns: agenticdb.primitives.read_u64_le(bytes, 40u64) ?? 0u64,
-        tombstone_retention_ns: agenticdb.primitives.read_u64_le(bytes, 48u64) ?? 0u64,
-        flags: agenticdb.primitives.read_u32_le(bytes, 56u64) ?? 0u32,
+    bloodydb.record.BranchPolicy {
+        branch_id: bloodydb.primitives.read_u64_le(bytes, 8u64) ?? 0u64,
+        parent_branch_id: bloodydb.primitives.read_u64_le(bytes, 16u64) ?? 0u64,
+        fork_lsn: bloodydb.primitives.read_u64_le(bytes, 24u64) ?? 0u64,
+        created_at_ns: bloodydb.primitives.read_u64_le(bytes, 32u64) ?? 0u64,
+        expires_at_ns: bloodydb.primitives.read_u64_le(bytes, 40u64) ?? 0u64,
+        tombstone_retention_ns: bloodydb.primitives.read_u64_le(bytes, 48u64) ?? 0u64,
+        flags: bloodydb.primitives.read_u32_le(bytes, 56u64) ?? 0u32,
     }
 }
 
@@ -157,13 +157,13 @@ pub fn encode_manifest_frame(op: ManifestOp) -> Vec<u8> {
     }
 
     let raw_len = 8u64 + payload.len()
-    let aligned_len = agenticdb.primitives.align_up(raw_len, 8u64)
+    let aligned_len = bloodydb.primitives.align_up(raw_len, 8u64)
     let frame = std.bytes.Bytes.with_capacity(aligned_len)
     frame.push_u32_le(0u32)
     frame.push_u32_le(payload.len().to_u32())
     frame.push_bytes(payload.view_of())
 
-    let crc = agenticdb.primitives.checksum_crc32(frame.view_of()[4u64..raw_len])
+    let crc = bloodydb.primitives.checksum_crc32(frame.view_of()[4u64..raw_len])
     frame.put_u32_le(0u64, crc)
     frame.resize(aligned_len, 0u8)
     std.bytes.Bytes.into_vec(move frame)
@@ -173,17 +173,17 @@ pub fn decode_manifest_frame(bytes: [u8], offset: u64) -> Option<(ManifestOp, u6
     if offset > bytes.len() || bytes.len() - offset < 8u64 {
         return .None
     }
-    let stored_crc = agenticdb.primitives.read_u32_le(bytes, offset)?
-    let payload_len = (agenticdb.primitives.read_u32_le(bytes, offset + 4u64)?).to_u64()
+    let stored_crc = bloodydb.primitives.read_u32_le(bytes, offset)?
+    let payload_len = (bloodydb.primitives.read_u32_le(bytes, offset + 4u64)?).to_u64()
     if payload_len == 0u64 {
         return .None
     }
     let raw_end = offset + 8u64 + payload_len
-    let next_off = agenticdb.primitives.align_up(raw_end, 8u64)
+    let next_off = bloodydb.primitives.align_up(raw_end, 8u64)
     if next_off > bytes.len() {
         return .None
     }
-    let computed = agenticdb.primitives.checksum_crc32(bytes[offset + 4u64..raw_end])
+    let computed = bloodydb.primitives.checksum_crc32(bytes[offset + 4u64..raw_end])
     if stored_crc != computed {
         return .None
     }
@@ -191,29 +191,29 @@ pub fn decode_manifest_frame(bytes: [u8], offset: u64) -> Option<(ManifestOp, u6
     let tag = bytes[p_off]
     if tag == 1u8 && payload_len == 30u64 {
         let seg = SegmentRef {
-            segment_id: agenticdb.primitives.read_u64_le(bytes, p_off + 1u64)?,
+            segment_id: bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?,
             level: bytes[p_off + 9u64],
-            min_lsn: agenticdb.primitives.read_u64_le(bytes, p_off + 10u64)?,
-            max_lsn: agenticdb.primitives.read_u64_le(bytes, p_off + 18u64)?,
-            record_count: agenticdb.primitives.read_u32_le(bytes, p_off + 26u64)?,
+            min_lsn: bloodydb.primitives.read_u64_le(bytes, p_off + 10u64)?,
+            max_lsn: bloodydb.primitives.read_u64_le(bytes, p_off + 18u64)?,
+            record_count: bloodydb.primitives.read_u32_le(bytes, p_off + 26u64)?,
         }
         .Some((ManifestOp.AddSegment(seg), next_off))
     } else if tag == 2u8 && payload_len == 9u64 {
-        let segment_id = agenticdb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        let segment_id = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
         .Some((ManifestOp.DropSegment { segment_id }, next_off))
     } else if tag == 3u8 && payload_len == 9u64 {
-        let checkpoint_lsn = agenticdb.primitives.read_u64_le(bytes, p_off + 1u64)?
+        let checkpoint_lsn = bloodydb.primitives.read_u64_le(bytes, p_off + 1u64)?
         .Some((ManifestOp.Checkpoint { checkpoint_lsn }, next_off))
     } else {
         .None
     }
 }
 
-fn manifest_write_at_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+fn manifest_write_at_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     defer {
         let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
@@ -222,15 +222,15 @@ fn manifest_write_at_sync(path: str, offset: u64, data: [u8]) needs { std.sys.Fs
         let _ = std.sys.Fs.write_at(fd, offset, data)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
 }
 
-fn manifest_truncate_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+fn manifest_truncate_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     defer {
         let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
@@ -239,7 +239,7 @@ fn manifest_truncate_sync(path: str, new_len: u64) needs { std.sys.Fs } fails { 
         std.sys.Fs.truncate(fd, new_len)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
 }
 
@@ -252,12 +252,12 @@ pub struct ManifestLog {
 
 pub fn ManifestLog.open_or_create(
     path: str,
-    default_policy: agenticdb.record.BranchPolicy,
-) -> ManifestLog needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+    default_policy: bloodydb.record.BranchPolicy,
+) -> ManifestLog needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     if !exists {
         let hdr = encode_branch_header(default_policy)
@@ -272,7 +272,7 @@ pub fn ManifestLog.open_or_create(
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
-        e => fail agenticdb.error.from_io(path, e),
+        e => fail bloodydb.error.from_io(path, e),
     }
     let policy = decode_branch_header(bytes)?
     let state = ManifestState.new(policy)
@@ -298,7 +298,7 @@ pub fn ManifestLog.open_or_create(
     }
 }
 
-pub fn ManifestLog.append_op(mut m: ManifestLog, op: ManifestOp) needs { std.sys.Fs } fails { agenticdb.error.DbError } {
+pub fn ManifestLog.append_op(mut m: ManifestLog, op: ManifestOp) needs { std.sys.Fs } fails { bloodydb.error.DbError } {
     let frame = encode_manifest_frame(op)
     let flen = frame.len()
     manifest_write_at_sync(m.path, m.write_offset, frame)?
