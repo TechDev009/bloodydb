@@ -265,7 +265,9 @@ pub fn Bm25SegmentReader.search(
     let k1: f32 = 1.2f32
     let b: f32 = 0.75f32
 
-    let scores: Map<u32, f32> = Map.new()
+    // Indexed by row. Every score added is positive, so zero marks an untouched row.
+    let scores: Vec<f32> = Vec.filled(r.record_count, 0.0f32)
+    let touched: Vec<u32> = Vec.new()
     let ti: u64 = 0u64
     while ti < toks.len() {
         let th = bloodydb.primitives.fnv1a_64_lower(toks[ti])
@@ -280,14 +282,17 @@ pub fn Bm25SegmentReader.search(
                     .Some(bm) => bm.contains(row),
                     .None => true,
                 }
-                if is_allowed {
+                if is_allowed && row.to_u64() < r.record_count {
                     let tf = plist[pi].tf.to_f32()
                     let dl = (r.doc_len(row) ?? 1u16).to_f32()
                     let num = tf * (k1 + 1.0f32)
                     let den = tf + k1 * (1.0f32 - b + b * (dl / avg_dl))
                     let add = idf * (num / den)
-                    let prev = scores.lookup(row) ?? 0.0f32
-                    scores.insert(row, prev + add)
+                    let at = row.to_u64()
+                    if scores[at] == 0.0f32 {
+                        touched.push(row)
+                    }
+                    scores[at] = scores[at] + add
                 }
                 pi = pi + 1u64
             }
@@ -295,30 +300,27 @@ pub fn Bm25SegmentReader.search(
         ti = ti + 1u64
     }
 
-    let hits: Vec<Bm25Hit> = Vec.with_capacity(scores.len())
-    let skeys = scores.keys_view()
+    // The best `top_k` so far, in order; most rows are turned away by the last one.
+    let hits: Vec<Bm25Hit> = Vec.new()
     let si: u64 = 0u64
-    while si < skeys.len() {
-        let row = skeys[si]
-        let sc = scores.lookup(row) ?? 0.0f32
-        hits.push(Bm25Hit { row_idx: row, score: sc })
+    while si < touched.len() {
+        let row = touched[si]
+        let sc = scores[row.to_u64()]
         si = si + 1u64
-    }
-    hits.sort_by { (a: Bm25Hit, b_hit: Bm25Hit) -> Ordering =>
-        if a.score > b_hit.score {
-            Ordering.Less
-        } else if a.score < b_hit.score {
-            Ordering.Greater
-        } else if a.row_idx < b_hit.row_idx {
-            Ordering.Less
-        } else if a.row_idx > b_hit.row_idx {
-            Ordering.Greater
+        if hits.len() == top_k {
+            let last = hits[top_k - 1u64]
+            if sc < last.score || (sc == last.score && row > last.row_idx) {
+                continue
+            }
         } else {
-            Ordering.Equal
+            hits.push(Bm25Hit { row_idx: row, score: sc })
         }
-    }
-    if hits.len() > top_k {
-        hits.truncate(top_k)
+        let at = hits.len() - 1u64
+        while at > 0u64 && (hits[at - 1u64].score < sc || (hits[at - 1u64].score == sc && hits[at - 1u64].row_idx > row)) {
+            hits[at] = hits[at - 1u64]
+            at = at - 1u64
+        }
+        hits[at] = Bm25Hit { row_idx: row, score: sc }
     }
     hits
 }

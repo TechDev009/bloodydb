@@ -784,9 +784,15 @@ pub fn HybridCollection.query(
                 if col.shard.branches.get_view(sb) is .Some(branch) {
                     if sidx < branch.segments.len() {
                         if branch.segments[sidx].bm25 is .Some(bm) {
-                            let smask = col.views.views[at].segments[si].mask.clone()
+                            // With every row visible there is nothing to test postings against.
+                            let smask: Option<bloodydb.primitives.RoaringBitmap> =
+                                if col.views.views[at].segments[si].rows.len() == bm.record_count {
+                                    .None
+                                } else {
+                                    .Some(col.views.views[at].segments[si].mask.clone())
+                                }
                             // Superseded rows are dropped after scoring, so ask for that many more.
-                            let shits = bm.search(tq, .Some(smask), candidate_k + hidden.len())
+                            let shits = bm.search(tq, smask, candidate_k + hidden.len())
                             let shi: u64 = 0u64
                             while shi < shits.len() {
                                 let row = shits[shi].row_idx.to_u64()
