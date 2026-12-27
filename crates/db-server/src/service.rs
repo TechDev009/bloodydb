@@ -1,5 +1,6 @@
 //! Unified BloodyDB service facade combining storage, hybrid query, CDC pub/sub, and RLS.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use db_core::{
@@ -27,6 +28,13 @@ impl Default for AutoMaintenanceConfig {
             l0_compaction_trigger: 4,
         }
     }
+}
+
+/// One single-record write that may share a flush with others.
+pub struct GroupedPut {
+    pub ctx: RequestContext,
+    pub branch_id: BranchId,
+    pub record: Record,
 }
 
 /// Single-shard BloodyDB service combining durable MVCC storage, 5-stage hybrid search,
@@ -119,14 +127,18 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
             .get_owned(branch_id, record_id, None)?
         {
             Some(existing) if existing.tenant_id != ctx.tenant_id && !ctx.admin_override => {
-                Err(DbError::Codec(format!(
-                    "RLS violation: tenant {} cannot modify record {record_id}",
-                    ctx.tenant_id
-                )))
+                Err(Self::owned_by_other(ctx, record_id))
             }
             Some(existing) => Ok(existing.tenant_id),
             None => Ok(ctx.tenant_id),
         }
+    }
+
+    fn owned_by_other(ctx: &RequestContext, record_id: u64) -> DbError {
+        DbError::Codec(format!(
+            "RLS violation: tenant {} cannot modify record {record_id}",
+            ctx.tenant_id
+        ))
     }
 
     fn validate_dim(&self, record: &Record) -> Result<()> {
@@ -145,8 +157,72 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
         &mut self,
         ctx: &RequestContext,
         branch_id: BranchId,
-        mut record: Record,
+        record: Record,
     ) -> Result<u64> {
+        self.check_put(ctx, branch_id, &record, None)?;
+        Ok(self.commit(branch_id, vec![record])?[0])
+    }
+
+    /// Writes from unrelated callers with one flush per branch. Each is checked and answered on
+    /// its own, as if they had arrived one after another.
+    pub fn put_group(&mut self, writes: Vec<GroupedPut>) -> Vec<Result<u64>> {
+        let mut results: Vec<Option<Result<u64>>> = Vec::with_capacity(writes.len());
+        let mut branches: Vec<(BranchId, Vec<usize>, Vec<Record>)> = Vec::new();
+        // The tenant each id written by this group will belong to, ahead of what is stored.
+        let mut pending: HashMap<(BranchId, u64), u32> = HashMap::new();
+        for (at, write) in writes.into_iter().enumerate() {
+            let GroupedPut {
+                ctx,
+                branch_id,
+                record,
+            } = write;
+            let owner = pending.get(&(branch_id, record.id)).copied();
+            if let Err(e) = self.check_put(&ctx, branch_id, &record, owner) {
+                results.push(Some(Err(e)));
+                continue;
+            }
+            results.push(None);
+            pending.insert((branch_id, record.id), record.tenant_id);
+            match branches.iter_mut().find(|b| b.0 == branch_id) {
+                Some(branch) => {
+                    branch.1.push(at);
+                    branch.2.push(record);
+                }
+                None => branches.push((branch_id, vec![at], vec![record])),
+            }
+        }
+        for (branch_id, at, records) in branches {
+            match self.commit(branch_id, records) {
+                Ok(lsns) => {
+                    for (at, lsn) in at.into_iter().zip(lsns) {
+                        results[at] = Some(Ok(lsn));
+                    }
+                }
+                // One error for several callers: the first keeps it, the rest get its text.
+                Err(e) => {
+                    let text = e.to_string();
+                    let mut first = Some(e);
+                    for at in at {
+                        let e = first.take().unwrap_or_else(|| DbError::Codec(text.clone()));
+                        results[at] = Some(Err(e));
+                    }
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("every write is answered"))
+            .collect()
+    }
+
+    /// `owner` is the tenant an earlier, not yet committed write gave this id, if any.
+    fn check_put(
+        &self,
+        ctx: &RequestContext,
+        branch_id: BranchId,
+        record: &Record,
+        owner: Option<u32>,
+    ) -> Result<()> {
         self.contract.validate_tenant(ctx).map_err(DbError::Codec)?;
         if record.tenant_id != ctx.tenant_id && !ctx.admin_override {
             return Err(DbError::Codec(format!(
@@ -154,17 +230,38 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
                 ctx.tenant_id, record.tenant_id
             )));
         }
-        self.authorize_owner(ctx, branch_id, record.id)?;
-        self.validate_dim(&record)?;
-        let ts_ns = self.clock.now_ns();
-        let lsn = self.collection.put(branch_id, record.clone())?;
-        record.lsn = lsn;
-        self.broker.publish_put(branch_id, ts_ns, &record);
-        self.maybe_run_maintenance(branch_id)?;
-        Ok(lsn)
+        match owner {
+            Some(owner) if owner != ctx.tenant_id && !ctx.admin_override => {
+                return Err(Self::owned_by_other(ctx, record.id));
+            }
+            Some(_) => {}
+            None => {
+                self.authorize_owner(ctx, branch_id, record.id)?;
+            }
+        }
+        self.validate_dim(record)
     }
 
-    /// Durably inserts a Flight-style batch of `records` on `branch_id` under RLS.
+    // Writes checked records with one flush, publishes them and runs maintenance.
+    fn commit(&mut self, branch_id: BranchId, records: Vec<Record>) -> Result<Vec<u64>> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ts_ns = self.clock.now_ns();
+        let count = records.len() as u64;
+        let end = self.collection.put_batch(branch_id, records.clone())?;
+        let mut lsns = Vec::with_capacity(records.len());
+        for (lsn, mut record) in (end + 1 - count..=end).zip(records) {
+            record.lsn = lsn;
+            self.broker.publish_put(branch_id, ts_ns, &record);
+            lsns.push(lsn);
+        }
+        self.maybe_run_maintenance(branch_id)?;
+        Ok(lsns)
+    }
+
+    /// Durably inserts a Flight-style batch of `records` on `branch_id` under RLS, with one
+    /// flush for the whole batch.
     pub fn put_batch(
         &mut self,
         ctx: &RequestContext,
@@ -187,16 +284,7 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
             self.authorize_owner(ctx, branch_id, rec.id)?;
             self.validate_dim(rec)?;
         }
-        let mut lsns = Vec::with_capacity(records.len());
-        let ts_ns = self.clock.now_ns();
-        for mut rec in records {
-            let lsn = self.collection.put(branch_id, rec.clone())?;
-            rec.lsn = lsn;
-            self.broker.publish_put(branch_id, ts_ns, &rec);
-            lsns.push(lsn);
-        }
-        self.maybe_run_maintenance(branch_id)?;
-        Ok(lsns)
+        self.commit(branch_id, records)
     }
 
     fn maybe_run_maintenance(&mut self, branch_id: BranchId) -> Result<()> {
@@ -301,11 +389,146 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
     use db_core::{AttrVal, MemoryStorageIo, MockClock};
 
     use super::*;
+    use crate::write_queue::WriteQueue;
+
+    /// Memory storage that counts flushes and can make them slow.
+    #[derive(Default)]
+    struct CountingIo {
+        inner: MemoryStorageIo,
+        syncs: AtomicUsize,
+        sync_delay: Duration,
+    }
+
+    impl StorageIo for CountingIo {
+        fn read_all(&self, path: &Path) -> Result<Vec<u8>> {
+            self.inner.read_all(path)
+        }
+        fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<()> {
+            self.inner.write_at(path, offset, data)
+        }
+        fn set_len(&self, path: &Path, len: u64) -> Result<()> {
+            self.inner.set_len(path, len)
+        }
+        fn sync_file(&self, path: &Path) -> Result<()> {
+            thread::sleep(self.sync_delay);
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            self.inner.sync_file(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> Result<()> {
+            self.inner.remove_dir_all(path)
+        }
+        fn remove_file(&self, path: &Path) -> Result<()> {
+            self.inner.remove_file(path)
+        }
+    }
+
+    type CountedService = BloodyDbService<Arc<CountingIo>, Arc<MockClock>>;
+
+    fn counted_service(sync_delay: Duration) -> (Arc<CountingIo>, CountedService) {
+        let io = Arc::new(CountingIo {
+            sync_delay,
+            ..CountingIo::default()
+        });
+        let mut contract = AgentContract::new(4);
+        contract.allowed_tenants = vec![1, 2];
+        let clock = Arc::new(MockClock::new(1_000));
+        let svc = BloodyDbService::open(
+            Arc::clone(&io),
+            clock,
+            PathBuf::from("/counted"),
+            0,
+            contract,
+            64,
+        )
+        .unwrap();
+        (io, svc)
+    }
+
+    fn tenant(tenant_id: u32) -> RequestContext {
+        RequestContext {
+            tenant_id,
+            agent_id: 1,
+            admin_override: false,
+        }
+    }
+
+    fn write(tenant_id: u32, id: u64) -> GroupedPut {
+        GroupedPut {
+            ctx: tenant(tenant_id),
+            branch_id: MAIN_BRANCH_ID,
+            record: sample_rec(id, tenant_id, "grouped", vec![1.0, 0.0, 0.0, 0.0]),
+        }
+    }
+
+    #[test]
+    fn a_batch_and_a_group_each_flush_once_and_answer_each_write() {
+        let (io, mut svc) = counted_service(Duration::ZERO);
+        let syncs = || io.syncs.load(Ordering::SeqCst);
+
+        let before = syncs();
+        let records = (1..=3).map(|id| write(1, id).record).collect();
+        let lsns = svc.put_batch(&tenant(1), MAIN_BRANCH_ID, records).unwrap();
+        assert_eq!(lsns, vec![lsns[0], lsns[0] + 1, lsns[0] + 2]);
+        assert_eq!(syncs() - before, 1);
+
+        let mut wrong_dim = write(2, 11);
+        wrong_dim.record.vector = Some(vec![1.0]);
+        let before = syncs();
+        let results = svc.put_group(vec![
+            write(1, 10),
+            // Another tenant took id 10 a moment ago, and id 1 long ago.
+            write(2, 10),
+            write(1, 10),
+            write(2, 1),
+            wrong_dim,
+            write(2, 12),
+        ]);
+        let ok: Vec<bool> = results.iter().map(Result::is_ok).collect();
+        assert_eq!(ok, [true, false, true, false, false, true]);
+        assert_eq!(syncs() - before, 1);
+        let owner = |id| {
+            let found = svc.collection.shard().get_owned(MAIN_BRANCH_ID, id, None);
+            found.unwrap().map(|r| r.tenant_id)
+        };
+        assert_eq!((owner(10), owner(11), owner(12)), (Some(1), None, Some(2)));
+    }
+
+    #[test]
+    fn concurrent_writers_share_flushes() {
+        let (io, svc) = counted_service(Duration::from_millis(5));
+        let svc = Mutex::new(svc);
+        let queue = WriteQueue::default();
+        let before = io.syncs.load(Ordering::SeqCst);
+
+        let mut lsns: Vec<u64> = thread::scope(|scope| {
+            let writers: Vec<_> = (1..=32)
+                .map(|id| {
+                    let (queue, svc) = (&queue, &svc);
+                    scope.spawn(move || queue.put(svc, write(1, id)).unwrap())
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+
+        lsns.sort_unstable();
+        lsns.dedup();
+        assert_eq!(lsns.len(), 32);
+        assert!(io.syncs.load(Ordering::SeqCst) - before <= 16);
+        // The queue was left without a leader, so a later write still goes through.
+        assert!(queue.put(&svc, write(1, 33)).is_ok());
+    }
 
     fn sample_rec(id: u64, tenant_id: u32, text: &str, vec: Vec<f32>) -> Record {
         let mut rec = Record {

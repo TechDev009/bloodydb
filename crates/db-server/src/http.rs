@@ -39,7 +39,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::contract::RequestContext;
-use crate::service::BloodyDbService;
+use crate::service::{BloodyDbService, GroupedPut};
+use crate::write_queue::WriteQueue;
 use crate::ws::{
     decode_grpc_frame, encode_grpc_frame, encode_ws_close, encode_ws_text, websocket_accept_key,
 };
@@ -141,6 +142,7 @@ struct QueryHitDto {
 pub struct HttpServer<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> {
     listener: TcpListener,
     service: Arc<Mutex<BloodyDbService<S, C>>>,
+    writes: Arc<WriteQueue>,
     token: Option<Arc<str>>,
 }
 
@@ -166,6 +168,7 @@ impl<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> HttpServer<S, C
         Ok(Self {
             listener,
             service: Arc::new(Mutex::new(service)),
+            writes: Arc::default(),
             token,
         })
     }
@@ -187,9 +190,10 @@ impl<S: StorageIo + Clone + 'static, C: Clock + Clone + 'static> HttpServer<S, C
                 continue;
             };
             let svc = Arc::clone(&self.service);
+            let writes = Arc::clone(&self.writes);
             let token = self.token.clone();
             thread::spawn(move || {
-                let _ = handle_connection(stream, &svc, token.as_deref());
+                let _ = handle_connection(stream, &svc, &writes, token.as_deref());
             });
         }
         Ok(())
@@ -308,12 +312,13 @@ fn write_json<W: Write>(
 fn handle_connection<S: StorageIo + Clone, C: Clock + Clone>(
     stream: TcpStream,
     service: &Arc<Mutex<BloodyDbService<S, C>>>,
+    writes: &WriteQueue,
     token: Option<&str>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let reader = stream.try_clone()?;
-    handle_request(reader, stream, service, token)
+    handle_request(reader, stream, service, writes, token)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -373,13 +378,14 @@ pub fn handle_http_stream<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Cl
     stream: W,
     service: &Arc<Mutex<BloodyDbService<S, C>>>,
 ) -> std::io::Result<()> {
-    handle_request(reader, stream, service, None)
+    handle_request(reader, stream, service, &WriteQueue::default(), None)
 }
 
 fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     reader: R,
     mut stream: W,
     service: &Arc<Mutex<BloodyDbService<S, C>>>,
+    writes: &WriteQueue,
     token: Option<&str>,
 ) -> std::io::Result<()> {
     let Some(req) = parse_request(reader)? else {
@@ -426,10 +432,12 @@ fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
                 edges: payload.edges.into(),
                 blob_ref: None,
             };
-            let res = {
-                let mut guard = service.lock().expect("service lock poisoned");
-                guard.put(&ctx, payload.branch_id, rec)
+            let write = GroupedPut {
+                ctx,
+                branch_id: payload.branch_id,
+                record: rec,
             };
+            let res = writes.put(service, write);
             match res {
                 Ok(lsn) => write_json(&mut stream, 200, "OK", &json!({ "lsn": lsn }).to_string()),
                 Err(e) => write_json(
@@ -705,7 +713,9 @@ fn handle_request<R: Read, W: Write, S: StorageIo + Clone, C: Clock + Clone>(
             }
         }
         ("POST", "/v1/flight/ingest") => handle_flight_ingest(&mut stream, &req, &ctx, service),
-        ("POST", "/bloodydb.v1.BloodyDb/Put") => handle_grpc_put(&mut stream, &req, &ctx, service),
+        ("POST", "/bloodydb.v1.BloodyDb/Put") => {
+            handle_grpc_put(&mut stream, &req, &ctx, service, writes)
+        }
         ("POST", "/bloodydb.v1.BloodyDb/Query") => {
             handle_grpc_query(&mut stream, &req, &ctx, service)
         }
@@ -792,6 +802,7 @@ fn handle_grpc_put<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
     req: &HttpRequest,
     ctx: &RequestContext,
     service: &Arc<Mutex<BloodyDbService<S, C>>>,
+    writes: &WriteQueue,
 ) -> std::io::Result<()> {
     let (_compressed, raw_payload) = match decode_grpc_frame(&req.body) {
         Ok(frame) => frame,
@@ -822,10 +833,12 @@ fn handle_grpc_put<W: Write, S: StorageIo + Clone, C: Clock + Clone>(
         edges: payload.edges.into(),
         blob_ref: None,
     };
-    let res = {
-        let mut guard = service.lock().expect("service lock poisoned");
-        guard.put(ctx, payload.branch_id, rec)
+    let write = GroupedPut {
+        ctx: *ctx,
+        branch_id: payload.branch_id,
+        record: rec,
     };
+    let res = writes.put(service, write);
     match res {
         Ok(lsn) => {
             let body = json!({ "lsn": lsn }).to_string();
