@@ -85,17 +85,30 @@ pub fn Database.put_with_blob(
     (sid, lsn, hash)
 }
 
-/// Partitions a batch of records by owning shard and writes each record to its target shard.
+/// Partitions a batch of records by owning shard and writes each shard's share with one flush.
 /// Returns the number of records written.
 pub fn Database.put_batch(
     mut db: Database,
     branch_id: u64,
     move records: Vec<bloodydb.record.Record>,
 ) -> u64 needs { std.sys.Fs } fails { bloodydb.error.DbError } {
-    let count: u64 = 0u64
+    let count = records.len()
+    let groups: Vec<Vec<bloodydb.record.Record>> = Vec.with_capacity(db.shards.len())
+    let s: u64 = 0u64
+    while s < db.shards.len() {
+        groups.push(Vec.new())
+        s = s + 1u64
+    }
     for rec in move records {
-        let _ = db.put(branch_id, move rec)?
-        count = count + 1u64
+        let sid = shard_for_record(rec.id, db.num_shards).to_u64()
+        groups[sid].push(move rec)
+    }
+    let sid: u64 = 0u64
+    for group in move groups {
+        if group.len() > 0u64 {
+            let _ = db.shards[sid].put_batch(branch_id, move group)?
+        }
+        sid = sid + 1u64
     }
     count
 }
