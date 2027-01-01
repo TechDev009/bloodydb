@@ -22,6 +22,20 @@ jobs:
       - run: cargo install cargo-audit --locked
       - run: cargo audit
 
+  js-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --release --locked -p bloodydb
+      - run: npm install
+        working-directory: clients/js
+      - name: Test the client against the server
+        run: BLOODYDB_BIN="$GITHUB_WORKSPACE/target/release/bloodydb" npm test
+        working-directory: clients/js
+
   blood:
     runs-on: ubuntu-latest
     env:

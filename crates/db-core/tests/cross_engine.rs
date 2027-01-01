@@ -96,6 +96,8 @@ fn write_stage(dir: &Path, stage: usize) {
     if stage >= 3 {
         db.put(MAIN_BRANCH_ID, record(5, "five")).unwrap();
     }
+    drop(db);
+    let _ = fs::remove_file(dir.join("LOCK"));
 }
 
 /// `(id, lsn, text)` of every visible record among the workload's ids.
@@ -159,6 +161,8 @@ fn write_branch_stage(dir: &Path, compact: bool) {
             assert_eq!(dir.join(format!("seg_0_{segment}")).exists(), kept);
         }
     }
+    drop(db);
+    let _ = fs::remove_file(dir.join("LOCK"));
 }
 
 /// `(id, lsn, text)` of every record visible on `branch`, checked against the filtered scan too.

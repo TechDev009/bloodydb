@@ -1,6 +1,6 @@
 //! Abstracted clock and storage I/O traits enabling Deterministic Simulation Testing (DST).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,90 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use db_primitives::IndexBacking;
 
 use crate::error::{DbError, Result};
+
+/// Exclusive advisory directory lock (`LOCK` file held with `flock` on Unix).
+///
+/// Released automatically when dropped.
+#[derive(Debug)]
+pub struct DirLock {
+    #[cfg(unix)]
+    file: Option<File>,
+    #[cfg(not(unix))]
+    _file: Option<File>,
+}
+
+impl DirLock {
+    /// No-op lock handle used by in-memory/test backends.
+    #[must_use]
+    pub const fn noop() -> Self {
+        #[cfg(unix)]
+        {
+            Self { file: None }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { _file: None }
+        }
+    }
+
+    /// Acquires an exclusive non-blocking lock on `<dir>/LOCK`.
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lock_path = dir.join("LOCK");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // POSIX/BSD/Linux flock constants: LOCK_EX = 2, LOCK_NB = 4.
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the duration of the call.
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "database directory {} is already locked by another process: {err}",
+                        dir.display()
+                    ),
+                )));
+            }
+            Ok(Self { file: Some(file) })
+        }
+
+        #[cfg(not(unix))]
+        {
+            Ok(Self { _file: Some(file) })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if let Some(ref file) = self.file {
+            use std::os::unix::io::AsRawFd;
+            const LOCK_UN: i32 = 8;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor until `self.file` drops.
+            unsafe {
+                let _ = flock(file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+}
 
 /// Monotonic/wall-clock abstraction for deterministic TTL and time-decay testing.
 pub trait Clock: Send + Sync {
@@ -77,9 +161,30 @@ pub trait StorageIo: Send + Sync {
         let _ = path;
         Ok(())
     }
+
+    /// Atomically replaces `path` with `data`: after a crash the file holds the old or the new
+    /// bytes, never a mix. Returns `false` if the backend cannot do that.
+    fn replace(&self, _path: &Path, _data: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Acquires an exclusive directory lock (`<dir>/LOCK`) to prevent concurrent writers.
+    fn try_lock_dir(&self, _dir: &Path) -> Result<DirLock> {
+        Ok(DirLock::noop())
+    }
+
+    /// Lists direct child entries in `dir` (used for orphan segment directory GC).
+    fn list_dir(&self, _dir: &Path) -> Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    /// Pre-allocates zero-filled space up to `len` bytes for WAL files on OS storage.
+    fn preallocate(&self, _path: &Path, _len: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
-/// Standard OS filesystem backend (Phase 1 default; Linux `io_uring` backend plugs in alongside).
+/// Standard OS filesystem backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsStorageIo;
 
@@ -143,34 +248,130 @@ impl StorageIo for OsStorageIo {
         }
         Ok(())
     }
+
+    fn replace(&self, path: &Path, data: &[u8]) -> Result<bool> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".new");
+        let tmp = PathBuf::from(tmp);
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        // The rename has happened, so a failure to sync the directory is not reported: the
+        // caller must treat the new file as current.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let _ = File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(true)
+    }
+
+    fn try_lock_dir(&self, dir: &Path) -> Result<DirLock> {
+        DirLock::acquire(dir)
+    }
+
+    fn list_dir(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            entries.push(entry?.path());
+        }
+        Ok(entries)
+    }
+
+    fn preallocate(&self, path: &Path, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        // Reserve physical disk extents without altering the logical file size (`st_size`) so
+        // WAL files stay byte-compatible with golden vectors and crash-recovery tail scans.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            const F_PREALLOCATE: i32 = 42;
+            const F_ALLOCATECONTIG: u32 = 0x0000_0002;
+            const F_ALLOCATEALL: u32 = 0x0000_0004;
+            const F_PEOFPOSMODE: i32 = 3;
+            #[repr(C)]
+            struct FStore {
+                fst_flags: u32,
+                fst_posmode: i32,
+                fst_offset: i64,
+                fst_length: i64,
+                fst_bytesalloc: i64,
+            }
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            let mut store = FStore {
+                fst_flags: F_ALLOCATECONTIG | F_ALLOCATEALL,
+                fst_posmode: F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: i64::try_from(len).unwrap_or(i64::MAX),
+                fst_bytesalloc: 0,
+            };
+            // SAFETY: `f.as_raw_fd()` is a valid open descriptor and `store` matches macOS `fstore_t`.
+            let rc = unsafe { fcntl(f.as_raw_fd(), F_PREALLOCATE, &mut store) };
+            if rc != 0 {
+                store.fst_flags = F_ALLOCATEALL;
+                // SAFETY: same valid descriptor and `fstore_t` struct.
+                let _ = unsafe { fcntl(f.as_raw_fd(), F_PREALLOCATE, &mut store) };
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            const FALLOC_FL_KEEP_SIZE: i32 = 1;
+            extern "C" {
+                fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+            }
+            // SAFETY: `f.as_raw_fd()` is a valid open descriptor.
+            let _ = unsafe {
+                fallocate(
+                    f.as_raw_fd(),
+                    FALLOC_FL_KEEP_SIZE,
+                    0,
+                    i64::try_from(len).unwrap_or(i64::MAX),
+                )
+            };
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = f;
+        Ok(())
+    }
 }
 
-/// Configuration for `DirectOsStorageIo` (Linux `O_DIRECT`/`io_uring` path + macOS/Windows fallback).
+/// Configuration for `DirectOsStorageIo` (Linux `O_DIRECT` / macOS `F_NOCACHE` page-cache bypass).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectIoConfig {
-    /// Enable `O_DIRECT` on Linux (automatically falls back to standard `pread`/`mmap` on macOS/Windows).
+    /// Enable `O_DIRECT` on Linux and `F_NOCACHE` on macOS.
     pub use_o_direct: bool,
-    /// Preferred alignment block size in bytes (typically 4096).
+    /// Alignment block size in bytes (must be a power of two, typically 4096).
     pub alignment_bytes: usize,
-    /// Target `io_uring` submission queue depth when running on Linux.
+    /// Target `io_uring` submission queue depth when an `io_uring` driver is wired.
     pub ring_queue_depth: u32,
 }
 
 impl Default for DirectIoConfig {
     fn default() -> Self {
         Self {
-            use_o_direct: cfg!(target_os = "linux"),
+            use_o_direct: cfg!(any(target_os = "linux", target_os = "macos")),
             alignment_bytes: 4096,
             ring_queue_depth: 256,
         }
     }
 }
 
-/// Phase 5 direct-I/O storage backend.
-///
-/// Experimental: does not bypass the page cache yet. Reads use unaligned buffers and `0x4000`
-/// is `O_DIRECT` on x86_64 only, so it falls back to `OsStorageIo`.
-/// On macOS and Windows, uses positional `pread`/`pwrite` + zero-copy `mmap` fallback.
+/// Direct-I/O storage backend using 4 KiB-aligned buffers for `O_DIRECT` on Linux
+/// (architecture-aware flag) and `F_NOCACHE` on macOS, falling back to `OsStorageIo`
+/// when a filesystem does not support direct I/O.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirectOsStorageIo {
     config: DirectIoConfig,
@@ -187,10 +388,49 @@ impl DirectOsStorageIo {
         self.config
     }
 
-    /// Returns whether this build targets Linux `O_DIRECT` + `io_uring`-ready direct I/O.
+    /// Returns whether page-cache-bypassing reads are enabled for this target.
     #[must_use]
     pub const fn direct_io_active(&self) -> bool {
-        cfg!(target_os = "linux") && self.config.use_o_direct
+        cfg!(any(target_os = "linux", target_os = "macos")) && self.config.use_o_direct
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn read_aligned_file(mut f: File, alignment: usize) -> std::io::Result<Vec<u8>> {
+        let align = alignment.max(4096).next_power_of_two();
+        let file_len = usize::try_from(f.metadata()?.len()).unwrap_or(0);
+        if file_len == 0 {
+            return Ok(Vec::new());
+        }
+        let aligned_len = file_len.div_ceil(align) * align;
+        let layout = std::alloc::Layout::from_size_align(aligned_len, align)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: `aligned_len > 0` and `align` is a power of two >= 4096.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `ptr` is valid for `aligned_len` initialized bytes until deallocated below.
+        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, aligned_len) };
+        let mut total = 0usize;
+        let read_res = loop {
+            match f.read(&mut buf[total..]) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    total += n;
+                    if total >= file_len {
+                        break Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        let out = read_res.map(|()| buf[..total.min(file_len)].to_vec());
+        // SAFETY: matches the exact `layout` used in `alloc_zeroed`.
+        unsafe {
+            std::alloc::dealloc(ptr, layout);
+        }
+        out
     }
 }
 
@@ -199,15 +439,34 @@ impl StorageIo for DirectOsStorageIo {
         #[cfg(target_os = "linux")]
         if self.config.use_o_direct {
             use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_arch = "aarch64")]
+            const O_DIRECT: i32 = 0x10000;
+            #[cfg(not(target_arch = "aarch64"))]
             const O_DIRECT: i32 = 0x4000;
-            if let Ok(mut f) = OpenOptions::new()
+            if let Ok(f) = OpenOptions::new()
                 .read(true)
                 .custom_flags(O_DIRECT)
                 .open(path)
             {
-                let mut buf = Vec::new();
-                if f.read_to_end(&mut buf).is_ok() {
-                    return Ok(buf);
+                if let Ok(bytes) = Self::read_aligned_file(f, self.config.alignment_bytes) {
+                    return Ok(bytes);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.config.use_o_direct {
+            use std::os::unix::io::AsRawFd;
+            const F_NOCACHE: i32 = 48;
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            if let Ok(f) = File::open(path) {
+                // SAFETY: `f.as_raw_fd()` is a valid open descriptor; `F_NOCACHE` takes one int arg.
+                unsafe {
+                    let _ = fcntl(f.as_raw_fd(), F_NOCACHE, 1i32);
+                }
+                if let Ok(bytes) = Self::read_aligned_file(f, self.config.alignment_bytes) {
+                    return Ok(bytes);
                 }
             }
         }
@@ -240,6 +499,22 @@ impl StorageIo for DirectOsStorageIo {
 
     fn remove_file(&self, path: &Path) -> Result<()> {
         OsStorageIo.remove_file(path)
+    }
+
+    fn replace(&self, path: &Path, data: &[u8]) -> Result<bool> {
+        OsStorageIo.replace(path, data)
+    }
+
+    fn try_lock_dir(&self, dir: &Path) -> Result<DirLock> {
+        OsStorageIo.try_lock_dir(dir)
+    }
+
+    fn list_dir(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        OsStorageIo.list_dir(dir)
+    }
+
+    fn preallocate(&self, path: &Path, len: u64) -> Result<()> {
+        OsStorageIo.preallocate(path, len)
     }
 }
 
@@ -315,6 +590,27 @@ impl StorageIo for MemoryStorageIo {
         guard.remove(path);
         Ok(())
     }
+
+    fn replace(&self, path: &Path, data: &[u8]) -> Result<bool> {
+        self.files
+            .lock()
+            .expect("memory storage lock poisoned")
+            .insert(path.to_path_buf(), data.to_vec());
+        Ok(true)
+    }
+
+    fn list_dir(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let guard = self.files.lock().expect("memory storage lock poisoned");
+        let mut children = HashSet::new();
+        for key in guard.keys() {
+            if let Ok(rel) = key.strip_prefix(dir) {
+                if let Some(first) = rel.components().next() {
+                    children.insert(dir.join(first.as_os_str()));
+                }
+            }
+        }
+        Ok(children.into_iter().collect())
+    }
 }
 
 impl<T: StorageIo + ?Sized> StorageIo for std::sync::Arc<T> {
@@ -349,10 +645,64 @@ impl<T: StorageIo + ?Sized> StorageIo for std::sync::Arc<T> {
     fn remove_file(&self, path: &Path) -> Result<()> {
         (**self).remove_file(path)
     }
+
+    fn replace(&self, path: &Path, data: &[u8]) -> Result<bool> {
+        (**self).replace(path, data)
+    }
+
+    fn try_lock_dir(&self, dir: &Path) -> Result<DirLock> {
+        (**self).try_lock_dir(dir)
+    }
+
+    fn list_dir(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        (**self).list_dir(dir)
+    }
+
+    fn preallocate(&self, path: &Path, len: u64) -> Result<()> {
+        (**self).preallocate(path, len)
+    }
 }
 
 impl<T: Clock + ?Sized> Clock for std::sync::Arc<T> {
     fn now_ns(&self) -> u64 {
         (**self).now_ns()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_lock_prevents_concurrent_open_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "bloodydb_lock_test_{}_{}",
+            std::process::id(),
+            SystemClock.now_ns()
+        ));
+        let lock1 = DirLock::acquire(&dir).expect("first lock succeeds");
+        let err = DirLock::acquire(&dir).expect_err("second lock must fail");
+        assert!(matches!(err, DbError::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        drop(lock1);
+        let lock2 = DirLock::acquire(&dir).expect("lock succeeds after drop");
+        drop(lock2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_os_storage_reads_exact_bytes_with_aligned_buffer() {
+        let dir = std::env::temp_dir().join(format!(
+            "bloodydb_direct_io_test_{}_{}",
+            std::process::id(),
+            SystemClock.now_ns()
+        ));
+        let path = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let dio = DirectOsStorageIo::new(DirectIoConfig::default());
+        dio.write_at(&path, 0, &payload).unwrap();
+        dio.sync_file(&path).unwrap();
+        let read_back = dio.read_all(&path).unwrap();
+        assert_eq!(read_back, payload);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,10 +11,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.91"
+repository = "https://github.com/TechDev009/bloodydb"
+homepage = "https://techdev009.github.io/bloodydb/"
+readme = "README.md"
+keywords = ["agent-memory", "vector-database", "hybrid-search", "llm", "embedded"]
+categories = ["database-implementations"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -24,6 +29,13 @@ all = { level = "deny", priority = -1 }
 perf = { level = "deny", priority = -1 }
 
 [workspace.dependencies]
+# Published as bloodydb-*; the keys keep the `db_*` names the code imports.
+db-primitives = { package = "bloodydb-primitives", path = "crates/db-primitives", version = "0.2.0" }
+db-core = { package = "bloodydb-core", path = "crates/db-core", version = "0.2.0" }
+db-index = { package = "bloodydb-index", path = "crates/db-index", version = "0.2.0" }
+db-query = { package = "bloodydb-query", path = "crates/db-query", version = "0.2.0" }
+db-realtime = { package = "bloodydb-realtime", path = "crates/db-realtime", version = "0.2.0" }
+db-server = { package = "bloodydb-server", path = "crates/db-server", version = "0.2.0" }
 fcg-primitives = "0.14"
 blake3 = { version = "1.8", features = ["rayon"] }
 crc32fast = "1.4"

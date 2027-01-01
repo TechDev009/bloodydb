@@ -1,0 +1,32 @@
+{
+  "name": "bloodydb",
+  "version": "0.2.0",
+  "description": "Client for the BloodyDB server, an embeddable database for AI agent memory",
+  "keywords": ["bloodydb", "agent-memory", "vector-database", "hybrid-search", "llm"],
+  "license": "MIT",
+  "homepage": "https://techdev009.github.io/bloodydb/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TechDev009/bloodydb.git",
+    "directory": "clients/js"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.0"
+  }
+}

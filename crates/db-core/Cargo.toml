@@ -1,15 +1,23 @@
 [package]
-name = "db-core"
+name = "bloodydb-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Core storage engine: abstracted I/O, CRC-checked group-commit WAL, MVCC records, and branching."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "BloodyDB storage engine: write-ahead log, MVCC records, segments and branches."
+
+[lib]
+name = "db_core"
 
 [dependencies]
 rayon.workspace = true
-db-index = { path = "../db-index" }
-db-primitives = { path = "../db-primitives" }
+db-index.workspace = true
+db-primitives.workspace = true
 postcard.workspace = true
 serde.workspace = true
 smallvec.workspace = true

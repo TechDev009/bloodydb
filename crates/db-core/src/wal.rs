@@ -15,6 +15,8 @@ pub const WAL_HEADER_LEN: usize = 64;
 pub const WAL_HEADER_PADDED_LEN: usize = 4_096;
 pub const WAL_FRAME_HEADER_LEN: usize = 32;
 pub const MAX_WAL_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Disk space reserved for a new WAL file without changing its length.
+pub const WAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -213,6 +215,7 @@ impl<S: StorageIo> WalWriter<S> {
     pub fn create(io: S, path: PathBuf, header: WalFileHeader) -> Result<Self> {
         let encoded_hdr = header.encode_padded_4k();
         io.write_at(&path, 0, &encoded_hdr)?;
+        io.preallocate(&path, WAL_PREALLOC_BYTES)?;
         io.sync_file(&path)?;
         Ok(Self {
             io,

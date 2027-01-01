@@ -141,6 +141,44 @@ pub fn route_shard_id(tenant_id: u32, agent_id: u32, shard_count: usize) -> usiz
     (h as usize) % shard_count.max(1)
 }
 
+/// Best-effort OS thread affinity / scheduling priority hint for thread-per-core shards.
+fn pin_current_thread_to_core(shard_idx: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let cpus = thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let core = shard_idx % cpus.max(1);
+        if core < 1024 {
+            let mut mask = [0u64; 16];
+            mask[core / 64] |= 1u64 << (core % 64);
+            extern "C" {
+                fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+            }
+            // SAFETY: `pid = 0` targets the calling thread and `mask` is 128 bytes (`cpu_set_t`).
+            unsafe {
+                let _ = sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = shard_idx;
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: `pthread_set_qos_class_self_np` applies to the calling thread with no pointers.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = shard_idx;
+    }
+}
+
 /// Multi-shard thread-per-core router using lock-free SPSC queues and scatter-gather hybrid merge.
 pub struct MultiShardRouter {
     shards: Vec<ShardHandle>,
@@ -183,6 +221,7 @@ impl MultiShardRouter {
             let worker = thread::Builder::new()
                 .name(format!("bloodydb-shard-{shard_idx}"))
                 .spawn(move || {
+                    pin_current_thread_to_core(shard_idx);
                     let mut idle_spins = 0u32;
                     loop {
                         if let Some(cmd) = worker_ring.try_pop() {

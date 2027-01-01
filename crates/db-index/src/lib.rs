@@ -1,10 +1,12 @@
 //! Filtered HNSW/DiskANN vector indexing, 64-byte aligned SIMD quantization, and BM25/CSR indexes.
 //! See `docs/VECTOR_INDEX.md` for the full specification.
 
+pub mod diskann;
 pub mod hnsw;
 pub mod quant;
 pub mod simd;
 
+pub use diskann::{DiskAnnConfig, DiskAnnDiskReader, DiskAnnIndex, DISKANN_MAGIC};
 pub use hnsw::{
     SearchRegime, SearchResult, VectorIndex, ACORN_SELECTIVITY_THRESHOLD, EXACT_SIMD_SCAN_THRESHOLD,
 };

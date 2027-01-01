@@ -1,10 +1,18 @@
 [package]
-name = "db-primitives"
+name = "bloodydb-primitives"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Shared storage, hashing, byte-codec, and token-budgeting primitives (backed by fcg-primitives)."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Byte codecs, checksums, mmap and token budgeting for BloodyDB."
+
+[lib]
+name = "db_primitives"
 
 [dependencies]
 blake3.workspace = true

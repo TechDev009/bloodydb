@@ -1,15 +1,23 @@
 [package]
-name = "db-server"
+name = "bloodydb-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Networked gRPC, Apache Arrow Flight, and WebSocket server for BloodyDB."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "BloodyDB embedded service and HTTP server with SSE and WebSocket change streams."
+
+[lib]
+name = "db_server"
 
 [dependencies]
-db-core = { path = "../db-core" }
-db-query = { path = "../db-query" }
-db-realtime = { path = "../db-realtime" }
+db-core.workspace = true
+db-query.workspace = true
+db-realtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

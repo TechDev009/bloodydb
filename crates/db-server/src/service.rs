@@ -1,7 +1,7 @@
 //! Unified BloodyDB service facade combining storage, hybrid query, CDC pub/sub, and RLS.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use db_core::{
     branch_flags, BranchId, BranchPolicy, Clock, CompactionReport, DbError, Record, Result,
@@ -45,6 +45,29 @@ pub struct BloodyDbService<S: StorageIo + Clone, C: Clock> {
     contract: AgentContract,
     clock: C,
     auto_maintenance: AutoMaintenanceConfig,
+    /// Tenant that created each branch, saved in `owners_path` so it survives a restart.
+    branch_owners: HashMap<BranchId, u32>,
+    owners_path: PathBuf,
+    io: S,
+}
+
+/// Reads the `<branch_id> <tenant_id>` lines written by `save_owners`.
+fn load_owners<S: StorageIo>(io: &S, path: &Path) -> Result<HashMap<BranchId, u32>> {
+    if !io.exists(path) {
+        return Ok(HashMap::new());
+    }
+    let bad = || DbError::Codec(format!("corrupt branch owner file {}", path.display()));
+    String::from_utf8(io.read_all(path)?)
+        .map_err(|_| bad())?
+        .lines()
+        .map(|line| {
+            let (branch, tenant) = line.split_once(' ').ok_or_else(bad)?;
+            Ok((
+                branch.parse().map_err(|_| bad())?,
+                tenant.parse().map_err(|_| bad())?,
+            ))
+        })
+        .collect()
 }
 
 impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
@@ -72,20 +95,26 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
             tombstone_retention_ns: 86_400_000_000_000,
             flags,
         };
+        let owners_path = root.join(format!("shard_{shard_id}_owners"));
         let collection = HybridCollection::open(
-            io,
+            io.clone(),
             clock.clone(),
             root,
             shard_id,
             main_policy,
             contract.vector_dim,
         )?;
+        // Read after the engine holds the directory lock.
+        let branch_owners = load_owners(&io, &owners_path)?;
         Ok(Self {
             collection,
             broker: SubscriptionBroker::new(cdc_ring_capacity),
             contract,
             clock,
             auto_maintenance: AutoMaintenanceConfig::default(),
+            branch_owners,
+            owners_path,
+            io,
         })
     }
 
@@ -338,30 +367,94 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
         self.collection.query(&query)
     }
 
-    /// Creates an instant O(1) zero-copy MVCC branch.
+    fn save_owners(&self) -> Result<()> {
+        let mut rows: Vec<String> = self
+            .branch_owners
+            .iter()
+            .map(|(branch, tenant)| format!("{branch} {tenant}\n"))
+            .collect();
+        rows.sort_unstable();
+        // A backend without atomic replace keeps ownership in memory: after a restart only an
+        // admin can manage the branch.
+        self.io
+            .replace(&self.owners_path, rows.concat().as_bytes())?;
+        Ok(())
+    }
+
+    fn authorize_branch_op(
+        &self,
+        ctx: &RequestContext,
+        branch_id: BranchId,
+        op: &str,
+    ) -> Result<()> {
+        self.contract.validate_tenant(ctx).map_err(DbError::Codec)?;
+        if branch_id != MAIN_BRANCH_ID
+            && !ctx.admin_override
+            && self.branch_owners.get(&branch_id) != Some(&ctx.tenant_id)
+        {
+            return Err(DbError::Codec(format!(
+                "RLS violation: tenant {} cannot {op} branch {branch_id}",
+                ctx.tenant_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates an instant O(1) zero-copy MVCC branch owned by `ctx.tenant_id`.
     pub fn create_branch(
         &mut self,
+        ctx: &RequestContext,
         parent_branch_id: BranchId,
         expires_at_ns: u64,
         protected_prod: bool,
     ) -> Result<BranchId> {
-        self.collection
-            .shard_mut()
-            .create_branch(parent_branch_id, expires_at_ns, protected_prod)
+        self.authorize_branch_op(ctx, parent_branch_id, "fork")?;
+        if protected_prod && !ctx.admin_override {
+            return Err(DbError::Codec(
+                "protected_prod branches require admin privileges".to_string(),
+            ));
+        }
+        let bid = self.collection.shard_mut().create_branch(
+            parent_branch_id,
+            expires_at_ns,
+            protected_prod,
+        )?;
+        self.branch_owners.insert(bid, ctx.tenant_id);
+        if let Err(e) = self.save_owners() {
+            self.branch_owners.remove(&bid);
+            let _ = self.collection.shard_mut().drop_branch(bid);
+            return Err(e);
+        }
+        Ok(bid)
     }
 
-    /// Drops a non-`main` child branch and runs branch-aware union GC.
-    pub fn drop_branch(&mut self, branch_id: BranchId) -> Result<Vec<u64>> {
-        self.collection.shard_mut().drop_branch(branch_id)
+    /// Drops a non-`main` child branch owned by `ctx.tenant_id` (or any non-`main` branch as admin).
+    pub fn drop_branch(&mut self, ctx: &RequestContext, branch_id: BranchId) -> Result<Vec<u64>> {
+        self.authorize_branch_op(ctx, branch_id, "drop")?;
+        let unlinked = self.collection.shard_mut().drop_branch(branch_id)?;
+        self.branch_owners.remove(&branch_id);
+        // The branch is gone and its id is never reused, so a stale row is harmless.
+        let _ = self.save_owners();
+        Ok(unlinked)
     }
 
     /// Flushes `branch_id`'s active memtable into an immutable Segment Bundle.
-    pub fn flush(&mut self, branch_id: BranchId) -> Result<Option<SegmentRef>> {
+    pub fn flush(
+        &mut self,
+        ctx: &RequestContext,
+        branch_id: BranchId,
+    ) -> Result<Option<SegmentRef>> {
+        self.authorize_branch_op(ctx, branch_id, "flush")?;
         self.collection.shard_mut().flush_memtable(branch_id)
     }
 
     /// Compacts L0 segments on `branch_id` into an L1 Segment Bundle with branch-aware union GC.
-    pub fn compact(&mut self, branch_id: BranchId) -> Result<Option<CompactionReport>> {
+    pub fn compact(
+        &mut self,
+        ctx: &RequestContext,
+        branch_id: BranchId,
+    ) -> Result<Option<CompactionReport>> {
+        self.authorize_branch_op(ctx, branch_id, "compact")?;
         self.collection.shard_mut().compact_l0_to_l1(branch_id)
     }
 
@@ -376,6 +469,15 @@ impl<S: StorageIo + Clone, C: Clock + Clone> BloodyDbService<S, C> {
             .enforce_subscription_rls(ctx, &mut filter)
             .map_err(DbError::Codec)?;
         Ok(self.broker.subscribe(filter, from_lsn))
+    }
+
+    /// Unregisters a CDC subscription so disconnected streams do not leak broker entries.
+    pub fn unsubscribe(&mut self, sub_id: SubscriptionId) -> bool {
+        self.broker.unsubscribe(sub_id)
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.broker.subscriber_count()
     }
 
     pub fn poll_subscription(
@@ -611,8 +713,18 @@ mod tests {
         assert_eq!(batch.events[0].record_id, 1);
 
         // Flush succeeds and persists a segment.
-        let seg = svc.flush(MAIN_BRANCH_ID).unwrap().expect("segment flushed");
+        let seg = svc
+            .flush(&t1, MAIN_BRANCH_ID)
+            .unwrap()
+            .expect("segment flushed");
         assert_eq!(seg.record_count, 2);
+
+        // Tenant 2 cannot drop, flush, or compact a branch created by tenant 1.
+        let b1 = svc.create_branch(&t1, MAIN_BRANCH_ID, 0, false).unwrap();
+        assert!(svc.drop_branch(&t2, b1).is_err());
+        assert!(svc.flush(&t2, b1).is_err());
+        assert!(svc.compact(&t2, b1).is_err());
+        assert!(svc.drop_branch(&t1, b1).is_ok());
     }
 
     #[test]
@@ -642,12 +754,12 @@ mod tests {
             assert!(svc.put(&t2, MAIN_BRANCH_ID, mine(2)).is_err());
             assert!(svc.put_batch(&t2, MAIN_BRANCH_ID, vec![mine(2)]).is_err());
             assert!(svc.delete(&t2, MAIN_BRANCH_ID, 1, 0).is_err());
-            svc.flush(MAIN_BRANCH_ID).unwrap();
+            svc.flush(&t1, MAIN_BRANCH_ID).unwrap();
         }
 
         // Once the owner deletes it, the id is free again, even across segments.
         svc.delete(&t1, MAIN_BRANCH_ID, 1, 0).unwrap();
-        svc.flush(MAIN_BRANCH_ID).unwrap();
+        svc.flush(&t1, MAIN_BRANCH_ID).unwrap();
         svc.put(&t2, MAIN_BRANCH_ID, mine(2)).unwrap();
 
         let short = sample_rec(2, 2, "bad dim", vec![1.0]);

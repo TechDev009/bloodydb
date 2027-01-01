@@ -21,7 +21,7 @@ This specification defines the exact byte-level layouts, alignment rules, checks
 
 ## 2. WAL Format (`wal_<shard_id>_b<branch_id>_<seq>.log`)
 
-WAL files grow as frames are appended. Pre-allocating them (64 MiB, `fallocate` / `ftruncate`) is part of the design and not implemented.
+WAL files grow as frames are appended. The Rust engine reserves 4 MiB of disk space for a new file without changing its length.
 
 ### 2.1 WAL File Header (64 bytes, zero-padded to 4,096 bytes)
 
@@ -183,7 +183,7 @@ Flat forward/reverse Compressed Sparse Row adjacency arrays (evolution of `fcg`'
 
 ## 4. `MANIFEST` & Crash Recovery State Machine
 
-Each branch has one `MANIFEST`, `shard_<shard_id>_branch_<branch_id>.manifest`: an append-only CRC32-framed log. Compacting it at 4 MiB is part of the design and not implemented.
+Each branch has one `MANIFEST`, `shard_<shard_id>_branch_<branch_id>.manifest`: an append-only CRC32-framed log. The Rust engine compacts it at 4 MiB by writing `<name>.new` and renaming it over the log. Blood does not compact it.
 
 A branch ID is never reissued: the next one is above every `AddBranch` in `main`'s log, dropped branches included, because a dropped branch can leave WAL files behind. Compaction of that log must keep the high-water mark.
 
@@ -199,9 +199,9 @@ A branch ID is never reissued: the next one is above every `AddBranch` in `main`
 
 ### Per-Shard Recovery Sequence
 
-1. **Acquire `LOCK` (`flock`):** Not implemented. Do not open one directory from two processes.
+1. **Acquire `LOCK` (`flock`):** Rust engine on Unix only. Blood takes no lock, so do not open one directory from two processes.
 2. **Replay `MANIFEST`:** Scan frames until EOF or first invalid CRC32 (truncating any torn tail). Reconstruct `active_segments`, `checkpoint_lsn` and the current WAL sequence.
-3. **GC Orphans:** Not implemented. Unreferenced `seg_*` directories are left in place and overwritten if their ID is reused.
+3. **GC Orphans:** Never automatic. Unreferenced `seg_*` directories are left in place and overwritten if their ID is reused; `ShardEngine::gc_orphan_segments` removes them on request.
 4. **Validate Active Segments:** Open every referenced `segment.meta` (verify `meta_crc32`) and its companion files, and validate magic bytes and digests.
 5. **Replay WAL Tail (`lsn > checkpoint_lsn`):**
    - Start at the `file_seq` of the last `WalRotate` (1 if none). Follow `file_seq + 1` for as long as that file holds at least one CRC-valid frame; a header-only file left by an interrupted flush is ignored.
@@ -253,6 +253,6 @@ Following the 80-byte header are the `MANIFEST` records from Section 4: the bran
 
 1. **Layered MVCC Lookup:** Reading `record_id` on branch `B` searches `B`'s memtable, then `B`'s own segments, then walks up `parent_branch_id` with the snapshot clamped to `B.fork_lsn`. A hit in a pinned segment does not end the walk: it competes by LSN with what the ancestors hold, because a parent compaction may have replaced the pinned version. A tombstone in `B` shadows any older parent record without modifying parent files.
 2. **Versions Within a Segment:** A segment may hold several versions of one `record_id`, ordered by `lsn` descending. Readers take the highest `lsn <= snapshot_lsn`.
-3. **Union-Based Segment GC:** After compaction or branch drop, a `seg_*` directory may only be unlinked if its `segment_id` is in no registered branch's `active_segments` or `pinned_segments`. Expired branches count, because they are still opened. Both engines unlink superseded folders at the end of compaction.
+3. **Union-Based Segment GC:** After compaction or branch drop, a `seg_*` directory may only be unlinked if its `segment_id` is in no registered branch's `active_segments` or `pinned_segments`. An expired branch counts until it is reclaimed. The Rust engine reclaims it on open and compaction once it has no child branch. Both engines unlink superseded folders at the end of compaction.
 4. **Tombstone Purge:** Pins keep child snapshots intact, so a compaction only has to protect the branch it rewrites. On a child branch, a tombstone or expired row stays as a tombstone, since dropping it would expose the parent's version. On `main`, the Rust engine merges all active segments and drops both. The Blood engine merges L0 only, and keeps a tombstone while an older L1 segment exists, while it is younger than `tombstone_retention_ns`, or while a live child's `fork_lsn` needs the history under it.
 5. **Destructive Guard Enforcement:** On any branch with `flags & PROTECTED_PROD != 0` and `flags & ALLOW_DESTRUCTIVE == 0`, the shard rejects `DropNamespace`, `Truncate`, `ForceCompactPurge`, and TTL-shortening frames at WAL ingress before writing to disk.

@@ -1,4 +1,4 @@
-//! BloodyDB CLI (`bloodydb`): contract inspection, end-to-end demo, and micro-benchmarks.
+//! BloodyDB CLI (`bloodydb`): contract inspection, skills sync, end-to-end demo, and micro-benchmarks.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use db_index::{SimdKernels, VectorIndex};
 use db_primitives::roaring::RoaringBitmap;
 use db_query::HybridQuery;
 use db_realtime::SubscriptionFilter;
-use db_server::{AgentContract, BloodyDbService, RequestContext};
+use db_server::{AgentContract, AuthConfig, BloodyDbService, RequestContext, ServerLimits};
 
 fn run_demo() {
     let io = Arc::new(MemoryStorageIo::new());
@@ -46,7 +46,7 @@ fn run_demo() {
 
     let lsn = svc.put(&ctx, MAIN_BRANCH_ID, rec).expect("put");
     let scratch = svc
-        .create_branch(MAIN_BRANCH_ID, 0, false)
+        .create_branch(&ctx, MAIN_BRANCH_ID, 0, false)
         .expect("create_branch");
 
     let mut q = HybridQuery::new(scratch, 5);
@@ -56,7 +56,7 @@ fn run_demo() {
 
     let resp = svc.query(&ctx, q).expect("query");
     let cdc = svc.poll_subscription(sub, 10).expect("poll");
-    let seg = svc.flush(MAIN_BRANCH_ID).expect("flush");
+    let seg = svc.flush(&ctx, MAIN_BRANCH_ID).expect("flush");
 
     println!("bloodydb {} demo ok", env!("CARGO_PKG_VERSION"));
     println!("  committed_lsn : {lsn}");
@@ -226,12 +226,12 @@ fn run_bench() {
         rec.attrs.push((1, AttrVal::Str("memory".into())));
         os_svc.put(&ctx, MAIN_BRANCH_ID, rec).expect("put");
         if id == n_rec / 2 || id == n_rec {
-            os_svc.flush(MAIN_BRANCH_ID).expect("flush");
+            os_svc.flush(&ctx, MAIN_BRANCH_ID).expect("flush");
         }
     }
     let t_cmp = Instant::now();
     let cmp_report = os_svc
-        .compact(MAIN_BRANCH_ID)
+        .compact(&ctx, MAIN_BRANCH_ID)
         .expect("compact")
         .expect("L1 report");
     let cmp_ms = t_cmp.elapsed().as_secs_f64() * 1_000.0;
@@ -294,8 +294,23 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         }
     }
 
-    // Env, not a flag, so the secret never shows up in process listings.
-    let token = std::env::var("BLOODYDB_TOKEN").ok();
+    // Credentials and limits come from env so secrets never show up in process listings.
+    let auth = AuthConfig::from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let mut limits = ServerLimits::default();
+    if let Ok(v) = std::env::var("BLOODYDB_MAX_CONNECTIONS") {
+        if let Ok(n) = v.parse() {
+            limits.max_connections = n;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOODYDB_RATE_LIMIT") {
+        if let Ok(n) = v.parse() {
+            limits.max_requests_per_sec_per_tenant = n;
+        }
+    }
+
     let contract = AgentContract::new(dim);
     let svc = BloodyDbService::open(
         db_core::OsStorageIo,
@@ -307,10 +322,11 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
     )
     .expect("open BloodyDB service");
 
-    let server = db_server::HttpServer::bind_with_token(&addr, svc, token).unwrap_or_else(|e| {
-        eprintln!("cannot listen on {addr}: {e} (set BLOODYDB_TOKEN)");
-        std::process::exit(1);
-    });
+    let server =
+        db_server::HttpServer::bind_with_config(&addr, svc, auth, limits).unwrap_or_else(|e| {
+            eprintln!("cannot listen on {addr}: {e} (set BLOODYDB_ADMIN_TOKEN or BLOODYDB_KEYS)");
+            std::process::exit(1);
+        });
     let bound = server.local_addr().expect("local_addr");
     println!(
         "bloodydb {} listening on http://{bound} (data_dir={}, vector_dim={dim})",
@@ -318,6 +334,349 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         data_dir.display()
     );
     server.serve_forever().expect("serve HTTP");
+}
+
+fn render_skill_md(version: &str) -> String {
+    format!(
+        "---\n\
+name: bloodydb\n\
+description: Query, store, branch, and stream AI agent memory with BloodyDB v{version}.\n\
+---\n\n\
+# BloodyDB Agent Skill (v{version})\n\n\
+Use BloodyDB for persistent, tenant-isolated hybrid memory (BM25 + vector + graph + MVCC branches).\n\n\
+## Endpoints\n\
+- `GET /health` - liveness probe.\n\
+- `GET /v1/contract` - inspect vector dimension, indexed attributes, RLS rules, and protected branches.\n\
+- `POST /v1/records` - insert or update a memory record.\n\
+- `POST /v1/flight/ingest` - batch-ingest records with a single WAL fsync.\n\
+- `POST /v1/query` - hybrid BM25 + vector + recency + token-budget search.\n\
+- `POST /v1/branches` / `DELETE /v1/branches/<id>` - O(1) copy-on-write MVCC branches.\n\
+- `GET /v1/cdc/stream` and `GET /v1/ws` - live SSE and WebSocket change streams.\n\n\
+## Safety Rules\n\
+- Authenticate with `Authorization: Bearer <token>` using an agent-scoped key (`BLOODYDB_KEYS`).\n\
+- Never mutate protected branches (`main` / `branch_id=0`) destructively without an admin token.\n\
+- Use scratch branches for risky experiments and drop them when done.\n"
+    )
+}
+
+fn run_skills(mut args: impl Iterator<Item = String>) {
+    match args.next().as_deref() {
+        Some("sync") => {
+            let mut dir = PathBuf::from(".");
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--dir" => {
+                        if let Some(v) = args.next() {
+                            dir = PathBuf::from(v);
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown skills sync flag: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                eprintln!("failed to create {}: {e}", dir.display());
+                std::process::exit(1);
+            }
+            let target = dir.join("SKILL.md");
+            let body = render_skill_md(env!("CARGO_PKG_VERSION"));
+            if let Err(e) = std::fs::write(&target, body) {
+                eprintln!("failed to write {}: {e}", target.display());
+                std::process::exit(1);
+            }
+            println!("synced {}", target.display());
+        }
+        _ => {
+            eprintln!("Usage: bloodydb skills sync [--dir PATH]");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn load_embeddings_file(
+    path: &std::path::Path,
+    limit: usize,
+) -> std::io::Result<(usize, Vec<Vec<f32>>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw = std::fs::read(path)?;
+    match ext.as_str() {
+        // ANN-Benchmarks .fvecs: repeated [u32 dim_le][f32; dim]
+        "fvecs" => {
+            let mut pos = 0usize;
+            let mut dim = 0usize;
+            let mut out = Vec::new();
+            while pos + 4 <= raw.len() && out.len() < limit {
+                let d = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if dim == 0 {
+                    dim = d;
+                } else if d != dim {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "inconsistent vector dimension in .fvecs",
+                    ));
+                }
+                let bytes_len = d * 4;
+                if pos + bytes_len > raw.len() {
+                    break;
+                }
+                let mut v = Vec::with_capacity(d);
+                for chunk in raw[pos..pos + bytes_len].as_chunks::<4>().0 {
+                    v.push(f32::from_le_bytes(*chunk));
+                }
+                pos += bytes_len;
+                out.push(v);
+            }
+            Ok((dim, out))
+        }
+        // Big-ANN .fbin: [u32 count_le][u32 dim_le][f32; count * dim]
+        "fbin" => {
+            if raw.len() < 8 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated .fbin header",
+                ));
+            }
+            let total = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+            let dim = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let take = total.min(limit);
+            let mut pos = 8usize;
+            let mut out = Vec::with_capacity(take);
+            for _ in 0..take {
+                let bytes_len = dim * 4;
+                if pos + bytes_len > raw.len() {
+                    break;
+                }
+                let mut v = Vec::with_capacity(dim);
+                for chunk in raw[pos..pos + bytes_len].as_chunks::<4>().0 {
+                    v.push(f32::from_le_bytes(*chunk));
+                }
+                pos += bytes_len;
+                out.push(v);
+            }
+            Ok((dim, out))
+        }
+        // JSONL: one JSON object per line containing `"vector": [f32, ...]`
+        _ => {
+            let text = std::str::from_utf8(&raw).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("utf8 error: {e}"))
+            })?;
+            let mut dim = 0usize;
+            let mut out = Vec::new();
+            for line in text.lines() {
+                if out.len() >= limit {
+                    break;
+                }
+                let Some(key_pos) = line.find("\"vector\"") else {
+                    continue;
+                };
+                let after_key = &line[key_pos + 8..];
+                let Some(open) = after_key.find('[') else {
+                    continue;
+                };
+                let after_open = &after_key[open + 1..];
+                let Some(close) = after_open.find(']') else {
+                    continue;
+                };
+                let v: Vec<f32> = after_open[..close]
+                    .split(',')
+                    .filter_map(|tok| tok.trim().parse::<f32>().ok())
+                    .collect();
+                if v.is_empty() {
+                    continue;
+                }
+                if dim == 0 {
+                    dim = v.len();
+                } else if v.len() != dim {
+                    continue;
+                }
+                out.push(v);
+            }
+            Ok((dim, out))
+        }
+    }
+}
+
+fn run_bench_recall(mut args: impl Iterator<Item = String>) {
+    let mut dataset: Option<PathBuf> = None;
+    let mut count = 5_000usize;
+    let mut dim = 32usize;
+    let mut queries = 30usize;
+    let mut ef_base = 64usize;
+
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--dataset" => {
+                if let Some(v) = args.next() {
+                    dataset = Some(PathBuf::from(v));
+                }
+            }
+            "--count" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    count = v;
+                }
+            }
+            "--dim" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    dim = v;
+                }
+            }
+            "--queries" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    queries = v;
+                }
+            }
+            "--ef-base" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    ef_base = v;
+                }
+            }
+            other => {
+                eprintln!("unknown bench-recall flag: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let (actual_dim, vectors) = if let Some(path) = dataset.as_deref() {
+        let (d, vecs) = load_embeddings_file(path, count).unwrap_or_else(|e| {
+            eprintln!("failed to load dataset {}: {e}", path.display());
+            std::process::exit(1);
+        });
+        println!(
+            "loaded {} real embeddings (dim={d}) from {}",
+            vecs.len(),
+            path.display()
+        );
+        (d, vecs)
+    } else {
+        let vecs: Vec<Vec<f32>> = (0..count)
+            .map(|i| normalized_vec(i as u64 + 1, dim))
+            .collect();
+        println!(
+            "generated {} synthetic unit vectors (dim={dim})",
+            vecs.len()
+        );
+        (dim, vecs)
+    };
+
+    if vectors.len() < 10 || actual_dim == 0 {
+        eprintln!("need at least 10 non-empty vectors for Recall@10 benchmark");
+        std::process::exit(1);
+    }
+
+    let n = vectors.len();
+    let io = Arc::new(MemoryStorageIo::new());
+    let clock = Arc::new(MockClock::new(100_000));
+    let mut svc = BloodyDbService::open(
+        io,
+        clock,
+        PathBuf::from("/bench_recall"),
+        0,
+        AgentContract::new(actual_dim),
+        64,
+    )
+    .expect("open bench-recall service");
+    let ctx = RequestContext {
+        tenant_id: 1,
+        agent_id: 1,
+        admin_override: true,
+    };
+
+    for (i, v) in vectors.iter().enumerate() {
+        let bucket = (i % 100) as u32;
+        let rec = Record {
+            id: (i + 1) as u64,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: 1,
+            session_id: 1,
+            created_at_ns: 100_000 + i as u64,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: vec![
+                (1, AttrVal::Str(if bucket == 0 { "s1" } else { "o" }.into())),
+                (
+                    2,
+                    AttrVal::Str(if bucket < 10 { "s10" } else { "o" }.into()),
+                ),
+                (
+                    3,
+                    AttrVal::Str(if bucket < 50 { "s50" } else { "o" }.into()),
+                ),
+            ]
+            .into(),
+            text: None,
+            vector: Some(v.clone()),
+            edges: Default::default(),
+            blob_ref: None,
+        };
+        svc.put(&ctx, MAIN_BRANCH_ID, rec).expect("put");
+    }
+
+    // Measure first-search latency over unflushed memtable.
+    let q0_vec = normalized_vec(777_777, actual_dim);
+    let mut q0 = HybridQuery::new(MAIN_BRANCH_ID, 10);
+    q0.vector_query = Some(q0_vec);
+    q0.ef_base = ef_base;
+    let t_first = Instant::now();
+    let _ = svc.query(&ctx, q0).expect("first query");
+    println!(
+        "  first unflushed search (N={n}, dim={actual_dim}): {:.2} ms",
+        t_first.elapsed().as_secs_f64() * 1_000.0
+    );
+
+    svc.flush(&ctx, MAIN_BRANCH_ID).expect("flush");
+
+    let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+    for (label, attr_key, attr_val, limit) in [
+        ("1%", 1u32, "s1", 1usize),
+        ("10%", 2u32, "s10", 10usize),
+        ("50%", 3u32, "s50", 50usize),
+    ] {
+        let mut lats_us = Vec::with_capacity(queries);
+        let mut recall_sum = 0.0f64;
+        for qi in 0..queries {
+            let qv = normalized_vec(900_000 + qi as u64, actual_dim);
+            let mut exact: Vec<(u64, f32)> = vectors
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| idx % 100 < limit)
+                .map(|(idx, v)| ((idx + 1) as u64, dot(&qv, v)))
+                .collect();
+            exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let truth: std::collections::HashSet<u64> =
+                exact.iter().take(10).map(|(id, _)| *id).collect();
+
+            let mut q = HybridQuery::new(MAIN_BRANCH_ID, 10);
+            q.filter.tenant_id = Some(1);
+            q.filter
+                .attrs
+                .push((attr_key, AttrVal::Str(attr_val.into())));
+            q.vector_query = Some(qv);
+            q.ef_base = ef_base;
+
+            let t0 = Instant::now();
+            let resp = svc.query(&ctx, q).expect("query");
+            lats_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            let got: std::collections::HashSet<u64> =
+                resp.hits.iter().map(|h| h.record.id).collect();
+            recall_sum += got.intersection(&truth).count() as f64 / truth.len().max(1) as f64;
+        }
+        lats_us.sort_by(|a, b| a.total_cmp(b));
+        let p50 = lats_us[lats_us.len() / 2];
+        let p99 = lats_us[(lats_us.len() * 99) / 100];
+        let recall = recall_sum / queries as f64;
+        println!(
+            "  selectivity={label} | ef={ef_base} | p50={p50:.1} us | p99={p99:.1} us | Recall@10={recall:.4}"
+        );
+    }
 }
 
 fn main() {
@@ -329,7 +688,9 @@ fn main() {
         }
         Some("demo") => run_demo(),
         Some("bench") => run_bench(),
+        Some("bench-recall") => run_bench_recall(args),
         Some("serve") => run_serve(args),
+        Some("skills") => run_skills(args),
         cmd => {
             println!("bloodydb {}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
@@ -338,8 +699,19 @@ fn main() {
             );
             println!("  bloodydb demo                                   Run end-to-end storage + hybrid + CDC + flush demo");
             println!("  bloodydb bench                                  Run SIMD, ACORN, and 5-stage hybrid micro-benchmarks");
+            println!(
+                "  bloodydb bench-recall [--dataset PATH] [--count N] [--dim D] [--ef-base EF]"
+            );
+            println!(
+                "                  Run filtered Recall@10 + p50/p99 sweep (.fvecs/.fbin/.jsonl or synthetic)"
+            );
             println!("  bloodydb serve [--addr ADDR] [--data-dir DIR] [--dim N]");
-            println!("                  Local HTTP + SSE CDC server (BLOODYDB_TOKEN required beyond loopback)");
+            println!(
+                "                  Local HTTP + SSE CDC server (auth env required beyond loopback)"
+            );
+            println!(
+                "  bloodydb skills sync [--dir PATH]               Write version-matched SKILL.md"
+            );
             // A mistyped command must fail scripts; asking for help must not.
             if !matches!(cmd, None | Some("help" | "--help" | "-h" | "--version")) {
                 std::process::exit(2);

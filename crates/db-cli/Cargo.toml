@@ -1,22 +1,27 @@
 [package]
-name = "db-cli"
+name = "bloodydb"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Admin CLI, WAL inspector, benchmarks, and DST runner for BloodyDB."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "BloodyDB server and command line: an embeddable database for AI agent memory."
 
 [[bin]]
 name = "bloodydb"
 path = "src/main.rs"
 
 [dependencies]
-db-core = { path = "../db-core" }
-db-index = { path = "../db-index" }
-db-primitives = { path = "../db-primitives" }
-db-query = { path = "../db-query" }
-db-realtime = { path = "../db-realtime" }
-db-server = { path = "../db-server" }
+db-core.workspace = true
+db-index.workspace = true
+db-primitives.workspace = true
+db-query.workspace = true
+db-realtime.workspace = true
+db-server.workspace = true
 
 [lints]
 workspace = true

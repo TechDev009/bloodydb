@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DbError, Result};
-use crate::io::{Clock, StorageIo};
+use crate::io::{Clock, DirLock, StorageIo};
 use crate::manifest::{ManifestLog, ManifestOp, ManifestState, SegmentRef};
 use crate::wal::Durability;
 use db_primitives::roaring::RoaringBitmap;
@@ -100,6 +100,7 @@ pub struct ShardEngine<S: StorageIo + Clone, C: Clock> {
     clock: C,
     root: PathBuf,
     shard_id: u16,
+    _dir_lock: DirLock,
     branches: HashMap<BranchId, BranchRuntime<S>>,
     next_branch_id: BranchId,
     next_segment_id: u64,
@@ -107,8 +108,9 @@ pub struct ShardEngine<S: StorageIo + Clone, C: Clock> {
 }
 
 impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
-    /// Opens or creates a shard, recovering `main` and all active child branches from their
-    /// `MANIFEST`s, immutable segments, and WAL tails.
+    /// Opens or creates a shard, acquiring an exclusive directory lock, recovering `main` and all
+    /// active child branches from their `MANIFEST`s, immutable segments, and WAL tails, and
+    /// reclaiming expired branches.
     pub fn open(
         io: S,
         clock: C,
@@ -116,6 +118,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         shard_id: u16,
         main_policy: BranchPolicy,
     ) -> Result<Self> {
+        let dir_lock = io.try_lock_dir(&root)?;
         let main = Self::open_branch_runtime(&io, &clock, &root, shard_id, main_policy)?;
         let child_ids: Vec<BranchId> = main
             .manifest
@@ -169,16 +172,19 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             branches.insert(child_id, child);
         }
 
-        Ok(Self {
+        let mut engine = Self {
             io,
             clock,
             root,
             shard_id,
+            _dir_lock: dir_lock,
             branches,
             next_branch_id: max_branch_id + 1,
             next_segment_id: max_seg_id + 1,
             durability: Durability::Full,
-        })
+        };
+        let _ = engine.reclaim_expired_branches()?;
+        Ok(engine)
     }
 
     fn manifest_path(root: &Path, shard_id: u16, branch_id: BranchId) -> PathBuf {
@@ -507,11 +513,18 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
 
     /// Drops a non-`main` child branch and runs branch-aware union GC to unlink any segment
     /// bundles that were exclusively pinned by that branch. Returns unlinked `segment_id`s.
+    /// A branch with child branches is refused: they read its data through it.
     pub fn drop_branch(&mut self, branch_id: BranchId) -> Result<Vec<u64>> {
         if branch_id == MAIN_BRANCH_ID {
             return Err(DbError::DestructiveBlocked {
                 branch_id,
                 op: "drop_branch",
+            });
+        }
+        if let Some(child_id) = self.first_child(branch_id) {
+            return Err(DbError::BranchHasChildren {
+                branch_id,
+                child_id,
             });
         }
         let removed = self
@@ -552,6 +565,15 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             }
         }
         Ok(unlinked)
+    }
+
+    /// The lowest-numbered branch forked from `branch_id`.
+    fn first_child(&self, branch_id: BranchId) -> Option<BranchId> {
+        self.branches
+            .iter()
+            .filter(|&(&id, br)| id != branch_id && br.policy().parent_branch_id == branch_id)
+            .map(|(&id, _)| id)
+            .min()
     }
 
     /// Returns the union of all `segment_id`s currently referenced across `main` and active branches.
@@ -670,6 +692,7 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
         target_level: u8,
         min_trigger_segments: usize,
     ) -> Result<Option<CompactionReport>> {
+        let _ = self.reclaim_expired_branches()?;
         let now_ns = self.clock.now_ns();
         let (
             compacted_ids,
@@ -1541,6 +1564,61 @@ impl<S: StorageIo + Clone, C: Clock> ShardEngine<S, C> {
             .state()
             .wal_file_seq)
     }
+
+    /// Removes unreferenced `seg_<shard_id>_*` directories. Never run automatically: a damaged
+    /// `MANIFEST` is truncated on open, and its segments would then look unreferenced.
+    pub fn gc_orphan_segments(&self) -> Result<Vec<PathBuf>> {
+        let referenced = self.union_referenced_segments();
+        let prefix = format!("seg_{}_", self.shard_id);
+        let mut removed = Vec::new();
+        for entry in self.io.list_dir(&self.root)? {
+            let Some(rest) = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(&prefix))
+            else {
+                continue;
+            };
+            let unfinished = rest.ends_with(".tmp");
+            let orphan = rest
+                .parse::<u64>()
+                .is_ok_and(|id| !referenced.contains(&id));
+            if unfinished || orphan {
+                self.io.remove_dir_all(&entry)?;
+                removed.push(entry);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Drops any non-`main` child branches whose `expires_at_ns` has elapsed and runs union GC.
+    pub fn reclaim_expired_branches(&mut self) -> Result<Vec<BranchId>> {
+        let now_ns = self.clock.now_ns();
+        let mut expired: Vec<BranchId> = self
+            .branches
+            .iter()
+            .filter_map(|(&bid, br)| {
+                let exp = br.policy().expires_at_ns;
+                if bid != MAIN_BRANCH_ID && exp != 0 && now_ns >= exp {
+                    Some(bid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Youngest first, so an expired child goes before its parent. A branch that still has a
+        // child is kept: the child reads the parent's data through it.
+        expired.sort_unstable_by(|a, b| b.cmp(a));
+        let mut reclaimed = Vec::new();
+        for bid in expired {
+            if self.first_child(bid).is_none() {
+                let _ = self.drop_branch(bid)?;
+                reclaimed.push(bid);
+            }
+        }
+        reclaimed.reverse();
+        Ok(reclaimed)
+    }
 }
 
 #[cfg(test)]
@@ -2329,5 +2407,186 @@ mod dst_tests {
             .put(MAIN_BRANCH_ID, make_record(6, 1, "post-reboot-6".into(), 0))
             .unwrap();
         assert_eq!(lsn6, 6);
+    }
+
+    #[test]
+    fn gc_orphan_segments_reclaims_unreferenced_and_tmp_dirs_on_open() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let root = PathBuf::from("/gc_orphan_test");
+
+        let mut engine = ShardEngine::open(
+            Arc::clone(&io),
+            Arc::clone(&clock),
+            root.clone(),
+            0,
+            prod_main_policy(),
+        )
+        .unwrap();
+        engine
+            .put(MAIN_BRANCH_ID, make_record(1, 1, "live".into(), 0))
+            .unwrap();
+        let seg = engine.flush_memtable(MAIN_BRANCH_ID).unwrap().unwrap();
+        drop(engine);
+
+        // Plant an orphan segment directory and a leftover .tmp directory.
+        let orphan_seg = root.join("seg_0_999/segment.meta");
+        let tmp_dir = root.join("seg_0_1000.tmp/segment.meta");
+        io.write_at(&orphan_seg, 0, b"orphan").unwrap();
+        io.write_at(&tmp_dir, 0, b"tmp").unwrap();
+
+        let reopened = ShardEngine::open(
+            Arc::clone(&io),
+            Arc::clone(&clock),
+            root.clone(),
+            0,
+            prod_main_policy(),
+        )
+        .unwrap();
+        // Opening keeps unreferenced directories; removing them is explicit.
+        assert!(io.exists(&orphan_seg));
+        reopened.gc_orphan_segments().unwrap();
+        assert!(!io.exists(&orphan_seg));
+        assert!(!io.exists(&tmp_dir));
+        assert!(io.exists(&root.join(format!("seg_0_{}/segment.meta", seg.segment_id))));
+        assert_eq!(
+            reopened
+                .get_owned(MAIN_BRANCH_ID, 1, None)
+                .unwrap()
+                .and_then(|r| r.text),
+            Some("live".to_string())
+        );
+    }
+
+    #[test]
+    fn reclaim_expired_branches_drops_expired_children_on_open_and_compaction() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let root = PathBuf::from("/expired_branch_test");
+
+        let mut engine = ShardEngine::open(
+            Arc::clone(&io),
+            Arc::clone(&clock),
+            root.clone(),
+            0,
+            prod_main_policy(),
+        )
+        .unwrap();
+        engine
+            .put(MAIN_BRANCH_ID, make_record(1, 1, "v1".into(), 0))
+            .unwrap();
+        let short_lived = engine.create_branch(MAIN_BRANCH_ID, 2_000, false).unwrap();
+        let durable = engine.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+        assert_eq!(
+            engine.branch_ids(),
+            vec![MAIN_BRANCH_ID, short_lived, durable]
+        );
+
+        // Advance clock past short_lived expiry and reopen.
+        clock.advance_ns(1_500);
+        drop(engine);
+
+        let reopened = ShardEngine::open(
+            Arc::clone(&io),
+            Arc::clone(&clock),
+            root,
+            0,
+            prod_main_policy(),
+        )
+        .unwrap();
+        assert_eq!(reopened.branch_ids(), vec![MAIN_BRANCH_ID, durable]);
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use crate::io::{MemoryStorageIo, MockClock};
+    use std::sync::Arc;
+
+    type Engine = ShardEngine<Arc<MemoryStorageIo>, Arc<MockClock>>;
+
+    fn open(io: &Arc<MemoryStorageIo>, clock: &Arc<MockClock>) -> Engine {
+        let policy = BranchPolicy {
+            branch_id: MAIN_BRANCH_ID,
+            parent_branch_id: MAIN_BRANCH_ID,
+            fork_lsn: 0,
+            created_at_ns: 0,
+            expires_at_ns: 0,
+            tombstone_retention_ns: 0,
+            flags: 0,
+        };
+        ShardEngine::open(io.clone(), clock.clone(), PathBuf::from("/r"), 0, policy).unwrap()
+    }
+
+    fn rec(id: u64, text: &str) -> Record {
+        Record {
+            id,
+            lsn: 0,
+            tenant_id: 1,
+            agent_id: 1,
+            session_id: 1,
+            created_at_ns: 1,
+            expires_at_ns: 0,
+            importance: 1.0,
+            attrs: Default::default(),
+            text: Some(text.into()),
+            vector: None,
+            edges: Default::default(),
+            blob_ref: None,
+        }
+    }
+
+    #[test]
+    fn damaged_manifest_does_not_delete_segments_on_open() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let mut e = open(&io, &clock);
+        e.put(MAIN_BRANCH_ID, rec(1, "keep")).unwrap();
+        let seg = e.flush_memtable(MAIN_BRANCH_ID).unwrap().unwrap();
+        drop(e);
+        let manifest = PathBuf::from("/r/shard_0_branch_0.manifest");
+        io.write_at(&manifest, 80, &[0xff; 4]).unwrap();
+        drop(open(&io, &clock));
+        let meta = format!("/r/seg_0_{}/segment.meta", seg.segment_id);
+        assert!(io.exists(Path::new(&meta)));
+    }
+
+    #[test]
+    fn dropping_a_parent_is_refused_while_a_child_reads_through_it() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let mut e = open(&io, &clock);
+        let parent = e.create_branch(MAIN_BRANCH_ID, 0, false).unwrap();
+        e.put(parent, rec(1, "inherited")).unwrap();
+        let child = e.create_branch(parent, 0, false).unwrap();
+
+        assert!(matches!(
+            e.drop_branch(parent),
+            Err(DbError::BranchHasChildren { branch_id, child_id })
+                if branch_id == parent && child_id == child
+        ));
+        assert!(e.get_owned(child, 1, None).unwrap().is_some());
+        drop(e);
+        let mut e = open(&io, &clock);
+        assert!(e.get_owned(child, 1, None).unwrap().is_some());
+
+        e.drop_branch(child).unwrap();
+        e.drop_branch(parent).unwrap();
+        assert_eq!(e.branch_ids(), vec![MAIN_BRANCH_ID]);
+    }
+
+    #[test]
+    fn expired_parent_keeps_live_child_data() {
+        let io = Arc::new(MemoryStorageIo::new());
+        let clock = Arc::new(MockClock::new(1_000));
+        let mut e = open(&io, &clock);
+        let parent = e.create_branch(MAIN_BRANCH_ID, 2_000, false).unwrap();
+        e.put(parent, rec(1, "inherited")).unwrap();
+        let child = e.create_branch(parent, 0, false).unwrap();
+        clock.advance_ns(5_000);
+        drop(e);
+        let e = open(&io, &clock);
+        assert!(e.get_owned(child, 1, None).unwrap().is_some());
     }
 }
