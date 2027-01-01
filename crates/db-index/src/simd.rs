@@ -25,6 +25,21 @@ impl SimdKernels {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+            {
+                let hamming = if std::arch::is_x86_feature_detected!("avx512vpopcntdq") {
+                    hamming_u64_avx512_wrapper
+                } else {
+                    hamming_u64_scalar
+                };
+                return Self {
+                    dot_i8: dot_i8_avx512_wrapper,
+                    hamming_u64: hamming,
+                    dot_f16_f32: dot_f16_f32_scalar,
+                    backend_name: "x86_64-avx512",
+                };
+            }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return Self {
                     dot_i8: dot_i8_avx2_wrapper,
@@ -157,6 +172,81 @@ unsafe fn dot_i8_avx2_inner(a: *const i8, b: *const i8, len: usize) -> i32 {
     lanes.iter().sum()
 }
 
+#[cfg(target_arch = "x86_64")]
+fn dot_i8_avx512_wrapper(a: &[i8], b: &[i8]) -> i32 {
+    assert_eq!(a.len(), b.len(), "dot_i8_avx512 slice length mismatch");
+    let len = a.len();
+    let simd_len = len & !31;
+    // SAFETY: Caller only selects this wrapper when avx512f + avx512bw are detected.
+    let mut total = unsafe { dot_i8_avx512_inner(a.as_ptr(), b.as_ptr(), simd_len) };
+    if simd_len < len {
+        total += dot_i8_avx2_wrapper(&a[simd_len..], &b[simd_len..]);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn dot_i8_avx512_inner(a: *const i8, b: *const i8, len: usize) -> i32 {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_add_epi32, _mm512_cvtepi8_epi16, _mm512_madd_epi16,
+        _mm512_reduce_add_epi32, _mm512_setzero_si512,
+    };
+
+    let mut acc = _mm512_setzero_si512();
+    let mut i = 0usize;
+    while i < len {
+        // SAFETY: `i + 32 <= len` is guaranteed by `simd_len = len & !31`.
+        unsafe {
+            let va256 = _mm256_loadu_si256(a.add(i).cast());
+            let vb256 = _mm256_loadu_si256(b.add(i).cast());
+            let va16 = _mm512_cvtepi8_epi16(va256);
+            let vb16 = _mm512_cvtepi8_epi16(vb256);
+            let prod32 = _mm512_madd_epi16(va16, vb16);
+            acc = _mm512_add_epi32(acc, prod32);
+        }
+        i += 32;
+    }
+    _mm512_reduce_add_epi32(acc)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn hamming_u64_avx512_wrapper(a: &[u64], b: &[u64]) -> u32 {
+    assert_eq!(a.len(), b.len(), "hamming_u64_avx512 slice length mismatch");
+    let len = a.len();
+    let simd_len = len & !7;
+    // SAFETY: Caller only selects this wrapper when avx512f + avx512vpopcntdq are detected.
+    let mut total = unsafe { hamming_u64_avx512_inner(a.as_ptr(), b.as_ptr(), simd_len) };
+    if simd_len < len {
+        total += hamming_u64_scalar(&a[simd_len..], &b[simd_len..]);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn hamming_u64_avx512_inner(a: *const u64, b: *const u64, len: usize) -> u32 {
+    use std::arch::x86_64::{
+        _mm512_add_epi64, _mm512_loadu_si512, _mm512_popcnt_epi64, _mm512_reduce_add_epi64,
+        _mm512_setzero_si512, _mm512_xor_si512,
+    };
+
+    let mut acc = _mm512_setzero_si512();
+    let mut i = 0usize;
+    while i < len {
+        // SAFETY: `i + 8 <= len` is guaranteed by `simd_len = len & !7`.
+        unsafe {
+            let va = _mm512_loadu_si512(a.add(i).cast());
+            let vb = _mm512_loadu_si512(b.add(i).cast());
+            let x = _mm512_xor_si512(va, vb);
+            let cnt = _mm512_popcnt_epi64(x);
+            acc = _mm512_add_epi64(acc, cnt);
+        }
+        i += 8;
+    }
+    _mm512_reduce_add_epi64(acc) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +304,83 @@ mod tests {
                 "mismatch on backend={} dim={dim}",
                 kernels.backend_name
             );
+        }
+    }
+
+    #[test]
+    fn simd_kernels_property_equivalence_across_dims_and_edges() {
+        let detected = SimdKernels::detect();
+        let portable = SimdKernels::portable();
+
+        // Deterministic splitmix64 PRNG so the property test stays zero-dependency
+        // and reproducible across runs.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for dim in [1usize, 15, 16, 31, 32, 64, 128, 384, 768, 1536, 3072] {
+            // Edge cases for dot_i8: all min, all max, alternating signs.
+            let mins = vec![i8::MIN; dim];
+            let maxs = vec![i8::MAX; dim];
+            assert_eq!(
+                (detected.dot_i8)(&mins, &mins),
+                (portable.dot_i8)(&mins, &mins)
+            );
+            assert_eq!(
+                (detected.dot_i8)(&mins, &maxs),
+                (portable.dot_i8)(&mins, &maxs)
+            );
+            assert_eq!(
+                (detected.dot_i8)(&maxs, &maxs),
+                (portable.dot_i8)(&maxs, &maxs)
+            );
+
+            let words = dim.div_ceil(64);
+            for _ in 0..64 {
+                let a_i8: Vec<i8> = (0..dim).map(|_| (next_u64() & 0xff) as i8).collect();
+                let b_i8: Vec<i8> = (0..dim).map(|_| (next_u64() & 0xff) as i8).collect();
+                assert_eq!(
+                    (detected.dot_i8)(&a_i8, &b_i8),
+                    (portable.dot_i8)(&a_i8, &b_i8),
+                    "dot_i8 mismatch on backend={} dim={dim}",
+                    detected.backend_name
+                );
+
+                let a_u64: Vec<u64> = (0..words).map(|_| next_u64()).collect();
+                let b_u64: Vec<u64> = (0..words).map(|_| next_u64()).collect();
+                assert_eq!(
+                    (detected.hamming_u64)(&a_u64, &b_u64),
+                    (portable.hamming_u64)(&a_u64, &b_u64),
+                    "hamming_u64 mismatch on backend={} words={words}",
+                    detected.backend_name
+                );
+
+                // Finite normalized f16 values (exponent 1..=20) vs bounded f32 queries.
+                let doc_f16: Vec<u16> = (0..dim)
+                    .map(|_| {
+                        let r = next_u64();
+                        let sign = ((r & 1) as u16) << 15;
+                        let exp = (1 + ((r >> 1) % 20) as u16) << 10;
+                        let mant = ((r >> 8) & 0x03ff) as u16;
+                        sign | exp | mant
+                    })
+                    .collect();
+                let query_f32: Vec<f32> = (0..dim)
+                    .map(|_| (((next_u64() % 2001) as i64) - 1000) as f32 / 1000.0)
+                    .collect();
+                let d_f16 = (detected.dot_f16_f32)(&doc_f16, &query_f32);
+                let p_f16 = (portable.dot_f16_f32)(&doc_f16, &query_f32);
+                assert!(
+                    (d_f16 - p_f16).abs() <= 1e-4,
+                    "dot_f16_f32 mismatch on backend={} dim={dim}: {d_f16} vs {p_f16}",
+                    detected.backend_name
+                );
+            }
         }
     }
 }

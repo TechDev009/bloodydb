@@ -28,6 +28,9 @@ pub enum DbError {
 
     #[error("destructive operation `{op}` blocked on protected branch {branch_id}")]
     DestructiveBlocked { branch_id: u64, op: &'static str },
+
+    #[error("branch {branch_id} has child branch {child_id}; drop its child branches first")]
+    BranchHasChildren { branch_id: u64, child_id: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;

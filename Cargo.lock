@@ -23,6 +23,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "bloodydb"
+version = "0.2.0"
+dependencies = [
+ "bloodydb-core",
+ "bloodydb-index",
+ "bloodydb-primitives",
+ "bloodydb-query",
+ "bloodydb-realtime",
+ "bloodydb-server",
+]
+
+[[package]]
+name = "bloodydb-core"
+version = "0.2.0"
+dependencies = [
+ "bloodydb-index",
+ "bloodydb-primitives",
+ "postcard",
+ "rayon",
+ "serde",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
+name = "bloodydb-index"
+version = "0.2.0"
+dependencies = [
+ "bloodydb-primitives",
+ "rayon",
+]
+
+[[package]]
+name = "bloodydb-primitives"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "crc32fast",
+ "fcg-primitives",
+ "roaring",
+]
+
+[[package]]
+name = "bloodydb-query"
+version = "0.2.0"
+dependencies = [
+ "bloodydb-core",
+ "bloodydb-index",
+ "bloodydb-primitives",
+]
+
+[[package]]
+name = "bloodydb-realtime"
+version = "0.2.0"
+dependencies = [
+ "bloodydb-core",
+ "bloodydb-primitives",
+]
+
+[[package]]
+name = "bloodydb-server"
+version = "0.2.0"
+dependencies = [
+ "bloodydb-core",
+ "bloodydb-query",
+ "bloodydb-realtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -110,77 +181,6 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
-
-[[package]]
-name = "db-cli"
-version = "0.1.0"
-dependencies = [
- "db-core",
- "db-index",
- "db-primitives",
- "db-query",
- "db-realtime",
- "db-server",
-]
-
-[[package]]
-name = "db-core"
-version = "0.1.0"
-dependencies = [
- "db-index",
- "db-primitives",
- "postcard",
- "rayon",
- "serde",
- "smallvec",
- "thiserror",
-]
-
-[[package]]
-name = "db-index"
-version = "0.1.0"
-dependencies = [
- "db-primitives",
- "rayon",
-]
-
-[[package]]
-name = "db-primitives"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "crc32fast",
- "fcg-primitives",
- "roaring",
-]
-
-[[package]]
-name = "db-query"
-version = "0.1.0"
-dependencies = [
- "db-core",
- "db-index",
- "db-primitives",
-]
-
-[[package]]
-name = "db-realtime"
-version = "0.1.0"
-dependencies = [
- "db-core",
- "db-primitives",
-]
-
-[[package]]
-name = "db-server"
-version = "0.1.0"
-dependencies = [
- "db-core",
- "db-query",
- "db-realtime",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "either"

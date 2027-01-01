@@ -21,7 +21,7 @@ An embeddable database for AI agent memory, written twice - in Rust and in
 [Blood](https://github.com/anomalyco/blood) - with byte-compatible on-disk formats.
 
 > [!WARNING]
-> **Version 0.1, experimental.** APIs and formats may change. Read [Security](#security)
+> **Version 0.2, experimental.** APIs and formats may change. Read [Security](#security)
 > before exposing the server to anything.
 
 ## How a query runs
@@ -45,7 +45,8 @@ flowchart LR
   BM25, 1-hop graph boost, reciprocal rank fusion, recency decay.
 - `max_tokens` budgets on query output, so results fit an LLM context window.
 - Change streams over SSE and WebSocket.
-- Tenant-scoped reads, writes and deletes.
+- Tenant-scoped reads, writes, deletes and branch maintenance, with per-tenant API keys.
+- One process per database directory (Rust engine).
 
 ## Not implemented
 
@@ -53,15 +54,30 @@ The documents in `docs/` describe the target design. These parts of it do not ex
 
 | Design says | Today |
 |---|---|
-| Thread-per-core with CPU pinning | One thread per shard, unpinned; the HTTP server is single-shard behind a mutex |
-| `io_uring`, `O_DIRECT` | Buffered file I/O. `DirectOsStorageIo` reads into unaligned buffers, so it falls back to buffered reads |
-| DiskANN | HNSW only |
+| Thread-per-core with CPU pinning | The shard router pins threads on Linux only; the HTTP server is single-shard behind a mutex |
+| `io_uring`, `O_DIRECT` | No `io_uring`. The server uses buffered I/O; `DirectOsStorageIo` is an opt-in library backend |
+| DiskANN | The engine uses HNSW; `db-index` has a standalone Vamana index that nothing calls yet |
 | gRPC, Arrow Flight | JSON over HTTP/1.1 with gRPC-style length framing; standard gRPC and Flight clients will not connect |
-| S3 / GCS tiering | An `ObjectStore` trait with in-memory and local-directory backends |
+| S3 / GCS tiering | An S3-compatible plain-HTTP `ObjectStore` in the library; no TLS, not used by the server |
+
+## Install
+
+The server, from [crates.io](https://crates.io/crates/bloodydb) (Rust 1.91 or newer) or as a binary
+from the [releases](https://github.com/TechDev009/bloodydb/releases):
+
+```bash
+cargo install bloodydb
+```
+
+The JavaScript and TypeScript client, [documented here](clients/js/README.md):
+
+```bash
+npm install bloodydb
+```
 
 ## Rust quick start
 
-Requires Rust 1.91 or newer.
+From a checkout of this repository. Requires Rust 1.91 or newer.
 
 ```bash
 cargo build --release
@@ -130,17 +146,22 @@ local administration tool with no tenant enforcement.
 
 ## Security
 
-- **Tenant identity is not authenticated.** `X-Tenant-Id`, `X-Agent-Id` and
-  `X-Admin-Override` are taken at the caller's word. Tenant scoping protects cooperating
-  agents from each other's mistakes; it is not a boundary against a hostile client. Put your
-  own authentication in front and set these headers there.
-- **Branch drop, flush and compact are not tenant-scoped.** Any caller can run them.
-- **Loopback only unless a token is set.** To listen elsewhere, set `BLOODYDB_TOKEN`;
-  every route except `/health` then needs `Authorization: Bearer <token>`.
-- **No TLS.** Terminate TLS in a reverse proxy.
+- **Tenant identity is authenticated only with tenant keys.** Set
+  `BLOODYDB_KEYS=secret=tenant_id[:agent_id][:agent|admin]`. An agent key is pinned to its
+  tenant. An admin token (`BLOODYDB_ADMIN_TOKEN` or `BLOODYDB_TOKEN`), or a server without
+  keys, takes `X-Tenant-Id`, `X-Agent-Id` and `X-Admin-Override` at the caller's word.
+- **Flushing or compacting `main` needs an admin key.** Other branches can be flushed,
+  compacted or dropped by the tenant that created them. Ownership is saved in the database
+  directory, so it survives a restart. Branches created with the storage library directly have
+  no owner and need an admin sending `X-Admin-Override: true`.
+- **Loopback only unless a key or token is set.** With one set, every route except `/health`
+  needs `Authorization: Bearer <secret>`.
+- **No TLS.** Terminate TLS in a reverse proxy: [TLS and security](docs/TLS_AND_SECURITY.md).
 - **No browser access.** Requests carrying an `Origin` header are refused.
-- **No connection or rate limits**, and an idle change stream holds its thread after the
-  client disconnects. Do not expose the server to untrusted networks.
+- **Limited protection against overload.** At most 256 connections
+  (`BLOODYDB_MAX_CONNECTIONS`); `BLOODYDB_RATE_LIMIT` caps requests per second per tenant and
+  is off by default. There are no storage quotas. Do not expose the server to untrusted
+  networks.
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 

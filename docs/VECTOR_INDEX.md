@@ -67,7 +67,7 @@ When a memtable flushes or compacts, the Rust engine serializes an HNSW graph in
 
 - It is written only for segments with more than 2,000 vectors, and only if it finds at least 95% of an exact scan's top 10 for 64 sampled vectors. Vectors with no structure fail this check, and their segments are scanned.
 - A query uses it only when at least half of the segment's rows pass the filter. Narrower filters scan the matching rows, which is faster and finds more.
-- The Blood engine reads the graph but does not write one.
+- Both the Rust engine and the Blood engine (`blood/segment.blood`) build, write, and read the HNSW graph section.
 
 Neighbors are chosen with the HNSW diversity heuristic, so clustered vectors stay reachable.
 

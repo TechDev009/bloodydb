@@ -1,14 +1,22 @@
 [package]
-name = "db-realtime"
+name = "bloodydb-realtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "WAL-coupled CDC ring buffer, compiled predicate matcher, and resumable live subscriptions."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "BloodyDB change-data-capture broker with filtered, resumable subscriptions."
+
+[lib]
+name = "db_realtime"
 
 [dependencies]
-db-core = { path = "../db-core" }
-db-primitives = { path = "../db-primitives" }
+db-core.workspace = true
+db-primitives.workspace = true
 
 [lints]
 workspace = true

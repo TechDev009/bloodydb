@@ -8,7 +8,7 @@ Chroma and Qdrant over the same data and queries, and measures recall against ex
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install numpy pyarrow lancedb chromadb sqlite-vec qdrant-client
-cargo build --release -p db-query --example compare
+cargo build --release -p bloodydb-query --example compare
 (cd blood && blood build --release -o /tmp/bloodydb-blood)
 BLOOD_BIN=/tmp/bloodydb-blood QDRANT_BIN=/path/to/qdrant python bench/compare.py --n 100000 --dim 384 --work /tmp/bench
 ```

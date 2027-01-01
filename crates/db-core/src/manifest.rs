@@ -13,6 +13,8 @@ use crate::record::BranchPolicy;
 
 pub const BRANCH_MANIFEST_MAGIC: &[u8; 8] = b"ADB_BRN1";
 pub const BRANCH_MANIFEST_HEADER_LEN: usize = 80;
+/// Automatic manifest compaction threshold (4 MiB per `docs/STORAGE_FORMAT.md`).
+pub const MANIFEST_COMPACT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentRef {
@@ -281,6 +283,7 @@ pub struct ManifestLog<S: StorageIo> {
     io: S,
     path: PathBuf,
     write_offset: u64,
+    compact_threshold: u64,
     state: ManifestState,
 }
 
@@ -295,6 +298,7 @@ impl<S: StorageIo> ManifestLog<S> {
                 io,
                 path,
                 write_offset: BRANCH_MANIFEST_HEADER_LEN as u64,
+                compact_threshold: MANIFEST_COMPACT_THRESHOLD_BYTES,
                 state: ManifestState::new(default_policy),
             });
         }
@@ -323,8 +327,15 @@ impl<S: StorageIo> ManifestLog<S> {
             io,
             path,
             write_offset: offset as u64,
+            compact_threshold: MANIFEST_COMPACT_THRESHOLD_BYTES,
             state,
         })
+    }
+
+    /// Overrides the byte threshold at which `append` automatically compacts the manifest (`0` disables).
+    pub const fn with_compact_threshold(mut self, bytes: u64) -> Self {
+        self.compact_threshold = bytes;
+        self
     }
 
     pub fn append(&mut self, op: ManifestOp) -> Result<()> {
@@ -333,7 +344,59 @@ impl<S: StorageIo> ManifestLog<S> {
         self.io.sync_file(&self.path)?;
         self.write_offset += frame.len() as u64;
         self.state.apply(op);
+        if self.compact_threshold > 0 && self.write_offset >= self.compact_threshold {
+            // The op is already durable; a failed compaction leaves the old log in place.
+            let _ = self.compact();
+        }
         Ok(())
+    }
+
+    /// Rewrites the manifest into a minimal snapshot of the current [`ManifestState`],
+    /// preserving `active_segments`, `pinned_segments`, `checkpoint_lsn`, `wal_file_seq`,
+    /// `active_child_branches`, and `max_child_branch_id` without changing the on-disk format.
+    pub fn compact(&mut self) -> Result<()> {
+        let mut buf = Vec::with_capacity(BRANCH_MANIFEST_HEADER_LEN + 256);
+        buf.extend_from_slice(&encode_branch_header(&self.state.policy));
+        for &seg in self.state.active_segments.values() {
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::AddSegment(seg)));
+        }
+        for &seg in self.state.pinned_segments.values() {
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::PinSegment(seg)));
+        }
+        if self.state.wal_file_seq > 1 || self.state.wal_base_lsn > self.state.policy.fork_lsn + 1 {
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::WalRotate {
+                file_seq: self.state.wal_file_seq,
+                checkpoint_lsn: self.state.wal_base_lsn.saturating_sub(1),
+            }));
+        }
+        if self.state.checkpoint_lsn > self.state.policy.fork_lsn {
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::Checkpoint {
+                checkpoint_lsn: self.state.checkpoint_lsn,
+            }));
+        }
+        for &branch_id in &self.state.active_child_branches {
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::AddBranch { branch_id }));
+        }
+        // Preserve the branch ID high-water mark using existing op tags 5 + 6 so dropped
+        // branch IDs are never reissued after compaction and reboot.
+        let hwm = self.state.max_child_branch_id;
+        if hwm > 0 && !self.state.active_child_branches.contains(&hwm) {
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::AddBranch {
+                branch_id: hwm,
+            }));
+            buf.extend_from_slice(&encode_manifest_frame(ManifestOp::DropBranch {
+                branch_id: hwm,
+            }));
+        }
+
+        if self.io.replace(&self.path, &buf)? {
+            self.write_offset = buf.len() as u64;
+        }
+        Ok(())
+    }
+
+    pub fn write_offset(&self) -> u64 {
+        self.write_offset
     }
 
     pub fn state(&self) -> &ManifestState {
@@ -371,6 +434,30 @@ mod tests {
         fn exists(&self, path: &Path) -> bool {
             self.0.exists(path)
         }
+        fn replace(&self, path: &Path, data: &[u8]) -> Result<bool> {
+            self.0.replace(path, data)
+        }
+    }
+
+    #[test]
+    fn manifest_compaction_on_disk_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("bloodydb_manifest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("branch_0.manifest");
+        let mut log =
+            ManifestLog::open_or_create(crate::io::OsStorageIo, path.clone(), main_policy())
+                .unwrap();
+        for branch_id in 1..=9 {
+            log.append(ManifestOp::AddBranch { branch_id }).unwrap();
+            log.append(ManifestOp::DropBranch { branch_id }).unwrap();
+        }
+        log.compact().unwrap();
+        log.append(ManifestOp::AddBranch { branch_id: 10 }).unwrap();
+        let before = log.state().clone();
+        let reopened =
+            ManifestLog::open_or_create(crate::io::OsStorageIo, path, main_policy()).unwrap();
+        assert_eq!(reopened.state(), &before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn main_policy() -> BranchPolicy {
@@ -422,6 +509,53 @@ mod tests {
         assert!(reopened.state().active_segments.contains_key(&10));
         assert!(reopened.state().active_segments.contains_key(&11));
         assert!(reopened.state().policy.blocks_destructive());
+    }
+
+    #[test]
+    fn manifest_compaction_shrinks_file_and_preserves_branch_hwm() {
+        let mem = Arc::new(MemoryStorageIo::new());
+        let path = PathBuf::from("compact_branch_0.manifest");
+
+        let mut log =
+            ManifestLog::open_or_create(SharedMem(Arc::clone(&mem)), path.clone(), main_policy())
+                .unwrap()
+                .with_compact_threshold(512);
+
+        for seg_id in 1..=20u64 {
+            log.append(ManifestOp::AddSegment(SegmentRef {
+                segment_id: seg_id,
+                level: 0,
+                min_lsn: seg_id * 10,
+                max_lsn: seg_id * 10 + 9,
+                record_count: 10,
+            }))
+            .unwrap();
+            if seg_id < 20 {
+                log.append(ManifestOp::DropSegment { segment_id: seg_id })
+                    .unwrap();
+            }
+        }
+        // Add and drop branches so max_child_branch_id = 7 while only branch 3 stays active.
+        log.append(ManifestOp::AddBranch { branch_id: 3 }).unwrap();
+        log.append(ManifestOp::AddBranch { branch_id: 7 }).unwrap();
+        log.append(ManifestOp::DropBranch { branch_id: 7 }).unwrap();
+        log.append(ManifestOp::WalRotate {
+            file_seq: 9,
+            checkpoint_lsn: 209,
+        })
+        .unwrap();
+
+        log.compact().unwrap();
+        assert!(log.write_offset() < 512);
+
+        let state_before = log.state().clone();
+        let reopened =
+            ManifestLog::open_or_create(SharedMem(Arc::clone(&mem)), path, main_policy()).unwrap();
+        assert_eq!(reopened.state(), &state_before);
+        assert_eq!(reopened.state().max_child_branch_id, 7);
+        assert!(reopened.state().active_child_branches.contains(&3));
+        assert!(!reopened.state().active_child_branches.contains(&7));
+        assert_eq!(reopened.state().wal_file_seq, 9);
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod io;
 pub mod manifest;
 pub mod memtable;
 pub mod record;
+pub mod s3;
 pub mod segment;
 pub mod shard;
 pub mod tiering;
@@ -17,15 +18,16 @@ pub use companions::{
 };
 pub use error::{DbError, Result};
 pub use io::{
-    Clock, DirectIoConfig, DirectOsStorageIo, MemoryStorageIo, MockClock, OsStorageIo, StorageIo,
-    SystemClock,
+    Clock, DirLock, DirectIoConfig, DirectOsStorageIo, MemoryStorageIo, MockClock, OsStorageIo,
+    StorageIo, SystemClock,
 };
 pub use manifest::{
     decode_branch_header, encode_branch_header, ManifestLog, ManifestOp, ManifestState, SegmentRef,
-    BRANCH_MANIFEST_MAGIC,
+    BRANCH_MANIFEST_MAGIC, MANIFEST_COMPACT_THRESHOLD_BYTES,
 };
 pub use memtable::{hash_attr, MemEntry, MemFilter, Memtable};
 pub use record::{branch_flags, AttrVal, BranchId, BranchPolicy, Edge, Record, MAIN_BRANCH_ID};
+pub use s3::{S3Config, S3HttpObjectStore};
 pub use segment::{
     decode_segment_meta, encode_segment_bundle, encode_segment_meta, write_segment,
     write_segment_bundle, EncodedSegmentBundle, RowMeta, SegmentFileEntry, SegmentInput,
@@ -39,5 +41,5 @@ pub use tiering::{
 };
 pub use wal::{
     recover_wal_file, Durability, WalFileHeader, WalFrame, WalOp, WalRecoveryReport, WalWriter,
-    WAL_MAGIC,
+    WAL_MAGIC, WAL_PREALLOC_BYTES,
 };

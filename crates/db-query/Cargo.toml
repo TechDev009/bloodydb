@@ -1,15 +1,23 @@
 [package]
-name = "db-query"
+name = "bloodydb-query"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Hybrid query planner: Roaring pre-filtering, RRF + recency decay fusion, and token-budgeted output."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "BloodyDB hybrid query planner: pre-filtering, rank fusion, recency decay and token budgets."
+
+[lib]
+name = "db_query"
 
 [dependencies]
-db-core = { path = "../db-core" }
-db-index = { path = "../db-index" }
-db-primitives = { path = "../db-primitives" }
+db-core.workspace = true
+db-index.workspace = true
+db-primitives.workspace = true
 
 [lints]
 workspace = true
