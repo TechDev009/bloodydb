@@ -117,8 +117,8 @@ Similarity is the raw inner product, so send unit-length vectors if you want cos
 
 ## Blood quick start
 
-Requires the Blood toolchain 0.0.23
-([releases](https://github.com/anomalyco/blood/releases/tag/v0.0.23)).
+Requires the Blood toolchain 0.0.30
+([releases](https://github.com/anomalyco/blood/releases/tag/v0.0.30)).
 
 ```bash
 cd blood

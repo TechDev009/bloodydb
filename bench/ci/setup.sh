@@ -3,7 +3,7 @@
 # exports their paths to later steps.
 set -euo pipefail
 
-BLOOD_VERSION=0.0.23
+BLOOD_VERSION=0.0.30
 QDRANT_VERSION=1.21.0
 QDRANT_SHA256=3d31e85e54cf6e461680dafdbe7d45ac6e16635ba6e7fa721e1b65c707d03e69
 
