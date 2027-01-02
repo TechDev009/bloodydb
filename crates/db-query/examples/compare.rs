@@ -1,6 +1,7 @@
 //! BloodyDB side of `bench/compare.py`: same data files, same queries, one phase per process.
 //!
-//! `compare <load|query|durable> <data-dir> <db-dir>`; prints one JSON object on stdout.
+//! `compare <load|query|durable|durable-buffered> <data-dir> <db-dir> [ef,ef,...]`; prints one
+//! JSON object on stdout.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use db_core::{
-    branch_flags, BranchPolicy, MemFilter, OsStorageIo, Record, SystemClock, MAIN_BRANCH_ID,
+    branch_flags, BranchPolicy, Durability, MemFilter, OsStorageIo, Record, SystemClock,
+    MAIN_BRANCH_ID,
 };
 use db_query::{HybridCollection, HybridQuery};
 
@@ -115,8 +117,12 @@ fn load(data: &Data, db: &Path) {
     );
 }
 
-/// Runs every query once, returning per-query microseconds and result ids as JSON.
+/// Runs every query once untimed and once timed, returning per-query microseconds and result
+/// ids as JSON.
 fn measure(col: &Collection, count: usize, build: impl Fn(usize) -> HybridQuery) -> String {
+    for i in 0..count {
+        col.query(&build(i)).expect("warm-up query");
+    }
     let mut micros = Vec::with_capacity(count);
     let mut ids = Vec::with_capacity(count);
     for i in 0..count {
@@ -134,7 +140,7 @@ fn measure(col: &Collection, count: usize, build: impl Fn(usize) -> HybridQuery)
     )
 }
 
-fn query(data: &Data, db: &Path) {
+fn query(data: &Data, db: &Path, efs: &[usize]) {
     let start = Instant::now();
     let col = open(db, data.dim);
     let first = HybridQuery {
@@ -146,28 +152,46 @@ fn query(data: &Data, db: &Path) {
 
     let count = data.query_texts.len();
     let vector = |i: usize| data.queries[i * data.dim..(i + 1) * data.dim].to_vec();
-    // Recall setting for every query, see `HybridQuery::ef_base`.
-    let ef_base = std::env::var("BLOODYDB_EF_BASE")
-        .ok()
-        .and_then(|v| v.parse().ok());
-    let base = || {
-        let mut q = HybridQuery::new(MAIN_BRANCH_ID, TOP_K);
-        q.ef_base = ef_base.unwrap_or(q.ef_base);
-        q
-    };
     let tenant = |i: usize| MemFilter {
         tenant_id: Some(i as u32 % data.tenants),
         ..MemFilter::default()
     };
-    let vec_res = measure(&col, count, |i| HybridQuery {
-        vector_query: Some(vector(i)),
-        ..base()
-    });
-    let filtered = measure(&col, count, |i| HybridQuery {
-        vector_query: Some(vector(i)),
-        filter: tenant(i),
-        ..base()
-    });
+    let at = |ef: usize| {
+        let mut q = HybridQuery::new(MAIN_BRANCH_ID, TOP_K);
+        q.ef_base = ef;
+        q
+    };
+    // The first query of each tenant, before its filter is cached.
+    let first_filtered: Vec<String> = (0..data.tenants as usize)
+        .map(|i| {
+            let q = HybridQuery {
+                vector_query: Some(vector(i)),
+                filter: tenant(i),
+                ..at(efs[0])
+            };
+            let start = Instant::now();
+            col.query(&q).expect("first filtered query");
+            format!("{:.1}", start.elapsed().as_secs_f64() * 1e6)
+        })
+        .collect();
+    let mut parts = vec![
+        format!("\"open_ms\":{open_ms:.2}"),
+        format!("\"filtered_first_us\":[{}]", first_filtered.join(",")),
+    ];
+    for &ef in efs {
+        let plain = measure(&col, count, |i| HybridQuery {
+            vector_query: Some(vector(i)),
+            ..at(ef)
+        });
+        parts.push(format!("\"vector@{ef}\":{plain}"));
+        let filtered = measure(&col, count, |i| HybridQuery {
+            vector_query: Some(vector(i)),
+            filter: tenant(i),
+            ..at(ef)
+        });
+        parts.push(format!("\"filtered@{ef}\":{filtered}"));
+    }
+    let base = || HybridQuery::new(MAIN_BRANCH_ID, TOP_K);
     let text = measure(&col, count, |i| HybridQuery {
         text_query: Some(data.query_texts[i].clone()),
         ..base()
@@ -177,13 +201,16 @@ fn query(data: &Data, db: &Path) {
         text_query: Some(data.query_texts[i].clone()),
         ..base()
     });
-    println!(
-        "{{\"open_ms\":{open_ms:.2},\"vector\":{vec_res},\"filtered\":{filtered},\"text\":{text},\"hybrid\":{hybrid}}}"
-    );
+    parts.push(format!("\"text\":{text}"));
+    parts.push(format!("\"hybrid\":{hybrid}"));
+    println!("{{{}}}", parts.join(","));
 }
 
-fn durable(data: &Data, db: &Path) {
+fn durable(data: &Data, db: &Path, durability: Durability) {
     let mut col = open(db, data.dim);
+    col.shard_mut()
+        .set_durability(durability)
+        .expect("set durability");
     let micros: Vec<String> = (0..300)
         .map(|i| {
             let rec = record(data, i);
@@ -197,15 +224,22 @@ fn durable(data: &Data, db: &Path) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let [_, phase, data_dir, db_dir] = args.as_slice() else {
-        eprintln!("usage: compare <load|query|durable> <data-dir> <db-dir>");
+    let [_, phase, data_dir, db_dir, rest @ ..] = args.as_slice() else {
+        eprintln!("usage: compare <load|query|durable|durable-buffered> <data-dir> <db-dir> [efs]");
         std::process::exit(2);
     };
     let data = load_data(Path::new(data_dir));
     match phase.as_str() {
         "load" => load(&data, Path::new(db_dir)),
-        "query" => query(&data, Path::new(db_dir)),
-        "durable" => durable(&data, Path::new(db_dir)),
+        "query" => {
+            let efs: Vec<usize> = rest.first().map_or_else(
+                || vec![64],
+                |list| list.split(',').map(|ef| ef.parse().expect("ef")).collect(),
+            );
+            query(&data, Path::new(db_dir), &efs);
+        }
+        "durable" => durable(&data, Path::new(db_dir), Durability::Full),
+        "durable-buffered" => durable(&data, Path::new(db_dir), Durability::Buffered),
         other => {
             eprintln!("unknown phase: {other}");
             std::process::exit(2);
