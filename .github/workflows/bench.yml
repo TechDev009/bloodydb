@@ -1,0 +1,123 @@
+name: bench
+
+# Runs bench/compare.py on Linux. Each dataset is one job, so every engine compared on it
+# shares a machine.
+on:
+  push:
+    branches: ["bench/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  synthetic:
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [100k, uniform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: bash bench/ci/setup.sh
+      - name: Run the comparison
+        timeout-minutes: 320
+        run: |
+          args=(--synthetic 100000)
+          if [ "${{ matrix.dataset }}" = uniform ]; then
+            args+=(--uniform --phases load,query
+              --engines bloodydb,blood,sqlite,duckdb,pgvector,lancedb,chroma,qdrant,milvus)
+          fi
+          mkdir -p "$RUNNER_TEMP/work"
+          python bench/compare.py --data "$RUNNER_TEMP/data" --work "$RUNNER_TEMP/work" --rounds 3 \
+            "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/work/run.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.dataset }}
+          path: |
+            ${{ runner.temp }}/work/results.json
+            ${{ runner.temp }}/work/run.log
+
+  embed:
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [scifact, fiqa]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      OLLAMA_VERSION: 0.40.26
+      OLLAMA_SHA256: af4d3fd9162092b20626fcf1c28903d45fffe4b32a58a10343121467122a802d
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: data
+        with:
+          path: data
+          key: bench-data-${{ matrix.dataset }}-${{ hashFiles('bench/prepare_real.py') }}
+      - uses: actions/setup-python@v5
+        if: steps.data.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.12"
+      - name: Embed the dataset
+        if: steps.data.outputs.cache-hit != 'true'
+        run: |
+          pip install -q numpy==2.6.0 pyarrow==27.0.0
+          asset=ollama-linux-amd64.tar.zst
+          gh release download "v$OLLAMA_VERSION" --repo ollama/ollama -p "$asset" -D "$RUNNER_TEMP/dl"
+          echo "$OLLAMA_SHA256  $RUNNER_TEMP/dl/$asset" | sha256sum -c
+          mkdir "$RUNNER_TEMP/ollama"
+          tar --zstd -xf "$RUNNER_TEMP/dl/$asset" -C "$RUNNER_TEMP/ollama"
+          "$RUNNER_TEMP/ollama/bin/ollama" serve >"$RUNNER_TEMP/ollama.log" 2>&1 &
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:11434 >/dev/null && break; sleep 1; done
+          "$RUNNER_TEMP/ollama/bin/ollama" pull nomic-embed-text
+          python bench/prepare_real.py "${{ matrix.dataset }}" --out data --cache "$RUNNER_TEMP/beir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data-${{ matrix.dataset }}
+          path: data
+          retention-days: 3
+
+  real:
+    needs: embed
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [scifact, fiqa]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-${{ matrix.dataset }}
+          path: ${{ runner.temp }}/data
+      - run: bash bench/ci/setup.sh
+      - name: Run the comparison
+        timeout-minutes: 320
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          python bench/compare.py --data "$RUNNER_TEMP/data" --work "$RUNNER_TEMP/work" --rounds 3 \
+            2>&1 | tee "$RUNNER_TEMP/work/run.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.dataset }}
+          path: |
+            ${{ runner.temp }}/work/results.json
+            ${{ runner.temp }}/work/run.log

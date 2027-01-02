@@ -353,7 +353,7 @@ fn search_segment(
         }
         vr.search_frozen_hnsw(rows, query, top_k, ef_base)
     } else {
-        vr.search_3tier(rows, query, top_k)
+        vr.search_3tier(rows, query, top_k, ef_base)
     }
 }
 

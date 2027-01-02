@@ -39,7 +39,7 @@ jobs:
   blood:
     runs-on: ubuntu-latest
     env:
-      BLOOD_VERSION: 0.0.23
+      BLOOD_VERSION: 0.0.30
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
