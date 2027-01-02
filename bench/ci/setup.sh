@@ -18,6 +18,8 @@ sudo apt-get install -y -qq postgresql-18 postgresql-18-pgvector
 pip install -q numpy==2.6.0 pyarrow==27.0.0 lancedb==0.42.1 chromadb==1.5.9 sqlite-vec==0.1.9 \
     qdrant-client==1.21.0 duckdb==2.0.1 psycopg==3.3.11 psycopg-binary==3.3.11 libsql==0.1.11 \
     pymilvus==3.0.7 milvus-lite==3.2.2
+# The adapter only LOADs them, so a fresh machine has to fetch them first.
+python -c 'import duckdb; con = duckdb.connect(); con.execute("INSTALL vss"); con.execute("INSTALL fts")'
 
 dl="$RUNNER_TEMP/dl"
 mkdir -p "$dl/qdrant" "$dl/blood" "$dl/blood-bin"
@@ -37,13 +39,24 @@ cargo build --release --locked -p bloodydb
 cargo build --release --locked -p bloodydb-query --example compare
 (cd blood && "$blood_bin" pkg fetch && "$blood_bin" build --release -o "$dl/bloodydb-blood")
 
-{
-    echo "BLOOD_BIN=$dl/bloodydb-blood"
-    echo "BLOODYDB_SERVER=$PWD/target/release/bloodydb"
-    echo "QDRANT_BIN=$dl/qdrant/qdrant"
-    echo "PG_BIN=/usr/lib/postgresql/18/bin"
-    echo "BENCH_TIMEOUT=5400"
-} >>"$GITHUB_ENV"
+export BLOOD_BIN="$dl/bloodydb-blood"
+export BLOODYDB_SERVER="$PWD/target/release/bloodydb"
+export QDRANT_BIN="$dl/qdrant/qdrant"
+export PG_BIN=/usr/lib/postgresql/18/bin
+export BENCH_TIMEOUT=5400
+for name in BLOOD_BIN BLOODYDB_SERVER QDRANT_BIN PG_BIN BENCH_TIMEOUT; do
+    echo "$name=${!name}"
+done >>"$GITHUB_ENV"
+
+# An engine that cannot run here must fail the job in minutes, not be missing from its results.
+smoke="$RUNNER_TEMP/smoke"
+python bench/compare.py --data "$smoke/data" --work "$smoke/work" --synthetic 2000 --rounds 1
+python - "$smoke/work/results.json" <<'PY'
+import json, sys
+engines = json.load(open(sys.argv[1]))["engines"]
+failed = {name: row["errors"] for name, row in engines.items() if row.get("errors")}
+sys.exit(json.dumps(failed, indent=1) if failed else 0)
+PY
 
 nproc
 free -h

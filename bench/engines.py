@@ -499,9 +499,12 @@ class Qdrant(Engine):
         self.port, grpc = free_port(), free_port()
         env = {**os.environ, "QDRANT__SERVICE__HOST": "127.0.0.1", "QDRANT__SERVICE__HTTP_PORT": str(self.port),
                "QDRANT__SERVICE__GRPC_PORT": str(grpc), "QDRANT__STORAGE__STORAGE_PATH": str(self.db / "storage"),
-               "QDRANT__STORAGE__SNAPSHOTS_PATH": str(self.db / "snapshots"), "QDRANT__TELEMETRY_DISABLED": "true"}
-        self.server = subprocess.Popen([os.environ["QDRANT_BIN"]], env=env, cwd=self.db,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+               "QDRANT__STORAGE__SNAPSHOTS_PATH": str(self.db / "snapshots"), "QDRANT__TELEMETRY_DISABLED": "true",
+               "QDRANT__LOG_LEVEL": "WARN"}
+        log = self.db.parent / f"{self.db.name}-qdrant.log"  # outside db, so disk size excludes it
+        with open(log, "ab") as out:
+            self.server = subprocess.Popen([os.environ["QDRANT_BIN"]], env=env, cwd=self.db,
+                                           stdout=out, stderr=subprocess.STDOUT)
         # cloud_inference sends text to the server, whose built-in BM25 embeds it
         self.client = QdrantClient(host="127.0.0.1", port=self.port, grpc_port=grpc, prefer_grpc=True,
                                    timeout=600, cloud_inference=True)
@@ -511,7 +514,7 @@ class Qdrant(Engine):
                 return
             except Exception:
                 time.sleep(0.05)
-        raise RuntimeError("qdrant did not start")
+        raise RuntimeError(f"qdrant did not start: {log.read_text(errors='replace')[-700:]}")
 
     def document(self, text):
         from qdrant_client import models
