@@ -5,7 +5,7 @@ set -euo pipefail
 
 BLOOD_VERSION=0.0.23
 QDRANT_VERSION=1.21.0
-QDRANT_SHA256=77c84ab3fea38257456df2da6a3d5e0579d4d710310df3fbd2137ff671ec7438
+QDRANT_SHA256=3d31e85e54cf6e461680dafdbe7d45ac6e16635ba6e7fa721e1b65c707d03e69
 
 # The indexes of one dataset do not fit beside the preinstalled SDKs.
 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
@@ -24,7 +24,8 @@ python -c 'import duckdb; con = duckdb.connect(); con.execute("INSTALL vss"); co
 dl="$RUNNER_TEMP/dl"
 mkdir -p "$dl/qdrant" "$dl/blood" "$dl/blood-bin"
 
-qdrant=qdrant-x86_64-unknown-linux-gnu.tar.gz
+# the musl build: the gnu one needs a newer glibc than this runner has
+qdrant=qdrant-x86_64-unknown-linux-musl.tar.gz
 gh release download "v$QDRANT_VERSION" --repo qdrant/qdrant -p "$qdrant" -D "$dl/qdrant"
 echo "$QDRANT_SHA256  $dl/qdrant/$qdrant" | sha256sum -c
 tar -xzf "$dl/qdrant/$qdrant" -C "$dl/qdrant"
