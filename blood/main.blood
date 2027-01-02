@@ -401,7 +401,7 @@ fn run_scale_benchmark(
 
                     // Bare 3-tier segment kernel (1-bit Hamming -> int8 -> f16)
                     let tb0 = std.sys.Clock.now()
-                    let bare_hits = vr.search_3tier(all_rows, vq, top_k)
+                    let bare_hits = vr.search_3tier(all_rows, vq, top_k, 64u64)
                     let tb1 = std.sys.Clock.now()
                     bare_ns = bare_ns + (if tb1 > tb0 { tb1 - tb0 } else { 0u64 })
                     let _ = bare_hits.len()
@@ -509,7 +509,26 @@ fn cmp_record(vectors: Vec<u8>, texts: Vec<str>, i: u64, dim: u64, tenants: u64,
     }
 }
 
-fn cmp_phase(phase: str, data: str, dbdir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError, std.sys.IoError } {
+/// A comma-separated list of `ef` settings.
+fn cmp_efs(list: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < list.len() {
+        let b = list.byte(i)
+        if b == 44u8 {
+            out.push(n)
+            n = 0u64
+        } else {
+            n = n * 10u64 + (b - 48u8).to_u64()
+        }
+        i = i + 1u64
+    }
+    out.push(n)
+    out
+}
+
+fn cmp_phase(phase: str, data: str, dbdir: str, efs: Vec<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bloodydb.error.DbError, std.sys.IoError } {
     let meta = cmp_lines(std.path.join(data, "meta.txt"))?
     let dim = parse_u64_default(meta[0], 0u64)
     let tenants = parse_u64_default(meta[1], 10u64)
@@ -538,8 +557,9 @@ fn cmp_phase(phase: str, data: str, dbdir: str) needs { std.tasks.Tasks, std.sys
         let _ = col.shard.flush_branch_to_segment(0u64, 0u8)?
         let t2 = std.sys.Clock.now()
         write_line("{\"load_s\":${cmp_seconds(t2 - t0)},\"insert_s\":${cmp_seconds(t1 - t0)}}")
-    } else if phase == "durable" {
+    } else if phase == "durable" || phase == "durable-buffered" {
         let col = bloodydb.query.HybridCollection.open(dbdir, 0u16, default_main_policy(), dim)?
+        if phase == "durable-buffered" { col.shard.set_durability(.Buffered)? }
         let micros = std.bytes.Bytes.new()
         let i: u64 = 0u64
         while i < 300u64 {
@@ -561,37 +581,66 @@ fn cmp_phase(phase: str, data: str, dbdir: str) needs { std.tasks.Tasks, std.sys
         let o1 = std.sys.Clock.now()
         let out = std.bytes.Bytes.new()
         out.push_str("{\"open_ms\":${cmp_millis(o1 - o0)}")
-        let kind: u64 = 0u64
-        while kind < 4u64 {
-            let name = if kind == 0u64 { "vector" } else if kind == 1u64 { "filtered" } else if kind == 2u64 { "text" } else { "hybrid" }
+        // The first query of each tenant, before its filter is cached.
+        out.push_str(",\"filtered_first_us\":[")
+        let t: u64 = 0u64
+        while t < tenants {
+            let q = bloodydb.query.HybridQuery.new(0u64, 10u64)
+            q.vector_query = .Some(cmp_vec(queries, t, dim))
+            q.filter.tenant_id = .Some(t.to_u32())
+            q.ef_base = efs[0]
+            let a = std.sys.Clock.now()
+            let _ = col.query(q)?
+            let b = std.sys.Clock.now()
+            if t > 0u64 { out.push_byte(44u8) }
+            out.push_str("${(b - a) / 1000u64}")
+            t = t + 1u64
+        }
+        out.push_byte(93u8)
+        // Vector and filtered at every `ef`, then text and hybrid at the default.
+        let runs = efs.len() * 2u64 + 2u64
+        let run: u64 = 0u64
+        while run < runs {
+            let swept = run < efs.len() * 2u64
+            let kind = if swept { run % 2u64 } else { run - efs.len() * 2u64 + 2u64 }
+            let ef = if swept { efs[run / 2u64] } else { 64u64 }
+            let name = if kind == 0u64 { "vector@${ef}" } else if kind == 1u64 { "filtered@${ef}" } else if kind == 2u64 { "text" } else { "hybrid" }
             let micros = std.bytes.Bytes.new()
             let found = std.bytes.Bytes.new()
-            let i: u64 = 0u64
-            while i < qtexts.len() {
-                let q = bloodydb.query.HybridQuery.new(0u64, 10u64)
-                if kind == 0u64 || kind == 1u64 || kind == 3u64 { q.vector_query = .Some(cmp_vec(queries, i, dim)) }
-                if kind == 1u64 { q.filter.tenant_id = .Some((i % tenants).to_u32()) }
-                if kind >= 2u64 { q.text_query = .Some(qtexts[i].clone()) }
-                let a = std.sys.Clock.now()
-                let res = col.query(q)?
-                let b = std.sys.Clock.now()
-                if i > 0u64 {
-                    micros.push_byte(44u8)
-                    found.push_byte(44u8)
+            // Pass 0 warms up, pass 1 is timed.
+            let pass: u64 = 0u64
+            while pass < 2u64 {
+                let i: u64 = 0u64
+                while i < qtexts.len() {
+                    let q = bloodydb.query.HybridQuery.new(0u64, 10u64)
+                    q.ef_base = ef
+                    if kind == 0u64 || kind == 1u64 || kind == 3u64 { q.vector_query = .Some(cmp_vec(queries, i, dim)) }
+                    if kind == 1u64 { q.filter.tenant_id = .Some((i % tenants).to_u32()) }
+                    if kind >= 2u64 { q.text_query = .Some(qtexts[i].clone()) }
+                    let a = std.sys.Clock.now()
+                    let res = col.query(q)?
+                    let b = std.sys.Clock.now()
+                    if pass == 1u64 {
+                        if i > 0u64 {
+                            micros.push_byte(44u8)
+                            found.push_byte(44u8)
+                        }
+                        micros.push_str("${(b - a) / 1000u64}")
+                        found.push_byte(91u8)
+                        let h: u64 = 0u64
+                        while h < res.hits.len() {
+                            if h > 0u64 { found.push_byte(44u8) }
+                            found.push_str("${res.hits[h].record.id}")
+                            h = h + 1u64
+                        }
+                        found.push_byte(93u8)
+                    }
+                    i = i + 1u64
                 }
-                micros.push_str("${(b - a) / 1000u64}")
-                found.push_byte(91u8)
-                let h: u64 = 0u64
-                while h < res.hits.len() {
-                    if h > 0u64 { found.push_byte(44u8) }
-                    found.push_str("${res.hits[h].record.id}")
-                    h = h + 1u64
-                }
-                found.push_byte(93u8)
-                i = i + 1u64
+                pass = pass + 1u64
             }
             out.push_str(",\"${name}\":{\"us\":[${cmp_text(micros)}],\"ids\":[${cmp_text(found)}]}")
-            kind = kind + 1u64
+            run = run + 1u64
         }
         out.push_byte(125u8)
         write_line(cmp_text(out))
@@ -738,7 +787,7 @@ fn print_usage() needs { std.sys.Stdio } {
     write_line("  bloodydb compact <dir>")
     write_line("  bloodydb serve <dir> [num_shards]")
     write_line("  bloodydb bench [n_records] [dim] [n_queries]")
-    write_line("  bloodydb compare <load|query|durable> <data-dir> <db-dir>")
+    write_line("  bloodydb compare <load|query|durable|durable-buffered> <data-dir> <db-dir> [efs]")
 }
 
 /// Exit status: 0 success, 1 operation failed, 2 usage error.
@@ -850,10 +899,11 @@ pub fn main() -> u8 {
                 run_benchmark(n_rec, dim, n_q)?
             } else if cmd == "compare" {
                 if args.len() < 4u64 {
-                    write_line("usage: bloodydb compare <load|query|durable> <data-dir> <db-dir>")
+                    write_line("usage: bloodydb compare <load|query|durable|durable-buffered> <data-dir> <db-dir> [efs]")
                     return 2u8
                 }
-                cmp_phase(args[1], args[2], args[3])?
+                let efs = if args.len() > 4u64 { cmp_efs(args[4]) } else { cmp_efs("64") }
+                cmp_phase(args[1], args[2], args[3], efs)?
             } else if cmd == "bench-scale" {
                 let n_rec = if args.len() > 1u64 { parse_u64_default(args[1], 10000u64) } else { 10000u64 }
                 let dim = if args.len() > 2u64 { parse_u64_default(args[2], 64u64) } else { 64u64 }

@@ -284,8 +284,17 @@ test "phase6: VecSegmentReader 3-tier POPCNT->int8->f16 search achieves >= 90% R
     }
     exact.truncate(10u64)
 
-    let funnel = vr.search_3tier(all_rows, q, 10u64)
+    let funnel = vr.search_3tier(all_rows, q, 10u64, 64u64)
     assert funnel.len() == 10u64
+
+    // An `ef_base` wide enough to keep every row gives the exact ranking.
+    let wide = vr.search_3tier(all_rows, q, 10u64, 1000u64)
+    assert wide.len() == 10u64
+    let wi: u64 = 0u64
+    while wi < wide.len() {
+        assert wide[wi].row_idx == exact[wi].row_idx
+        wi = wi + 1u64
+    }
 
     let truth: Set<u32> = Set.new()
     let ti: u64 = 0u64

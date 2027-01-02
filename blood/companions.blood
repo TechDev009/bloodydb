@@ -828,11 +828,16 @@ pub fn VecSegmentReader.search_3tier(
     rows: Vec<u32>,
     query: Vec<f32>,
     top_k: u64,
+    ef_base: u64,
 ) -> Vec<VecSegHit> {
     if top_k == 0u64 || rows.is_empty() || query.len() != r.dim || r.dim == 0u64 {
         return Vec.new()
     }
-    let rerank_k = if top_k * 4u64 > 160u64 { top_k * 4u64 } else { 160u64 }
+    // As the Rust planner does, an `ef_base` above 64 keeps more candidates at each tier.
+    let ef = if ef_base > 64u64 { ef_base } else { 64u64 }
+    let base = if top_k * 4u64 > 160u64 { top_k * 4u64 } else { 160u64 }
+    // From here every row is reranked anyway; stopping also keeps the product from overflowing.
+    let rerank_k = if ef / 64u64 >= rows.len() { rows.len() } else { base * ef / 64u64 }
     let bin_k = if rerank_k * 4u64 > 640u64 { rerank_k * 4u64 } else { 640u64 }
 
     // Fast path for small candidate sets: direct exact f16 scan
@@ -1131,7 +1136,7 @@ pub fn VecSegmentReader.search_frozen_hnsw(
         return Vec.new()
     }
     let .Some(hnsw) = r.hnsw else {
-        return r.search_3tier(rows, query, top_k)
+        return r.search_3tier(rows, query, top_k, ef_base)
     }
     let .Some(ep) = hnsw.entry_point else {
         return Vec.new()
